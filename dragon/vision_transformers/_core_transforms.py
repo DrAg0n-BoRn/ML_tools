@@ -3,6 +3,7 @@ from PIL import ImageOps, Image
 from torchvision import transforms
 from pathlib import Path
 import json
+from copy import deepcopy
 import random
 
 from .._core import get_logger
@@ -22,6 +23,7 @@ __all__ = [
     "_save_recipe",
     "_load_recipe",
     "_load_recipe_and_build_transform",
+    "_build_transform_from_recipe",
 ]
 
 # --- Custom Vision Transform Class ---
@@ -259,8 +261,33 @@ def _load_recipe_and_build_transform(filepath: Union[str,Path]) -> transforms.Co
         ValueError: If a transform name in the recipe is not found in
                     torchvision.transforms or the custom TRANSFORM_REGISTRY.
     """
-    recipe = _load_recipe(filepath)
-    
+    return _build_transform_from_recipe(_load_recipe(filepath))
+
+
+def _build_transform_from_recipe(recipe: dict[str, Any]) -> transforms.Compose:
+    """
+    Reconstructs the inference pipeline from an in-memory transformation recipe.
+
+    Args:
+        recipe (dict[str, Any]): Saved recipe containing the ordered pipeline steps.
+
+    Returns:
+        transforms.Compose: The reconstructed transformation pipeline.
+    """
+    if not isinstance(recipe, dict):
+        _LOGGER.error("The transformation recipe must be a dictionary.")
+        raise TypeError()
+    steps = recipe.get(VisionTransformRecipeKeys.PIPELINE)
+    if not isinstance(steps, list) or not steps:
+        _LOGGER.error("The transformation recipe must contain a non-empty pipeline list.")
+        raise ValueError()
+    recipe = deepcopy(recipe)
+    for step in recipe[VisionTransformRecipeKeys.PIPELINE]:
+        if (not isinstance(step, dict) or not isinstance(step.get(VisionTransformRecipeKeys.NAME), str)
+                or not isinstance(step.get(VisionTransformRecipeKeys.KWARGS), dict)):
+            _LOGGER.error("Each transformation step must contain a name and a kwargs dictionary.")
+            raise ValueError()
+
     pipeline_steps: list[Callable] = []
 
     for step in recipe[VisionTransformRecipeKeys.PIPELINE]:
@@ -287,5 +314,5 @@ def _load_recipe_and_build_transform(filepath: Union[str,Path]) -> transforms.Co
             _LOGGER.error(f"Failed to instantiate transform '{t_name}' with kwargs {t_kwargs}: {e}")
             raise
             
-    _LOGGER.info(f"Successfully loaded and built transform pipeline from '{filepath}'.")
+    _LOGGER.info("Successfully reconstructed the saved transformation pipeline.")
     return transforms.Compose(pipeline_steps)

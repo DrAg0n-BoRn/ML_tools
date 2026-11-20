@@ -20,6 +20,19 @@ class FinalizedFileKeys:
     TARGET_NAME = PyTorchCheckpointKeys.TARGET_NAME
     TARGET_NAMES = PyTorchCheckpointKeys.TARGET_NAMES
     TARGET_TYPES = PyTorchCheckpointKeys.TARGET_TYPES
+    FEATURE_SCALING_ENABLED = PyTorchCheckpointKeys.FEATURE_SCALING_ENABLED
+    TARGET_SCALING_ENABLED = PyTorchCheckpointKeys.TARGET_SCALING_ENABLED
+    ARTIFACT_TYPE = PyTorchCheckpointKeys.ARTIFACT_TYPE
+    FORMAT_VERSION = PyTorchCheckpointKeys.FORMAT_VERSION
+    PACKAGE_VERSION = PyTorchCheckpointKeys.PACKAGE_VERSION
+    MODEL_ARCHITECTURE = PyTorchCheckpointKeys.MODEL_ARCHITECTURE
+    SCHEMA = PyTorchCheckpointKeys.SCHEMA
+    FEATURE_NAMES = PyTorchCheckpointKeys.FEATURE_NAMES
+    SCALERS = PyTorchCheckpointKeys.SCALERS
+    TRANSFORM_RECIPE = PyTorchCheckpointKeys.TRANSFORM_RECIPE
+    IN_CHANNELS = PyTorchCheckpointKeys.IN_CHANNELS
+    DISTRIBUTION_MODE = PyTorchCheckpointKeys.DISTRIBUTION_MODE
+    CUSTOM_METADATA = PyTorchCheckpointKeys.CUSTOM_METADATA
     
 
 class TaskKeys:

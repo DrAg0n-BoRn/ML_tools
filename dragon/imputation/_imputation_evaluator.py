@@ -31,13 +31,13 @@ class DragonImputationEvaluator:
         """
         Initializes the DragonImputationEvaluator with the original and imputed DataFrames.
         
-        Validates that the datasets have identical shapes and columns. It also parses 
+        Validates that the datasets have identical shapes, columns, and row indices in the same order. It also parses 
         the provided categorical_schema to distinguish between continuous and categorical features, 
         and identifies which columns had missing values that were subsequently imputed.
         
         Args:
             df_original (Union[pd.DataFrame, Path, str]): The original DataFrame with missing values.
-            df_imputed (Union[pd.DataFrame, Path, str]): The DataFrame after imputation, which should have the same shape and columns as df_original.
+            df_imputed (Union[pd.DataFrame, Path, str]): The DataFrame after imputation, which should have the same shape, columns, and row indices in the same order as df_original.
             categorical_schema (Union[FeatureSchema, list[int], list[str], None]): Schema indicating which features are categorical. Can be: 
                 - FeatureSchema object
                 - list of categorical column indices
@@ -65,6 +65,10 @@ class DragonImputationEvaluator:
             
         if not self.df_original.columns.equals(self.df_imputed.columns):
             _LOGGER.error("Original and Imputed DataFrames must have the exact same columns.")
+            raise ValueError()
+
+        if not self.df_original.index.equals(self.df_imputed.index):
+            _LOGGER.error("Original and Imputed DataFrames must have the same row indices in the same order. Align the corresponding rows before evaluating imputation.")
             raise ValueError()
         
         # report loaded DataFrame shapes

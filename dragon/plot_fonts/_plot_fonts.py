@@ -1,6 +1,6 @@
-import matplotlib.pyplot as plt
-from matplotlib import font_manager as fm
 import platform
+
+from matplotlib import font_manager, rcParams
 
 from .._core import get_logger
 
@@ -9,56 +9,119 @@ _LOGGER = get_logger("Plot Fonts")
 
 
 __all__ = [
-    "configure_cjk_fonts"
+    "configure_simplified_chinese_fonts",
+    "configure_traditional_chinese_fonts",
+    "configure_japanese_fonts",
+    "configure_korean_fonts",
 ]
 
 
-def configure_cjk_fonts(verbose: bool = True) -> None:
+def _configure_fonts(
+    language: str,
+    *,
+    macos: tuple[str, ...],
+    windows: tuple[str, ...],
+    portable: tuple[str, ...],
+    verbose: bool,
+) -> str | None:
+    """Selects a registered font and makes it Matplotlib's first sans-serif choice."""
+    system = platform.system()
+    if system == "Darwin":
+        candidates = macos + portable + windows
+    elif system == "Windows":
+        candidates = windows + portable + macos
+    else:
+        candidates = portable + macos + windows
+
+    available = {font.name.casefold(): font.name for font in font_manager.fontManager.ttflist}
+    for candidate in candidates:
+        family = available.get(candidate.casefold())
+        if family is None:
+            continue
+
+        fallbacks = [name for name in rcParams["font.sans-serif"] if name.casefold() != family.casefold()]
+        rcParams["font.sans-serif"] = [family, *fallbacks]
+        rcParams["axes.unicode_minus"] = False
+        if verbose:
+            _LOGGER.info(f"Matplotlib configured to use '{family}' for {language} ({system}).")
+        return family
+
+    if verbose:
+        _LOGGER.warning(f"No suitable {language} font found for {system}. Text may not render correctly.")
+    return None
+
+
+def configure_simplified_chinese_fonts(verbose: bool = True) -> str | None:
     """
-    Configures Matplotlib to support CJK (Chinese, Japanese, Korean) characters 
-    by detecting and setting an appropriate font based on the Operating System.
+    Configures Matplotlib's sans-serif font preference for Simplified Chinese plots.
 
     Args:
-        verbose (bool): If True, prints which font was selected.
+        verbose (bool): If True, logs the selected family or a warning if none is available.
+
+    Returns:
+        str | None: The selected font family, or None if no suitable family is available.
     """
-    system = platform.system()
-    candidates = []
+    return _configure_fonts(
+        "Simplified Chinese",
+        macos=("PingFang SC", "Heiti SC", "Hiragino Sans GB", "STHeiti"),
+        windows=("SimHei", "Microsoft YaHei", "SimSun"),
+        portable=("Noto Sans CJK SC", "Noto Sans SC", "Source Han Sans SC", "WenQuanYi Micro Hei", "WenQuanYi Zen Hei"),
+        verbose=verbose,
+    )
 
-    # Define OS-specific priority lists for Simplified Chinese
-    if system == "Darwin":  # macOS
-        # PingFang SC is the standard modern UI font for Simplified Chinese on macOS
-        candidates = ["PingFang SC", "Heiti SC", "STHeiti", "Arial Unicode MS"]
-    
-    elif system == "Windows":
-        # SimHei is the standard legacy; Microsoft YaHei is the modern interface font
-        candidates = ["SimHei", "Microsoft YaHei", "SimSun"]
-        
-    else:  # Linux and others
-        # Noto Sans CJK SC is standard on many server distros; WenQuanYi is a common fallback
-        candidates = ["Noto Sans CJK SC", "WenQuanYi Micro Hei", "WenQuanYi Zen Hei"]
 
-    # Global Fallbacks: Append these to the end regardless of OS to be safe
-    candidates.extend(["Noto Sans CJK SC", "WenQuanYi Micro Hei", "Arial Unicode MS"])
+def configure_traditional_chinese_fonts(verbose: bool = True) -> str | None:
+    """
+    Configures Matplotlib's sans-serif font preference for Traditional Chinese plots.
 
-    # Get set of available system font names
-    system_fonts = {f.name for f in fm.fontManager.ttflist}
+    Args:
+        verbose (bool): If True, logs the selected family or a warning if none is available.
 
-    found_font = None
-    for font in candidates:
-        if font in system_fonts:
-            found_font = font
-            break
+    Returns:
+        str | None: The selected font family, or None if no suitable family is available.
+    """
+    return _configure_fonts(
+        "Traditional Chinese",
+        macos=("PingFang TC", "Heiti TC", "PingFang HK"),
+        windows=("Microsoft JhengHei", "MingLiU"),
+        portable=("Noto Sans CJK TC", "Noto Sans TC", "Source Han Sans TC", "Noto Sans CJK HK", "Noto Sans HK"),
+        verbose=verbose,
+    )
 
-    if found_font:
-        # Prepend the found font to the existing sans-serif list
-        plt.rcParams['font.sans-serif'] = [found_font] + plt.rcParams['font.sans-serif']
-        
-        # Fix negative sign display which is often broken in CJK fonts
-        plt.rcParams['axes.unicode_minus'] = False
-        
-        if verbose:
-            _LOGGER.info(f"Matplotlib configured to use CJK font ({system}): '{found_font}'")
-    else:
-        if verbose:
-            _LOGGER.warning(f"No suitable Simplified Chinese fonts found for {system}. Text may not render correctly.")
 
+def configure_japanese_fonts(verbose: bool = True) -> str | None:
+    """
+    Configures Matplotlib's sans-serif font preference for Japanese plots.
+
+    Args:
+        verbose (bool): If True, logs the selected family or a warning if none is available.
+
+    Returns:
+        str | None: The selected font family, or None if no suitable family is available.
+    """
+    return _configure_fonts(
+        "Japanese",
+        macos=("Hiragino Sans", "Hiragino Kaku Gothic ProN", "Hiragino Kaku Gothic Pro"),
+        windows=("Yu Gothic", "Meiryo", "MS Gothic"),
+        portable=("Noto Sans CJK JP", "Noto Sans JP", "Source Han Sans JP", "IPAexGothic", "IPAGothic"),
+        verbose=verbose,
+    )
+
+
+def configure_korean_fonts(verbose: bool = True) -> str | None:
+    """
+    Configures Matplotlib's sans-serif font preference for Korean plots.
+
+    Args:
+        verbose (bool): If True, logs the selected family or a warning if none is available.
+
+    Returns:
+        str | None: The selected font family, or None if no suitable family is available.
+    """
+    return _configure_fonts(
+        "Korean",
+        macos=("Apple SD Gothic Neo", "AppleGothic"),
+        windows=("Malgun Gothic", "Gulim", "Dotum"),
+        portable=("Noto Sans CJK KR", "Noto Sans KR", "Source Han Sans KR", "NanumGothic", "Nanum Gothic"),
+        verbose=verbose,
+    )

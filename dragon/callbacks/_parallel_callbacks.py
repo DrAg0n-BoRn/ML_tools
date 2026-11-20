@@ -6,6 +6,7 @@ from typing import Literal, Union
 
 from ..keys._keys import PyTorchLogKeys, PyTorchCheckpointKeys
 from .._core import get_logger
+from .._helpers import atomic_output
 
 from ._base import _Callback
 from ._early_stop import _DragonEarlyStopping
@@ -87,6 +88,7 @@ class DDPHistory(_Callback):
 class DDPModelCheckpoint(_Callback):
     """
     A DDP-safe model checkpoint. Only Rank 0 evaluates the metric and writes to disk.
+    Saves model, optimizer and scheduler state using atomic file publication.
     Properly accesses the underlying model inside the DDP wrapper.
     """
     def __init__(self, 
@@ -179,7 +181,12 @@ class DDPModelCheckpoint(_Callback):
             PyTorchCheckpointKeys.HISTORY: getattr(self.trainer, 'history', {}),
         }
         
-        torch.save(checkpoint_data, filepath)
+        scheduler = getattr(self.trainer, "scheduler", None)
+        if scheduler is not None:
+            checkpoint_data[PyTorchCheckpointKeys.SCHEDULER_STATE] = scheduler.state_dict()
+
+        with atomic_output(filepath, overwrite=True, suffix=".tmp") as temporary:
+            torch.save(checkpoint_data, temporary)
         return filepath
 
     def _save_top_k_checkpoints(self, epoch, current_score):

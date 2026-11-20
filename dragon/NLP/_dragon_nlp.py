@@ -37,7 +37,7 @@ class DragonNLP:
     This pipeline performs:
     1. Statistical Feature Extraction (lengths, word counts, punctuation).
     2. TF-IDF (Bag-of-Words) vectorization.
-    3. TruncatedSVD (Lexical exact-match features).
+    3. TruncatedSVD (compact features learned from TF-IDF term weights).
     4. Dense NLP Embeddings (Semantic context via sentence-transformers).
     
     ### Note:
@@ -51,7 +51,7 @@ class DragonNLP:
     def __init__(self, *,
                  text_columns: Union[list[str], tuple[str, ...], None],
                  embedding_model_name: str = "all-MiniLM-L6-v2",
-                 svd_components: Optional[int] = 30,
+                 svd_components: int = 30,
                  strategy: Literal["concat", "independent"] = "concat",
                  batch_size: int = 32,
                  scale_statistics: bool = True,
@@ -69,7 +69,11 @@ class DragonNLP:
                 - 'all-mpnet-base-v2' The gold standard for medium-sized models with 768 dimensions, ~420 MB
                 - 'BAAI/bge-large-en-v1.5' A large, high-quality model with 1024 dimensions, ~1.4 GB. Requires GPU for speed.
                 - 'hkunlp/instructor-xl' A massive, high-quality model with 768 dimensions, ~5.0 GB. Requires GPU.
-            svd_components (int | None): Number of SVD dimensions to compress the TF-IDF matrix into.
+            svd_components (int): Maximum number of lexical features per text group,
+                from 1 to 100 inclusive. For two or more fitted terms,
+                the SVD width is the smallest of this limit, the training row count,
+                and the vocabulary size minus one. A one-term vocabulary yields its
+                single TF-IDF column. Empty vocabularies follow empty_vocabulary.
             strategy (str): 'concat' to join all text columns into one before processing, or 'independent' to process each column separately.
             batch_size (int): Batch size for generating dense embeddings.
             scale_statistics (bool): Whether to standardize the statistical features.
@@ -81,7 +85,8 @@ class DragonNLP:
             
         ### Note:
         
-        - SVD is highly recommended for large vocabularies to reduce dimensionality and improve performance.
+        - With 'concat', the SVD limit applies once to the combined text. With
+          'independent', it applies separately to each selected text column.
         - The 'concat' strategy is useful for short text columns, while 'independent' is better for semantically distinct columns. However, 
         'independent' will produce more features and require more memory.
         """
@@ -119,6 +124,12 @@ class DragonNLP:
             raise ValueError()
 
     @staticmethod
+    def _validate_svd_components(value):
+        if isinstance(value, bool) or not isinstance(value, Integral) or not 1 <= int(value) <= 100:
+            _LOGGER.error(f"svd_components must be an integer from 1 to 100 inclusive. Got: {value!r}.")
+            raise ValueError()
+
+    @staticmethod
     def _validate_columns(columns):
         if not isinstance(columns, (list, tuple)):
             _LOGGER.error("text_columns must be a list or tuple of names.")
@@ -145,7 +156,7 @@ class DragonNLP:
         if self.tfidf_dtype not in ("float32", "float64"):
             _LOGGER.error("tfidf_dtype must be 'float32' or 'float64'.")
             raise ValueError()
-        self._positive_integer("svd_components", self.svd_components, allow_none=True)
+        self._validate_svd_components(self.svd_components)
         self._positive_integer("batch_size", self.batch_size)
         self._positive_integer("max_features", self._max_features, allow_none=True)
         if self.random_state is not None and (
@@ -163,7 +174,7 @@ class DragonNLP:
         return {
             "text_columns": list(self._text_columns) if self._text_columns is not None else None,
             "embedding_model_name": self.embedding_model_name,
-            "svd_components": None if self.svd_components is None else int(self.svd_components),
+            "svd_components": int(self.svd_components),
             "strategy": self.strategy,
             "batch_size": int(self.batch_size),
             "scale_statistics": self._scale_statistics,
@@ -425,10 +436,14 @@ class DragonNLP:
         self._fitted_state = state
         self._is_fitted = True
         
-    def _dense_tfidf_frame(self, matrix, vectorizer, col_name):
-        names = [f"{col_name}_tfidf_{name}" for name in vectorizer.get_feature_names_out()]
-        # Cast the sparse values first, avoiding a full float64 dense intermediate.
-        return self._float32_frame(matrix.astype(np.float32, copy=False).toarray(), names)
+    def _single_term_frame(self, matrix, vectorizer, col_name):
+        """Return the one TF-IDF column when the vocabulary is too small for SVD."""
+        if matrix.shape[1] != 1:
+            _LOGGER.error(f"Expected exactly one fitted term for {col_name!r}. Refit DragonNLP.")
+            raise ValueError()
+        term = vectorizer.get_feature_names_out()[0]
+        values = matrix.astype(np.float32, copy=False).toarray()
+        return self._float32_frame(values, [f"{col_name}_tfidf_{term}"])
 
     def fit_transform(self, 
                       df: Union[pd.DataFrame, pl.DataFrame], 
@@ -494,7 +509,7 @@ class DragonNLP:
                     _LOGGER.warning(f"Skipping empty TF-IDF vocabulary for {name!r}.")
             else:
                 vectorizers[name] = vectorizer
-                if self.svd_components is not None and matrix.shape[1] >= 2:
+                if matrix.shape[1] >= 2:
                     n_components = min(
                         int(self.svd_components), matrix.shape[0], matrix.shape[1] - 1
                     )
@@ -505,7 +520,7 @@ class DragonNLP:
                     del reduced
                     svds[name], modes[name] = svd, "svd"
                 else:
-                    blocks.append(self._dense_tfidf_frame(matrix, vectorizer, name))
+                    blocks.append(self._single_term_frame(matrix, vectorizer, name))
                     modes[name] = "tfidf"
                 del matrix
                     
@@ -595,7 +610,7 @@ class DragonNLP:
                     blocks.append(self._float32_frame(reduced, names))
                     del reduced
                 else:
-                    blocks.append(self._dense_tfidf_frame(matrix, vectorizer, name))
+                    blocks.append(self._single_term_frame(matrix, vectorizer, name))
                 del matrix
             blocks.append(self._generate_embeddings(
                 name, text_list, verbose, expected_dim=artifacts["embedding_dimensions"][name]
@@ -677,6 +692,8 @@ class DragonNLP:
                 _LOGGER.error("Invalid DragonNLP state: config, artifacts, and schema must be dictionaries.")
                 raise ValueError()
             
+            requested_components = config["svd_components"]
+            cls._validate_svd_components(requested_components)
             cls._validate_columns(schema["text_columns"])
             if not isinstance(schema["feature_names"], (list, tuple)):
                 _LOGGER.error("feature_names must be a list or tuple")
@@ -797,6 +814,10 @@ class DragonNLP:
                         _LOGGER.error("unfitted TF-IDF artifact")
                         raise ValueError()
                     vocabulary_size = len(vectorizer.vocabulary_)
+                    if modes[name] == "tfidf" and vocabulary_size != 1:
+                        _LOGGER.error(f"Saved TF-IDF features for {name!r} require exactly one term. "
+                                      "Refit DragonNLP to reduce a larger vocabulary with SVD.")
+                        raise ValueError()
                     idf = np.asarray(vectorizer.idf_)
                     if (
                         vocabulary_size == 0
@@ -812,13 +833,16 @@ class DragonNLP:
                         _LOGGER.error("unfitted SVD artifact")
                         raise ValueError()
                     components = np.asarray(svds[name].components_)
+                    vocabulary_width = len(vectorizers[name].vocabulary_)
                     if (
                         components.ndim != 2
-                        or components.shape[0] == 0
-                        or components.shape[1] != len(vectorizers[name].vocabulary_)
+                        or not 1 <= components.shape[0] <= min(requested_components, vocabulary_width - 1)
+                        or components.shape[0] != svds[name].n_components
+                        or components.shape[1] != vocabulary_width
                         or not np.isfinite(components).all()
                     ):
-                        _LOGGER.error("SVD and vocabulary dimensions disagree")
+                        _LOGGER.error(f"Saved SVD dimensions for {name!r} disagree with the component "
+                                      "limit or fitted vocabulary. Refit DragonNLP.")
                         raise ValueError()
                     
             # Reconstruct the schema in the same order as fit_transform().

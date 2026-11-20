@@ -339,8 +339,10 @@ class DragonSequenceTrainer(_BaseDragonTrainer):
             self._callbacks_hook('on_batch_end', batch_idx, logs=batch_logs)
         
         if total_samples == 0:
-            _LOGGER.warning("No samples processed in train_step. Returning 0 loss.")
-            return {PyTorchLogKeys.TRAIN_LOSS: 0.0}
+            loader = self.train_loader
+            self._raise_empty_loader_error("Training", loader.dataset if loader is not None else None,
+                                          loader.batch_size if loader is not None else None,
+                                          loader.drop_last if loader is not None else False)
 
         return {PyTorchLogKeys.TRAIN_LOSS: running_loss / total_samples}
 
@@ -365,91 +367,98 @@ class DragonSequenceTrainer(_BaseDragonTrainer):
                 total_samples += batch_size
                 
         if total_samples == 0:
-            _LOGGER.warning("No samples processed in _validation_step. Returning 0 loss.")
-            return {PyTorchLogKeys.VAL_LOSS: 0.0}
+            loader = self.validation_loader
+            self._raise_empty_loader_error("Validation", loader.dataset if loader is not None else None,
+                                          loader.batch_size if loader is not None else None,
+                                          loader.drop_last if loader is not None else False)
         
         return {PyTorchLogKeys.VAL_LOSS: running_loss / total_samples}
 
+    def _evaluation_target_dict(self, values: Union[dict[str, torch.Tensor], torch.Tensor],
+                                target_names: list[str]) -> dict[str, torch.Tensor]:
+        """Map tensor columns to target names while preserving single-head class logits."""
+        if isinstance(values, dict):
+            missing = [name for name in target_names if name not in values]
+            if missing:
+                _LOGGER.error(f"Sequence evaluation is missing targets: {missing}.")
+                raise ValueError()
+            if not all(isinstance(values[name], torch.Tensor) for name in target_names):
+                _LOGGER.error("Sequence evaluation requires a tensor for each target.")
+                raise TypeError()
+            return {name: values[name] for name in target_names}
+        if not isinstance(values, torch.Tensor):
+            _LOGGER.error("Sequence evaluation requires tensors or dictionaries of tensors.")
+            raise TypeError()
+        if len(target_names) == 1:
+            return {target_names[0]: values}
+        expected_ndim = 3 if self._is_seq_to_seq else 2
+        if values.ndim != expected_ndim or values.shape[-1] != len(target_names):
+            _LOGGER.error(f"Sequence evaluation expects {len(target_names)} ordered target columns "
+                          f"on the last axis of a {expected_ndim}D tensor. Received {tuple(values.shape)}. "
+                          "Use a dictionary for separate classification logits or regression heads.")
+            raise ValueError()
+        return {name: values[..., index] for index, name in enumerate(target_names)}
+
     def _predict_for_eval(self, dataloader: DataLoader):
         """
-        Yields predictions batch by batch for evaluation as dictionaries.
-        Isolates continuous variables for inverse scaling to prevent corrupting categorical indices.
+        Yields predictions and labels in target-name order for each evaluation batch.
+        Continuous values are inverse-scaled in the full target layout, preserving
+        the target scaler's column indices and leaving categorical labels unchanged.
         """
         self.model.eval()
         self.model.to(self.device)
-        
-        scaler: Optional[DragonScaler] = None
-        scaler = self._get_dataset_attr(self.train_dataset, ScalerKeys.TARGET_SCALER)
+
+        scaler: Optional[DragonScaler] = self._get_dataset_attr(self.train_dataset, ScalerKeys.TARGET_SCALER)
         if scaler is None:
             scaler = self._get_dataset_attr(self.train_dataset, "scaler")
-            
         target_names = self.target_names if self.target_names else self._get_target_names()
+        expected_ndim = 2 if self._is_seq_to_seq else 1
 
         with torch.no_grad():
             for features, target in dataloader:
-                features = features.to(self.device)
-                outputs = self.model(features)
+                outputs = self._evaluation_target_dict(self.model(features.to(self.device)), target_names)
+                targets = self._evaluation_target_dict(target, target_names)
+                predictions: dict[str, torch.Tensor] = {}
+                labels: dict[str, torch.Tensor] = {}
+                continuous_names = []
 
-                # --- Standardize to Dictionaries ---
-                if not isinstance(outputs, dict):
-                    outputs = {target_names[0]: outputs}
-                if not isinstance(target, dict):
-                    target = {target_names[0]: target}
-
-                y_pred_batch = {}
-                y_true_batch = {}
-
-                continuous_preds = []
-                continuous_trues = []
-                continuous_keys = []
-
-                # --- Isolate Categorical vs Continuous ---
-                for t in target_names:
-                    if t not in outputs or t not in target:
-                        continue
-                        
-                    p = outputs[t]
-                    t_val = target[t].to(self.device)
-                    
-                    is_categorical = (self.target_types and self.target_types.get(t) == DatasetKeys.TARGET_CATEGORICAL)
-
-                    if is_categorical:
-                        if p.ndim > (2 if self._is_seq_to_seq else 1):
-                            p = p.argmax(dim=-1)
-                        y_pred_batch[t] = p.cpu().numpy()
-                        y_true_batch[t] = t_val.cpu().numpy()
+                for name in target_names:
+                    prediction = outputs[name]
+                    truth = targets[name].to(self.device)
+                    if truth.ndim == expected_ndim + 1 and truth.shape[-1] == 1:
+                        truth = truth.squeeze(-1)
+                    categorical = self.target_types and self.target_types.get(name) == DatasetKeys.TARGET_CATEGORICAL
+                    if categorical:
+                        if prediction.ndim == expected_ndim + 1:
+                            prediction = prediction.argmax(dim=-1)
                     else:
-                        continuous_keys.append(t)
-                        continuous_preds.append(p)
-                        continuous_trues.append(t_val)
+                        if prediction.ndim == expected_ndim + 1 and prediction.shape[-1] == 1:
+                            prediction = prediction.squeeze(-1)
+                        continuous_names.append(name)
+                    if truth.ndim != expected_ndim or prediction.shape != truth.shape:
+                        _LOGGER.error(f"Sequence evaluation shapes differ for '{name}': "
+                                      f"prediction={tuple(prediction.shape)}, target={tuple(truth.shape)}. "
+                                      "Each target must contain one value per sample or sequence step.")
+                        raise ValueError()
+                    predictions[name] = prediction
+                    labels[name] = truth
 
-                # --- Safe Inverse Scaling for Continuous Targets ---
-                if scaler and continuous_keys:
-                    # Stack continuous features to match scaler's expected shape
-                    p_cont = torch.stack(continuous_preds, dim=-1) if len(continuous_preds) > 1 else continuous_preds[0].unsqueeze(-1)
-                    t_cont = torch.stack(continuous_trues, dim=-1) if len(continuous_trues) > 1 else continuous_trues[0].unsqueeze(-1)
+                if scaler is not None and continuous_names:
+                    # Include every target column so sparse scaler indices retain their meaning.
+                    prediction_columns = torch.stack([predictions[name].float() for name in target_names], dim=-1)
+                    label_columns = torch.stack([labels[name].float() for name in target_names], dim=-1)
+                    original_shape = prediction_columns.shape
+                    prediction_columns = scaler.inverse_transform(
+                        prediction_columns.reshape(-1, len(target_names))).reshape(original_shape)
+                    label_columns = scaler.inverse_transform(
+                        label_columns.reshape(-1, len(target_names))).reshape(original_shape)
+                    for index, name in enumerate(target_names):
+                        if name in continuous_names:
+                            predictions[name] = prediction_columns[..., index]
+                            labels[name] = label_columns[..., index]
 
-                    orig_p_shape = p_cont.shape
-                    orig_t_shape = t_cont.shape
-                    
-                    p_flat = p_cont.reshape(-1, len(continuous_keys))
-                    t_flat = t_cont.reshape(-1, len(continuous_keys))
-                    
-                    p_unscaled = scaler.inverse_transform(p_flat)
-                    t_unscaled = scaler.inverse_transform(t_flat)
-                    
-                    p_cont = torch.as_tensor(p_unscaled, device=self.device).reshape(orig_p_shape)
-                    t_cont = torch.as_tensor(t_unscaled, device=self.device).reshape(orig_t_shape)
-
-                    for i, t in enumerate(continuous_keys):
-                        y_pred_batch[t] = p_cont[..., i].cpu().numpy()
-                        y_true_batch[t] = t_cont[..., i].cpu().numpy()
-                else:
-                    for i, t in enumerate(continuous_keys):
-                        y_pred_batch[t] = continuous_preds[i].cpu().numpy()
-                        y_true_batch[t] = continuous_trues[i].cpu().numpy()
-
-                yield y_pred_batch, None, y_true_batch
+                yield ({name: predictions[name].cpu().numpy() for name in target_names}, None,
+                       {name: labels[name].cpu().numpy() for name in target_names})
 
     def evaluate(self, 
                  model_checkpoint: Union[Path, str, Literal["best", "current"]],
@@ -685,6 +694,10 @@ class DragonSequenceTrainer(_BaseDragonTrainer):
         Saves a finalized, "inference-ready" model state to a .pth file.
 
         Uses the current model state and training metadata to create a standardized finalized artifact.
+        Feature and target scaling flags are inferred from the training dataset, including Subset wrappers.
+        For custom datasets without scaler attributes, the finalization configuration can declare
+        feature_scaling_enabled and target_scaling_enabled as boolean keyword arguments.
+        Custom scaled datasets must also provide their fitted feature_scaler and target_scaler states.
 
         Args:
             finalize_config (FinalizeSequenceSequencePrediction | FinalizeSequenceValuePrediction): A data class instance specific to the ML task containing task-specific metadata required for inference.

@@ -3,6 +3,7 @@ from pathlib import Path
 from typing import Union
 
 from ..data_exploration import show_null_columns
+from ..data_exploration._cleaning import _validate_completeness_threshold
 from ..utilities import save_dataframe_filename, load_dataframe
 
 from ..path_manager import make_fullpath
@@ -25,8 +26,9 @@ def _cleaner_core(df_in: pl.DataFrame, all_lowercase: bool) -> pl.DataFrame:
     # Cleaning rules
     cleaning_rules = {
         # 1. Comprehensive Punctuation & Symbol Normalization
-        # Remove invisible control characters
-        r'\p{C}+': '',
+        # Tabs, newlines and zero-width spaces separating words.
+        r'[\s\u200B]+': ' ',
+        r'[\p{Cc}\p{Bidi_Control}\u00AD\u2060\uFEFF]+': '',
         
         # Full-width to half-width
         # Numbers
@@ -38,6 +40,31 @@ def _cleaner_core(df_in: pl.DataFrame, all_lowercase: bool) -> pl.DataFrame:
         '₁': '1', '₂': '2', '₃': '3', '₄': '4', '₅': '5',
         '₆': '6', '₇': '7', '₈': '8', '₉': '9', '₀': '0',
         '⁺': '', '⁻': '', '₊': '', '₋': '',
+        # Unicode Roman numeral characters, preserving their spelling and case
+        'Ⅰ': 'I', 'Ⅱ': 'II', 'Ⅲ': 'III', 'Ⅳ': 'IV', 'Ⅴ': 'V', 'Ⅵ': 'VI',
+        'Ⅶ': 'VII', 'Ⅷ': 'VIII', 'Ⅸ': 'IX', 'Ⅹ': 'X', 'Ⅺ': 'XI', 'Ⅻ': 'XII',
+        'Ⅼ': 'L', 'Ⅽ': 'C', 'Ⅾ': 'D', 'Ⅿ': 'M',
+        'ⅰ': 'i', 'ⅱ': 'ii', 'ⅲ': 'iii', 'ⅳ': 'iv', 'ⅴ': 'v', 'ⅵ': 'vi',
+        'ⅶ': 'vii', 'ⅷ': 'viii', 'ⅸ': 'ix', 'ⅹ': 'x', 'ⅺ': 'xi', 'ⅻ': 'xii',
+        'ⅼ': 'l', 'ⅽ': 'c', 'ⅾ': 'd', 'ⅿ': 'm',
+        # Circled decimal digits and numbers
+        '⓪': '0', '①': '1', '②': '2', '③': '3', '④': '4', '⑤': '5',
+        '⑥': '6', '⑦': '7', '⑧': '8', '⑨': '9', '⑩': '10', '⑪': '11',
+        '⑫': '12', '⑬': '13', '⑭': '14', '⑮': '15', '⑯': '16', '⑰': '17',
+        '⑱': '18', '⑲': '19', '⑳': '20',
+        '㉑': '21', '㉒': '22', '㉓': '23', '㉔': '24', '㉕': '25',
+        '㉖': '26', '㉗': '27', '㉘': '28', '㉙': '29', '㉚': '30',
+        '㉛': '31', '㉜': '32', '㉝': '33', '㉞': '34', '㉟': '35',
+        '㊱': '36', '㊲': '37', '㊳': '38', '㊴': '39', '㊵': '40',
+        '㊶': '41', '㊷': '42', '㊸': '43', '㊹': '44', '㊺': '45',
+        '㊻': '46', '㊼': '47', '㊽': '48', '㊾': '49', '㊿': '50',
+        # Parenthesized list numbers retain their parentheses.
+        '⑴': '(1)', '⑵': '(2)', '⑶': '(3)', '⑷': '(4)', '⑸': '(5)',
+        '⑹': '(6)', '⑺': '(7)', '⑻': '(8)', '⑼': '(9)', '⑽': '(10)',
+        '⑾': '(11)', '⑿': '(12)', '⒀': '(13)', '⒁': '(14)', '⒂': '(15)',
+        '⒃': '(16)', '⒄': '(17)', '⒅': '(18)', '⒆': '(19)', '⒇': '(20)',
+        # Single-character spellings of common metric units
+        '㎏': 'kg', '㎎': 'mg', '㎜': 'mm', '㎝': 'cm', '㎞': 'km',
         # Uppercase Alphabet
         'Ａ': 'A', 'Ｂ': 'B', 'Ｃ': 'C', 'Ｄ': 'D', 'Ｅ': 'E', 'Ｆ': 'F',
         'Ｇ': 'G', 'Ｈ': 'H', 'Ｉ': 'I', 'Ｊ': 'J', 'Ｋ': 'K', 'Ｌ': 'L',
@@ -55,14 +82,31 @@ def _cleaner_core(df_in: pl.DataFrame, all_lowercase: bool) -> pl.DataFrame:
         '（': '(', '）': ')', '？': '?', '！': '!', '～': '~', '＠': '@', '＃': '#', '＋': '+', '－': '-',
         '＄': '$', '％': '%', '＾': '^', '＆': '&', '＊': '*', '＼': '-', '｜': '|', '≈':'=', '·': '', '⋅': '',
         '¯': '-', '＿': '-',
+        # Additional width variants and typographical punctuation
+        '．': '.', '｡': '.', '﹒': '.', '…': '.', '‥': '.', '／': '/',
+        '［': '[', '］': ']', '｛': '{', '｝': '}', '＜': '<', '＞': '>', '＝': '=',
+        '｀': '`', '＂': '', '＇': '', '﹙': '(', '﹚': ')', '﹕': ':',
+        '﹔': ';', '﹖': '?', '﹗': '!', '〈': '<', '〉': '>',
+        '〔': '[', '〕': ']', '〖': '[', '〗': ']',
+        # Vertical forms produced by CJK typesetting and PDF extraction
+        '︵': '(', '︶': ')', '︷': '{', '︸': '}', '︙': '.', '︰': '.',
+        r'[︗︹︻﹇〘〚]': '[', r'[︘︺︼﹈〙〛]': ']',
+        r'[︽︿]': '<', r'[︾﹀]': '>', r'[︱︲]': '-',
+        r'[「」『』｢｣﹁﹂﹃﹄«»‹›„‟‚‛]': '',
+        # Small punctuation variants
+        '﹛': '{', '﹜': '}', '﹝': '[', '﹞': ']',
+        '﹟': '#', '﹠': '&', '﹡': '*', '﹢': '+', '﹤': '<', '﹥': '>',
+        '﹦': '=', '﹨': '_', '﹩': '$', '﹪': '%', '﹫': '@',
         
         # Commas (avoid commas in entries)
         '，': ';',
         ',': ';',
         '、':';',
+        r'[､﹐﹑︐︑]': ';',
+        '︒': '.', '︓': ':', '︔': ';', '︕': '!', '︖': '?',
         
         # Others
-        'σ': '',
+        r'(?i:σ)': '',
         '□': '',
         '©': '',
         '®': '',
@@ -74,7 +118,7 @@ def _cleaner_core(df_in: pl.DataFrame, all_lowercase: bool) -> pl.DataFrame:
         
         # Typographical standardization
         # Unify various dashes and hyphens to a standard hyphen
-        r'[—–―]': '-',
+        r'[‐‑‒—–―﹘﹣]': '-',
         r'−': '-',
         # remove various quote types
         r'[“”"]': '',
@@ -100,20 +144,20 @@ def _cleaner_core(df_in: pl.DataFrame, all_lowercase: bool) -> pl.DataFrame:
         
         # 4. Textual Null Standardization (New Step)
         # Convert common null-like text to actual nulls.
-        r'^(N/A|无|NA|NULL|NONE|NIL|-|\.|;|/|%|&)$': None,
+        r'(?i)^(N/A|无|NA|NULL|NONE|NIL|-|\.|;|/|%|&)$': None,
 
-        # 5. Final Nullification of Empty Strings
-        # After all cleaning, if a string is now empty, convert it to a null
-        r'^\s*$': None,
-        r'^$': None,
+        # 5. Joiners and variation selectors carry meaning inside text and
+        # emoji. A cell containing only these marks or spaces is empty.
+        r'^[\s\u200C\u200D\uFE0E\uFE0F]*$': None,
     }
     
     # Clean data
     try:
-        # Create a cleaner for every column in the dataframe
+        # Case-sensitive rules distinguish ａ from Ａ and ⅳ from Ⅳ. The
+        # null and sigma rules specify case-insensitive matching locally.
         all_columns = df_in.columns
         column_cleaners = [
-            DragonColumnCleaner(col, regex_rules=cleaning_rules, regex_case_insensitive=True) for col in all_columns
+            DragonColumnCleaner(col, regex_rules=cleaning_rules, regex_case_insensitive=False) for col in all_columns
         ]
         
         # Instantiate and run the main dataframe cleaner
@@ -186,7 +230,7 @@ def basic_clean_drop(input_filepath: Union[str,Path],
                      log_directory: Union[str,Path], 
                      targets: list[str], 
                      skip_targets: bool=False, 
-                     threshold: float=0.8, 
+                     threshold: float=0.6,
                      all_lowercase: bool=False):
     """
     Performs standardized cleaning followed by iterative removal of rows and 
@@ -209,14 +253,15 @@ def basic_clean_drop(input_filepath: Union[str,Path],
             This list guides the row-dropping logic.
         skip_targets (bool):
             If True, the columns listed in `targets` will be exempt from being dropped, 
-            even if they exceed the missing data threshold.
+            even if they are constant or fall below the required completeness.
         threshold (float):
-            The proportion of missing data required to drop a row or column. 
-            For example, 0.8 means a row/column will be dropped if 80% or more 
-            of its data is missing.
+            Minimum proportion of available values, from 0 to 1 inclusive.
+            For example, 0.6 keeps rows with at least 60% of their features present
+            and columns with values present in at least 60% of the remaining rows.
         all_lowercase (bool):
             Whether to normalize all text to lowercase.
     """
+    _validate_completeness_threshold(threshold)
     # handle log path
     log_path = make_fullpath(log_directory, make=True, enforce="directory")
     
@@ -272,8 +317,16 @@ def drop_macro_polars(df: pl.DataFrame,
     """
     High-performance implementation of iterative row/column pruning using Polars.
     Includes temporary Pandas conversion for visualization.
+
+    Rows with all available targets missing are removed before column pruning.
+    The threshold is the minimum fraction of available feature values per row,
+    and of available values per column among the remaining rows. A fraction
+    equal to the threshold passes. Floating-point NaNs are normalized to null
+    in the returned data. When skip_targets is True, target columns are exempt
+    from both constant-column and completeness pruning.
     """
-    df_clean = df.clone()
+    _validate_completeness_threshold(threshold)
+    df_clean = df.fill_nan(None)
     
     # --- Helper to generate plot safely ---
     def _plot_safe(df_pl: pl.DataFrame, filename: str):
@@ -293,38 +346,40 @@ def drop_macro_polars(df: pl.DataFrame,
     while master:
         initial_rows, initial_cols = df_clean.shape
         
-        # --- A. Drop Constant Columns ---
-        # Keep columns where n_unique > 1 (ignoring nulls). 
-        # By dropping nulls first, an all-null column returns n_unique=0, 
-        # and a [constant, null] column returns n_unique=1. Both are dropped.
-        cols_to_keep = [
-            col for col in df_clean.columns 
-            if df_clean[col].drop_nulls().n_unique() > 1
-        ]
-        df_clean = df_clean.select(cols_to_keep)
-        
-        # --- B. Drop Rows (Targets) ---
-        # Drop rows where ALL target columns are null
+        # --- A. Drop Rows (Targets) ---
+        # Identify targets before pruning so constant targets still participate
+        # in the row filter and can be protected by skip_targets.
         valid_targets = [t for t in targets if t in df_clean.columns]
         if valid_targets:
             df_clean = df_clean.filter(
                 ~pl.all_horizontal(pl.col(valid_targets).is_null())
             )
+
+        # --- B. Drop Constant Columns ---
+        # Keep columns where n_unique > 1 (ignoring nulls). 
+        # By dropping nulls first, an all-null column returns n_unique=0, 
+        # and a [constant, null] column returns n_unique=1. Protected targets stay.
+        cols_to_keep = [
+            col for col in df_clean.columns 
+            if (skip_targets and col in valid_targets) or df_clean[col].drop_nulls().n_unique() > 1
+        ]
+        df_clean = df_clean.select(cols_to_keep)
             
         # --- C. Drop Rows (Features Threshold) ---
-        # Drop rows where missing data fraction in FEATURE columns > threshold
         feature_cols = [c for c in df_clean.columns if c not in valid_targets]
         if feature_cols:
-            # We want to KEEP rows where (null_count / total_features) <= threshold
-            df_clean = df_clean.filter(
-                (pl.sum_horizontal(pl.col(feature_cols).is_null()) / len(feature_cols)) <= threshold
-            )
+            # Compare counts: Polars can round division by a scalar down at equality.
+            feature_count = len(feature_cols)
+            minimum_present = int(threshold * feature_count)
+            if minimum_present / feature_count < threshold:
+                minimum_present += 1
+            available_features = pl.sum_horizontal(pl.col(feature_cols).is_not_null())
+            df_clean = df_clean.filter(available_features >= minimum_present)
             
         # --- D. Drop Columns (Threshold) ---
-        # Drop columns where missing data fraction > threshold
         current_height = df_clean.height
-        if current_height > 0:
-            null_counts = df_clean.null_count().row(0) # tuple of counts
+        if current_height > 0 and df_clean.width > 0:
+            available_counts = df_clean.select(pl.all().count()).row(0)
             cols_to_drop = []
             
             for col_idx, col_name in enumerate(df_clean.columns):
@@ -332,8 +387,7 @@ def drop_macro_polars(df: pl.DataFrame,
                 if skip_targets and col_name in valid_targets:
                     continue
                 
-                missing_frac = null_counts[col_idx] / current_height
-                if missing_frac > threshold:
+                if available_counts[col_idx] / current_height < threshold:
                     cols_to_drop.append(col_name)
             
             if cols_to_drop:

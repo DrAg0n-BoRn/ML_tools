@@ -4,8 +4,11 @@ import numpy as np
 from pathlib import Path
 from typing import Union, Literal, Any, Optional
 
+from ..ML_finalize_handler import FinalizedFileHandler
+from ..schema import FeatureSchema
+
 from .._core import get_logger
-from ..keys._keys import PyTorchInferenceKeys, MLTaskKeys
+from ..keys._keys import PyTorchInferenceKeys, MLTaskKeys, PyTorchCheckpointKeys
 
 from ._base_inference import _CoreInferenceHandler, _ClassificationMixin, _ScalerMixin, _numpy_to_float_tensor
 
@@ -22,9 +25,13 @@ class DragonInferenceHandler(_CoreInferenceHandler, _ClassificationMixin, _Scale
     """
     Handles loading a PyTorch model's state dictionary and performing inference for tabular data.
     """
+    _finalized_tasks = (MLTaskKeys.REGRESSION, MLTaskKeys.MULTITARGET_REGRESSION,
+                        MLTaskKeys.BINARY_CLASSIFICATION, MLTaskKeys.MULTICLASS_CLASSIFICATION,
+                        MLTaskKeys.MULTILABEL_BINARY_CLASSIFICATION)
+
     def __init__(self,
                  model: nn.Module,
-                 state_dict: Union[str, Path],
+                 state_dict: Union[str, Path, FinalizedFileHandler],
                  task: Optional[Literal["regression", 
                                "binary classification", 
                                "multiclass classification", 
@@ -32,7 +39,7 @@ class DragonInferenceHandler(_CoreInferenceHandler, _ClassificationMixin, _Scale
                                "multilabel binary classification"]] = None,
                  device: str = 'cpu',
                  scaler: Optional[Union[str, Path]] = None,
-                 distribution_mode: bool = False):
+                 distribution_mode: Optional[bool] = None):
         """
         Initializes the handler for single-target and multi-target tabular tasks.
 
@@ -42,7 +49,7 @@ class DragonInferenceHandler(_CoreInferenceHandler, _ClassificationMixin, _Scale
             task (str, optional): The type of task. If None, it will be detected from the FinalizedFile or an error will be raised.
             device (str): The device to run inference on ('cpu', 'cuda', 'mps').
             scaler (str | Path | None): A path to a saved DragonScaler state.
-            distribution_mode (bool): If True, treats regression outputs as [mean + variance logits] and returns both the predicted mean and variance.
+            distribution_mode (bool | None): If True, interprets regression outputs as mean and variance logits. None restores the finalized setting, or defaults to False for legacy files.
         """
         # 1. Initialize Universal Core
         _CoreInferenceHandler.__init__(self, model=model, state_dict=state_dict, device=device, task=task)
@@ -52,7 +59,18 @@ class DragonInferenceHandler(_CoreInferenceHandler, _ClassificationMixin, _Scale
         _ScalerMixin.__init__(self)
         
         self._load_classification_metadata(self._file_handler.parse_classification_metadata())
-        self._load_scalers(scaler)
+        self._load_scalers(scaler, finalized_file=self._file_handler)
+        self.schema: Optional[FeatureSchema] = None
+        self.feature_names: Optional[list[str]] = None
+        if self._file_handler.is_bundle:
+            bundle = self._file_handler.bundle
+            self.schema = FeatureSchema.from_dict(bundle[PyTorchCheckpointKeys.SCHEMA])
+            self.feature_names = list(bundle[PyTorchCheckpointKeys.FEATURE_NAMES])
+            saved_distribution_mode = bundle[PyTorchCheckpointKeys.DISTRIBUTION_MODE]
+            if distribution_mode is not None and distribution_mode != saved_distribution_mode:
+                _LOGGER.error("distribution_mode conflicts with the finalized model's output interpretation.")
+                raise ValueError()
+            distribution_mode = saved_distribution_mode
         
         # --- Validation of resolved task ---
         valid_tasks = [
@@ -67,7 +85,7 @@ class DragonInferenceHandler(_CoreInferenceHandler, _ClassificationMixin, _Scale
             _LOGGER.error(f"'task' recognized as '{self.task}', but this inference handler only supports: {valid_tasks}.")
             raise ValueError()
         
-        self._distribution_mode = distribution_mode
+        self._distribution_mode = distribution_mode if distribution_mode is not None else False
         if self._distribution_mode and self.task not in [MLTaskKeys.REGRESSION, MLTaskKeys.MULTITARGET_REGRESSION]:
             _LOGGER.error("distribution_mode=True is only valid for 'regression' and 'multitarget regression' tasks.")
             raise ValueError()

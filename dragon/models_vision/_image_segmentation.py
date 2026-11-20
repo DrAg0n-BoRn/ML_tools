@@ -18,6 +18,8 @@ class DragonFCN(_BaseSegmentationWrapper):
 
     This wrapper allows for customizing the model backbone, input channels,
     and the number of output classes for transfer learning.
+    Only the main segmentation head is retained; auxiliary heads are removed
+    after loading pretrained weights.
     """
     def __init__(self,
                  num_classes: int,
@@ -64,6 +66,8 @@ class DragonDeepLabv3(_BaseSegmentationWrapper):
 
     This wrapper allows for customizing the model backbone, input channels,
     and the number of output classes for transfer learning.
+    Only the main segmentation head is retained; auxiliary heads are removed
+    after loading pretrained weights.
     """
     def __init__(self,
                  num_classes: int,

@@ -44,7 +44,8 @@ def isolation_forest_continuous(
     Returns:
         pd.Series: A boolean mask aligned with the input DataFrame index. True indicates an outlier.
     """
-    data_clean = _prepare_numeric_data(df=df_features, 
+    # Track row positions through cleaning, independently of duplicate index labels.
+    data_clean = _prepare_numeric_data(df=df_features.reset_index(drop=True), 
                                        ignore_columns=ignore_columns,
                                        columns=columns, 
                                        verbose=verbose, 
@@ -71,9 +72,9 @@ def isolation_forest_continuous(
     # Convert to boolean mask (True == Outlier)
     outlier_mask = (preds == -1)
     
-    # Realign with original dataframe index (fill dropped NaN rows with False)
+    # Assign by row position; preserve original labels and leave dropped rows False.
     result = pd.Series(False, index=df_features.index)
-    result.loc[data_clean.index] = outlier_mask
+    result.iloc[data_clean.index] = outlier_mask
     
     if verbose >= 2:
         _LOGGER.info(f"Isolation Forest detected {result.sum()} outlier samples.")
@@ -111,8 +112,9 @@ def isolation_forest(
     Note:
     - Columns not explicitly provided in `treat_as_continuous` or `treat_as_categorical` will be automatically inferred based on pandas data types.
     """
+    # Track row positions through cleaning, independently of duplicate index labels.
     data_clean = _prepare_mixed_data(
-        df=df_features, 
+        df=df_features.reset_index(drop=True), 
         treat_as_continuous=treat_as_continuous, 
         treat_as_categorical=treat_as_categorical,
         ignore_columns=ignore_columns,
@@ -139,7 +141,7 @@ def isolation_forest(
     outlier_mask = (preds == -1)
     
     result = pd.Series(False, index=df_features.index)
-    result.loc[data_clean.index] = outlier_mask
+    result.iloc[data_clean.index] = outlier_mask
     
     if verbose >= 2:
         _LOGGER.info(f"Categorical Isolation Forest detected {result.sum()} outlier samples.")

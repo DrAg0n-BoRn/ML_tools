@@ -1,5 +1,7 @@
 import sqlite3
 import pandas as pd
+from contextlib import contextmanager
+from collections.abc import Generator
 from pathlib import Path
 from typing import Union, Any, Optional, Literal
 
@@ -15,6 +17,47 @@ __all__ = [
 ]
 
 
+class _DragonSQLConnection(sqlite3.Connection):
+    """Keeps pandas transaction calls inside the enclosing DragonSQL transaction."""
+
+    _defer_transaction_end: bool = False
+
+    def commit(self) -> None:
+        """Commits when the enclosing write operation has finished."""
+        if not self._defer_transaction_end:
+            super().commit()
+
+    def rollback(self) -> None:
+        """Rolls back when the enclosing write operation has finished."""
+        if not self._defer_transaction_end:
+            super().rollback()
+
+    @contextmanager
+    def _write_savepoint(self) -> Generator[None, None, None]:
+        """Rolls back a failed write while retaining earlier transaction work."""
+        cursor = self.cursor()
+        previous_defer = self._defer_transaction_end
+        try:
+            # A surrounding transaction keeps RELEASE from committing the write.
+            if not self.in_transaction:
+                cursor.execute("BEGIN")
+            cursor.execute("SAVEPOINT dragon_sql_write")
+            self._defer_transaction_end = True
+            try:
+                yield
+                cursor.execute("RELEASE SAVEPOINT dragon_sql_write")
+            except BaseException:
+                # SQLite can end the entire transaction after an engine error
+                # or an explicit ROLLBACK conflict policy.
+                if self.in_transaction:
+                    cursor.execute("ROLLBACK TO SAVEPOINT dragon_sql_write")
+                    cursor.execute("RELEASE SAVEPOINT dragon_sql_write")
+                raise
+        finally:
+            self._defer_transaction_end = previous_defer
+            cursor.close()
+
+
 class DragonSQL:
     """
     A user-friendly context manager for handling SQLite database operations.
@@ -22,6 +65,10 @@ class DragonSQL:
     This class abstracts the underlying sqlite3 connection and cursor management,
     providing simple methods to execute queries, create tables, and handle data
     insertion and retrieval using pandas DataFrames.
+
+    Changes are committed when the context exits successfully. If an exception
+    escapes the context, pending changes are rolled back, including table creation
+    and replacement. Calling commit() explicitly commits the work completed so far.
 
     Parameters
     ----------
@@ -54,30 +101,42 @@ class DragonSQL:
                 db_path = db_path.with_suffix(".db")
         
         self.db_path = make_fullpath(db_path, make=True, enforce="file")
-        self.conn: Optional[sqlite3.Connection] = None
+        self.conn: Optional[_DragonSQLConnection] = None
         self.cursor: Optional[sqlite3.Cursor] = None
 
     def __enter__(self):
-        """Establishes the database connection and returns the manager instance."""
+        """Opens a database transaction and returns the manager instance."""
         try:
-            self.conn = sqlite3.connect(self.db_path)
+            self.conn = sqlite3.connect(self.db_path, factory=_DragonSQLConnection, autocommit=False)
             self.cursor = self.conn.cursor()
             _LOGGER.info(f"❇️ Successfully connected to database: {self.db_path}")
             return self
         except sqlite3.Error as e:
+            if self.conn:
+                self.conn.close()
+                self.conn = None
+                self.cursor = None
             _LOGGER.error(f"Database connection failed: {e}")
             raise  # Re-raise the exception after logging
 
     def __exit__(self, exc_type, exc_val, exc_tb):
-        """Commits changes and closes the database connection."""
+        """Commits on success, rolls back on failure, and closes the connection."""
         if self.conn:
-            if exc_type:  # If an exception occurred, rollback
-                self.conn.rollback()
-                _LOGGER.warning("Rolling back transaction due to an error.")
-            else:  # Otherwise, commit the transaction
-                self.conn.commit()
-            self.conn.close()
-            _LOGGER.info(f"Database connection closed: {self.db_path.name}")
+            try:
+                if exc_type:  # If an exception occurred, rollback
+                    self.conn.rollback()
+                    _LOGGER.warning("Rolling back transaction due to an error.")
+                else:  # Otherwise, commit the transaction
+                    self.conn.commit()
+            except sqlite3.Error as e:
+                _LOGGER.error(f"Failed to finish database transaction: {e}")
+                raise
+            finally:
+                # Closing also rolls back pending changes if committing failed.
+                self.conn.close()
+                self.conn = None
+                self.cursor = None
+                _LOGGER.info(f"Database connection closed: {self.db_path.name}")
 
     def create_table(self, table_name: str, schema: dict[str, str], if_not_exists: bool = True):
         """
@@ -176,7 +235,12 @@ class DragonSQL:
 
     def insert_many(self, table_name: str, data: list[dict[str, Any]]):
         """
-        Inserts multiple rows into the specified table in a single, efficient transaction.
+        Inserts multiple rows into the specified table within the current transaction.
+
+        Validates all row keys before inserting and binds values using the first
+        row's column order. If insertion fails, changes from this call are rolled
+        back. Earlier pending work can still be committed if the error is handled
+        inside the context.
 
         Parameters
         ----------
@@ -184,33 +248,58 @@ class DragonSQL:
             The name of the target table.
         data : List[Dict[str, Any]]
             A list of dictionaries, where each dictionary represents a row to be inserted.
-            All dictionaries should have the same keys.
+            All dictionaries must have the same non-empty set of keys.
+            Their key insertion order may differ.
         """
-        if not self.cursor:
+        if not self.cursor or not self.conn:
             _LOGGER.error("Database connection is not open.")
             raise sqlite3.Error()
+        if not isinstance(data, list) or not all(isinstance(row, dict) for row in data):
+            _LOGGER.error("The 'data' argument must be a list of dictionaries.")
+            raise TypeError()
         if not data:
             _LOGGER.warning("'insert_many' called with empty data list. No action taken.")
             return
         
         sanitized_table_name = sanitize_filename(table_name)
 
-        # Assume all dicts have the same keys as the first one
-        first_row = data[0]
-        columns = ', '.join(f'"{k}"' for k in first_row.keys())
-        placeholders = ', '.join(['?'] * len(first_row))
-        
-        # Create a list of tuples, where each tuple is a row of values
-        values_to_insert = [list(row.values()) for row in data]
+        column_names = list(data[0])
+        if not column_names:
+            _LOGGER.error("Rows passed to 'insert_many' must contain at least one column.")
+            raise ValueError()
+
+        expected_columns = set(column_names)
+        values_to_insert = []
+        for row_number, row in enumerate(data, start=1):
+            if row.keys() != expected_columns:
+                missing = [name for name in column_names if name not in row]
+                extra = [name for name in row if name not in expected_columns]
+                _LOGGER.error(f"Row {row_number} has mismatched columns. Missing: {missing}. Extra: {extra}.")
+                raise ValueError()
+            values_to_insert.append(tuple(row[name] for name in column_names))
+
+        quoted_columns = ['"' + str(name).replace('"', '""') + '"' for name in column_names]
+        columns = ', '.join(quoted_columns)
+        placeholders = ', '.join(['?'] * len(column_names))
 
         query = f'INSERT INTO "{sanitized_table_name}" ({columns}) VALUES ({placeholders})'
         
-        self.cursor.executemany(query, values_to_insert)
+        try:
+            with self.conn._write_savepoint():
+                self.cursor.executemany(query, values_to_insert)
+        except sqlite3.Error as e:
+            _LOGGER.error(f"Bulk insertion into '{sanitized_table_name}' failed: {e}")
+            raise
         _LOGGER.info(f"➡️ Bulk inserted {len(values_to_insert)} rows into '{sanitized_table_name}'.")
         
     def insert_from_dataframe(self, table_name: str, df: pd.DataFrame, if_exists: Literal['fail', 'replace', 'append'] = 'append'):
         """
         Writes records from a pandas DataFrame to the specified SQL table.
+
+        Table creation, replacement, and row insertion participate in the current
+        DragonSQL transaction. If this call fails, its changes are rolled back.
+        Earlier pending work can still be committed if the error is handled inside
+        the context. Pandas handles column types and missing-value conversion.
 
         Parameters
         ----------
@@ -230,12 +319,19 @@ class DragonSQL:
         
         sanitized_table_name = sanitize_filename(table_name)
 
-        df.to_sql(
-            sanitized_table_name,
-            self.conn,
-            if_exists=if_exists,
-            index=False  # Typically, we don't want to save the DataFrame index
-        )
+        try:
+            # pandas calls commit()/rollback() internally. The savepoint defers
+            # those calls so the DragonSQL context owns the outer transaction.
+            with self.conn._write_savepoint():
+                df.to_sql(
+                    sanitized_table_name,
+                    self.conn,
+                    if_exists=if_exists,
+                    index=False  # Typically, we don't want to save the DataFrame index
+                )
+        except Exception as e:
+            _LOGGER.error(f"DataFrame insertion into '{sanitized_table_name}' failed: {e}")
+            raise
         _LOGGER.info(f"➡️ Wrote {len(df)} rows from DataFrame to table '{table_name}' using mode '{if_exists}'.")
         
     def list_tables(self) -> list[str]:

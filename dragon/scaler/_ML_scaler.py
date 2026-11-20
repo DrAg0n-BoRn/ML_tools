@@ -20,6 +20,8 @@ class DragonScaler:
     """
     Standardizes continuous features/targets by subtracting the mean and 
     dividing by the standard deviation.
+    
+    Accepts float32 or float64 tensors; transform() and inverse_transform() always return float32 on the input device.
     """
     def __init__(self,
                  mean: Optional[torch.Tensor] = None,
@@ -107,7 +109,17 @@ class DragonScaler:
         """
         Fits the scaler directly on a Tensor (Method B).
         Useful for targets or small datasets already in memory.
+
+        A single sample uses a standard deviation of 1, matching fit().
+
+        Raises:
+            ValueError: If the tensor is empty.
         """
+        if data.numel() == 0:
+            _LOGGER.error("Tensor is empty. Scaler cannot be fitted.")
+            raise ValueError()
+
+        data = data.float()
         if data.ndim == 1:
             data = data.reshape(-1, 1)
             
@@ -115,10 +127,15 @@ class DragonScaler:
         indices = list(range(num_features))
         
         mean = torch.mean(data, dim=0)
-        std = torch.std(data, dim=0)
+        if data.shape[0] < 2:
+            if verbose >= 1:
+                _LOGGER.warning("Only one sample found. Standard deviation set to 1.")
+            std = torch.ones_like(mean)
+        else:
+            std = torch.std(data, dim=0)
         
         # Handle constant values (std=0) to prevent division by zero
-        std = torch.where(std == 0, torch.tensor(1.0, device=data.device), std)
+        std = torch.where(std == 0, torch.ones_like(std), std)
         
         if verbose >= 2:
             _LOGGER.info(f"Scaler fitted on {data.shape[0]} samples for {num_features} columns.")
@@ -130,9 +147,9 @@ class DragonScaler:
         Applies standardization.
         """
         if self.mean_ is None or self.std_ is None or self.continuous_feature_indices is None:
-            # If not fitted, return as is
-            _LOGGER.warning("Scaler has not been fitted. Returning data without transformation.")
-            return data
+            # If not fitted, only convert to the output dtype
+            _LOGGER.warning("Scaler has not been fitted. Returning float32 data without standardization.")
+            return data.float()
         
         # Clone and convert to float for safe arithmetic operations
         data_clone = data.clone().float()
@@ -142,9 +159,9 @@ class DragonScaler:
         if input_is_1d:
             data_clone = data_clone.view(-1, 1)
 
-        # Ensure mean and std are on the same device as the data
-        mean = self.mean_.to(data.device)
-        std = self.std_.to(data.device)
+        # Ensure mean and std match the device and dtype used for arithmetic
+        mean = self.mean_.to(device=data_clone.device, dtype=data_clone.dtype)
+        std = self.std_.to(device=data_clone.device, dtype=data_clone.dtype)
         try:
             # Extract the columns to be scaled
             features_to_scale = data_clone[:, self.continuous_feature_indices]
@@ -172,8 +189,8 @@ class DragonScaler:
         Applies the inverse of the standardization transformation.
         """
         if self.mean_ is None or self.std_ is None or self.continuous_feature_indices is None:
-            _LOGGER.warning("Scaler has not been fitted. Returning data without inverse transformation.")
-            return data
+            _LOGGER.warning("Scaler has not been fitted. Returning float32 data without inverse standardization.")
+            return data.float()
         
         # Clone and convert to float for safe arithmetic operations
         data_clone = data.clone().float()
@@ -182,8 +199,8 @@ class DragonScaler:
         if input_is_1d:
             data_clone = data_clone.view(-1, 1)
         
-        mean = self.mean_.to(data.device)
-        std = self.std_.to(data.device)
+        mean = self.mean_.to(device=data_clone.device, dtype=data_clone.dtype)
+        std = self.std_.to(device=data_clone.device, dtype=data_clone.dtype)
         
         try:
             features_to_inverse = data_clone[:, self.continuous_feature_indices]

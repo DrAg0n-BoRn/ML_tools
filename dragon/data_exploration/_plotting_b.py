@@ -9,9 +9,11 @@ from typing import Union
 from pathlib import Path
 from joblib import Parallel, delayed
 
+from .._matplotlib_helpers import get_valid_seaborn_color
+
 from ..path_manager import make_fullpath, sanitize_filename
 from .._core import get_logger
-from .._helpers import wrap_text, get_valid_seaborn_color
+from .._helpers import wrap_text
 
 
 _LOGGER = get_logger("Data Exploration: Visualization")

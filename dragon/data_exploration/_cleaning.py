@@ -1,5 +1,6 @@
 import pandas as pd
 from pandas.api.types import is_numeric_dtype
+from numbers import Real
 from typing import Optional, Union
 from pathlib import Path
 
@@ -22,6 +23,16 @@ __all__ = [
     "clean_column_names",
     "standardize_percentages",
 ]
+
+
+def _validate_completeness_threshold(threshold: float) -> None:
+    """Checks that the minimum fraction of nonmissing values is in [0, 1]."""
+    if isinstance(threshold, bool) or not isinstance(threshold, Real):
+        _LOGGER.error("threshold must be a numeric proportion between 0 and 1.")
+        raise TypeError()
+    if not 0 <= float(threshold) <= 1:
+        _LOGGER.error("threshold must be between 0 and 1, inclusive.")
+        raise ValueError()
 
 
 def drop_constant_columns(df: pd.DataFrame, verbose: bool = True) -> pd.DataFrame:
@@ -47,127 +58,94 @@ def drop_constant_columns(df: pd.DataFrame, verbose: bool = True) -> pd.DataFram
         _LOGGER.error("Input must be a pandas DataFrame.")
         raise TypeError()
     
-    # make copy to avoid modifying original
-    df_clean = df.copy()
+    return _drop_constant_columns(df, protected=[], verbose=verbose)
 
-    original_columns = set(df.columns)
-    cols_to_keep = []
 
-    for col_name in df_clean.columns:
-        column = df_clean[col_name]
-        
-        # Keep a column if it has more than one unique value (nunique ignores NaNs by default)
-        if column.nunique(dropna=True) > 1:
-            cols_to_keep.append(col_name)
-
-    dropped_columns = original_columns - set(cols_to_keep)
+def _drop_constant_columns(df: pd.DataFrame, protected: list[str], verbose: bool = True) -> pd.DataFrame:
+    drop = (df.nunique(dropna=True) <= 1) & ~df.columns.isin(protected)
     if verbose:
-        if dropped_columns:
-            _LOGGER.info(f"🧹 Dropped {len(dropped_columns)} constant columns: {list(dropped_columns)}")
+        if drop.any():
+            dropped_columns = df.columns[drop].tolist()
+            _LOGGER.info(f"🧹 Dropped {len(dropped_columns)} constant columns: {dropped_columns}")
         else:
             _LOGGER.info("No constant columns found.")
-            
-    # Return a new DataFrame with only the columns to keep
-    df_clean = df_clean[cols_to_keep]
-    
-    if isinstance(df_clean, pd.Series):
-        df_clean = df_clean.to_frame()
-
-    return df_clean
+    return df.loc[:, ~drop].copy()
 
 
-def drop_rows_with_missing_data(df: pd.DataFrame, targets: Optional[list[str]], threshold: float = 0.7) -> pd.DataFrame:
+def drop_rows_with_missing_data(df: pd.DataFrame, targets: Optional[list[str]], threshold: float = 0.6) -> pd.DataFrame:
     """
     Drops rows from the DataFrame using a two-stage strategy:
     
     1. If `targets`, remove any row where all target columns are missing.
-    2. Among features, drop those with more than `threshold` fraction of missing values.
+    2. Keep rows where at least `threshold` of the feature values are nonmissing.
 
     Parameters:
         df (pd.DataFrame): The input DataFrame.
         targets (list[str] | None): List of target column names. 
-        threshold (float): Maximum allowed fraction of missing values in feature columns.
+        threshold (float): Minimum fraction of nonmissing features per row, from 0 to 1
+            inclusive. For example, 0.6 keeps a row with 60% features present.
 
     Returns:
         pd.DataFrame: A cleaned DataFrame with problematic rows removed.
     """
+    _validate_completeness_threshold(threshold)
+    target_names = targets or []
     df_clean = df.copy()
+    if target_names:
+        df_clean = df_clean.loc[_rows_with_targets(df_clean, target_names)]
+    return _drop_incomplete_rows(df_clean, target_names, threshold)
 
-    # Stage 1: Drop rows with all target columns missing
-    valid_targets = []
-    if targets:
-        # validate targets
-        missing_targets = [t for t in targets if t not in df_clean.columns]
-        if missing_targets:
-            _LOGGER.error(f"Target columns not found in DataFrame: {missing_targets}")
-            raise ValueError()
-        else:
-            valid_targets = targets
-        
-        # Only proceed if we actually have columns to check
-        if valid_targets:
-            target_na = df_clean[valid_targets].isnull().all(axis=1)
-            if target_na.any():
-                _LOGGER.info(f"🧹 Dropping {target_na.sum()} rows with all target columns missing.")
-                df_clean = df_clean[~target_na]
-            else:
-                _LOGGER.info("No rows found where all targets are missing.")
-        else:
-            _LOGGER.error("Targets list provided but no matching columns found in DataFrame.")
-            raise ValueError()
 
-    # Stage 2: Drop rows based on feature column missing values
-    feature_cols = [col for col in df_clean.columns if col not in valid_targets]
-    if feature_cols:
-        feature_na_frac = df_clean[feature_cols].isnull().mean(axis=1)
-        rows_to_drop = feature_na_frac[feature_na_frac > threshold].index # type: ignore
-        if len(rows_to_drop) > 0:
-            _LOGGER.info(f"🧹 Dropping {len(rows_to_drop)} rows with more than {threshold*100:.0f}% missing feature data.")
-            df_clean = df_clean.drop(index=rows_to_drop)
-        else:
-            _LOGGER.info(f"No rows exceed the {threshold*100:.0f}% missing feature data threshold.")
-    else:
+def _rows_with_targets(df: pd.DataFrame, targets: list[str]) -> pd.Series:
+    missing = [name for name in targets if name not in df.columns]
+    if missing:
+        _LOGGER.error(f"Target columns not found in DataFrame: {missing}")
+        raise ValueError(f"Target columns not found in DataFrame: {missing}")
+    keep = df[targets].notna().any(axis=1)
+    if not keep.all():
+        _LOGGER.info(f"🧹 Dropping {(~keep).sum()} rows with all target columns missing.")
+    return keep
+
+
+def _drop_incomplete_rows(df: pd.DataFrame, targets: list[str], threshold: float) -> pd.DataFrame:
+    features = df.loc[:, ~df.columns.isin(targets)]
+    if not len(features.columns):
         _LOGGER.warning("No feature columns available to evaluate.")
+        return df
+    keep = features.notna().mean(axis=1) >= threshold
+    if keep.all():
+        _LOGGER.info(f"All rows have at least {threshold*100:g}% available feature data.")
+        return df
+    _LOGGER.info(f"🧹 Dropping {(~keep).sum()} rows with less than {threshold*100:g}% available feature data.")
+    return df.loc[keep]
 
-    return df_clean
 
-
-def drop_columns_with_missing_data(df: pd.DataFrame, threshold: float = 0.7, show_nulls_after: bool = True, skip_columns: Optional[list[str]]=None) -> pd.DataFrame:
+def drop_columns_with_missing_data(df: pd.DataFrame, threshold: float = 0.6, show_nulls_after: bool = True, skip_columns: Optional[list[str]]=None) -> pd.DataFrame:
     """
-    Drops columns with more than `threshold` fraction of missing values.
+    Keeps columns with at least `threshold` fraction of nonmissing values.
 
     Parameters:
         df (pd.DataFrame): The input DataFrame.
-        threshold (float): Fraction of missing values above which columns are dropped.
+        threshold (float): Minimum fraction of rows with a nonmissing value, from 0
+            to 1 inclusive. For example, 0.6 keeps a column with 60% of its values present.
         show_nulls_after (bool): Prints `show_null_columns` after dropping columns. 
         skip_columns (list[str] | None): If given, these columns wont be included in the drop process. 
 
     Returns:
         pd.DataFrame: A new DataFrame without the dropped columns.
     """
-    # If skip_columns is provided, create a list of columns to check.
-    # Otherwise, check all columns.
-    cols_to_check = df.columns
-    if skip_columns:
-        # Use set difference for efficient exclusion
-        cols_to_check = df.columns.difference(skip_columns)
-
-    # Calculate the missing fraction only on the columns to be checked
-    missing_fraction = df[cols_to_check].isnull().mean()
-    
-    
-    cols_to_drop = missing_fraction[missing_fraction > threshold].index # type: ignore
-
-    if len(cols_to_drop) > 0:
-        _LOGGER.info(f"🧹 Dropping columns with more than {threshold*100:.0f}% missing data: {list(cols_to_drop)}")
+    _validate_completeness_threshold(threshold)
+    drop = (df.notna().mean() < threshold) & ~df.columns.isin(skip_columns or [])
+    if drop.any():
+        _LOGGER.info(f"🧹 Dropping columns with less than {threshold*100:g}% available data: {df.columns[drop].tolist()}")
         
-        result_df = df.drop(columns=cols_to_drop)
+        result_df = df.loc[:, ~drop]
         if show_nulls_after:
             print(show_null_columns(df=result_df))
         
         return result_df
     else:
-        _LOGGER.info(f"No columns have more than {threshold*100:.0f}% missing data.")
+        _LOGGER.info(f"No columns fall below {threshold*100:g}% available data.")
         return df
 
 
@@ -175,13 +153,13 @@ def drop_macro(df: pd.DataFrame,
                log_directory: Union[str,Path], 
                targets: list[str], 
                skip_targets: bool=False, 
-               threshold: float=0.7) -> pd.DataFrame:
+               threshold: float=0.6) -> pd.DataFrame:
     """
     Iteratively removes rows and columns with excessive missing data.
 
     This function performs a comprehensive cleaning cycle on a DataFrame. It
-    repeatedly drops columns with constant values, followed by rows and columns that exceed
-    a specified threshold of missing values. The process continues until the
+    repeatedly drops constant columns and rows and columns that fall below
+    the minimum fraction of nonmissing values. The process continues until the
     DataFrame's dimensions stabilize, ensuring that the interdependency between
     row and column deletions is handled. 
     
@@ -194,17 +172,16 @@ def drop_macro(df: pd.DataFrame,
         targets (list[str]): A list of column names to be treated as target
             variables. This list guides the row-dropping logic.
         skip_targets (bool, optional): If True, the columns listed in `targets`
-            will be exempt from being dropped, even if they exceed the missing
-            data threshold.
-        threshold (float, optional): The proportion of missing data required to drop
-            a row or column. For example, 0.7 means a row/column will be
-            dropped if 70% or more of its data is missing.
+            will be exempt from constant-column and completeness checks.
+        threshold (float, optional): Minimum fraction of nonmissing values, from 0
+            to 1 inclusive. At 0.6, a row needs at least 60% of its features present.
 
     Returns:
         pd.DataFrame: A new, cleaned DataFrame with offending rows and columns removed.
     """
-    # make a deep copy to work with
+    _validate_completeness_threshold(threshold)
     df_clean = df.copy()
+    active_targets = targets or []
     
     base_dir_path = make_fullpath(log_directory, make=True, enforce="directory")
     full_path = base_dir_path / "Missing Report"
@@ -227,17 +204,17 @@ def drop_macro(df: pd.DataFrame,
         # track rows and columns
         initial_rows, initial_columns = df_clean.shape
         
-        # drop constant columns
-        df_clean = drop_constant_columns(df=df_clean)
-        
-        # clean rows
-        df_clean = drop_rows_with_missing_data(df=df_clean, targets=targets, threshold=threshold)
+        # Remember which rows have a target before constant targets can be pruned.
+        target_rows = _rows_with_targets(df_clean, active_targets) if active_targets else None
+        protected = active_targets if skip_targets else []
+        df_clean = _drop_constant_columns(df_clean, protected)
+        if target_rows is not None:
+            df_clean = df_clean.loc[target_rows]
+        df_clean = _drop_incomplete_rows(df_clean, active_targets, threshold)
         
         # clean columns
-        if skip_targets:
-            df_clean = drop_columns_with_missing_data(df=df_clean, threshold=threshold, show_nulls_after=False, skip_columns=targets)
-        else:
-            df_clean = drop_columns_with_missing_data(df=df_clean, threshold=threshold, show_nulls_after=False)
+        df_clean = drop_columns_with_missing_data(df_clean, threshold=threshold, show_nulls_after=False, skip_columns=protected)
+        active_targets = [name for name in active_targets if name in df_clean.columns]
         
         # cleaned?
         remaining_rows, remaining_columns = df_clean.shape

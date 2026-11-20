@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Union, Optional
 import warnings
 
+from .._matplotlib_helpers import _get_consistent_palette
 from ..configuration._config_metrics import (_BaseRegressionFormat,
                                         FormatRegressionMetrics,
                                         FormatMultiTargetRegressionMetrics)
@@ -24,7 +25,6 @@ from ..configuration._config_metrics import (_BaseRegressionFormat,
 
 from ..path_manager import make_fullpath, sanitize_filename
 from .._core import get_logger
-from .._helpers import _get_consistent_palette
 from ..keys._config import _EvaluationConfig
 
 from ._radar_plots import (
@@ -256,6 +256,21 @@ def regression_metrics(
         save_dir (str | Path): Directory to save plots and report.
         config (RegressionMetricsFormat, optional): Formatting configuration object.
     """
+    _regression_metrics(y_true=y_true, y_pred=y_pred, save_dir=save_dir, config=config)
+
+
+def _regression_metrics(
+    y_true: np.ndarray,
+    y_pred: np.ndarray,
+    save_dir: Union[str, Path],
+    config: Optional[FormatRegressionMetrics] = None,
+    max_plot_points: Optional[int] = None
+):
+    """
+    Saves full-data regression reports with an optional limit on plotted points.
+    Sequence evaluation uses this helper to bound SVG size without sampling metrics.
+    Plot sampling uses a local fixed seed and does not alter NumPy's global RNG.
+    """
     format_config = config if config is not None else _BaseRegressionFormat()
     save_dir_path = make_fullpath(save_dir, make=True, enforce="directory")
     
@@ -282,15 +297,23 @@ def regression_metrics(
     _LOGGER.info(f"📝 Regression reports saved as '{report_path_txt.name}' and '{report_path_csv.name}'")
 
     # Generate Plots
-    residuals = y_true - y_pred
+    plot_y_true, plot_y_pred = y_true, y_pred
+    plot_note = ""
+    if max_plot_points is not None and len(y_true) > max_plot_points:
+        indices = np.random.default_rng(0).choice(len(y_true), max_plot_points, replace=False)
+        plot_y_true, plot_y_pred = y_true[indices], y_pred[indices]
+        plot_note = f"\nPlot sample: {max_plot_points:,} of {len(y_true):,} values"
+        _LOGGER.info(f"Sampling regression plots to {max_plot_points} points. Numeric reports use all {len(y_true)} values.")
+
+    residuals = plot_y_true - plot_y_pred
     abs_errors = np.abs(residuals)
     
-    _save_residual_plot(y_pred, residuals, format_config, save_dir_path / "residual_plot.svg", "Residual Plot")
-    _save_true_vs_pred_plot(y_true, y_pred, format_config, save_dir_path / "true_vs_predicted_plot.svg", "True vs. Predicted Values")
-    _save_residual_histogram(residuals, format_config, save_dir_path / "residuals_histogram.svg", "Distribution of Residuals")
-    _save_qq_plot(residuals, format_config, save_dir_path / "qq_plot.svg", "Q-Q Plot of Residuals")
-    _save_ecdf_plot(abs_errors, format_config, save_dir_path / "ecdf_errors.svg", "eCDF of Absolute Errors")
-    _save_error_boxplot(y_true, abs_errors, format_config, save_dir_path / "error_vs_target_boxplot.svg", "Error by Target")
+    _save_residual_plot(plot_y_pred, residuals, format_config, save_dir_path / "residual_plot.svg", "Residual Plot" + plot_note)
+    _save_true_vs_pred_plot(plot_y_true, plot_y_pred, format_config, save_dir_path / "true_vs_predicted_plot.svg", "True vs. Predicted Values" + plot_note)
+    _save_residual_histogram(residuals, format_config, save_dir_path / "residuals_histogram.svg", "Distribution of Residuals" + plot_note)
+    _save_qq_plot(residuals, format_config, save_dir_path / "qq_plot.svg", "Q-Q Plot of Residuals" + plot_note)
+    _save_ecdf_plot(abs_errors, format_config, save_dir_path / "ecdf_errors.svg", "eCDF of Absolute Errors" + plot_note)
+    _save_error_boxplot(plot_y_true, abs_errors, format_config, save_dir_path / "error_vs_target_boxplot.svg", "Error by Target" + plot_note)
     
     _LOGGER.info(f"📊 All single-target regression plots generated successfully.")
 

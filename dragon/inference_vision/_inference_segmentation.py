@@ -5,7 +5,9 @@ from pathlib import Path
 from typing import Union, Literal, Any, Optional, Callable
 from PIL import Image
 
-from ..path_manager._path_tools import make_fullpath
+from ..ML_finalize_handler import FinalizedFileHandler
+from ..vision_utilities._tiling import DragonTiler
+
 from .._core import get_logger
 from ..keys._keys import PyTorchInferenceKeys, MLTaskKeys
 
@@ -25,9 +27,11 @@ class DragonSegmentationInference(_BaseVisionInferenceHandler):
     Handles loading a PyTorch vision model's state dictionary and performing inference 
     for image segmentation tasks.
     """
+    _finalized_tasks = (MLTaskKeys.BINARY_SEGMENTATION, MLTaskKeys.MULTICLASS_SEGMENTATION,)
+
     def __init__(self,
                  model: nn.Module,
-                 state_dict: Union[str, Path],
+                 state_dict: Union[str, Path, FinalizedFileHandler],
                  task: Optional[Literal["binary segmentation", "multiclass segmentation"]] = None,
                  device: str = 'cpu',
                  transform_source: Optional[Union[str, Path, Callable]] = None):
@@ -179,7 +183,7 @@ class DragonSegmentationInference(_BaseVisionInferenceHandler):
             mask = mask.squeeze(0)
 
         # Resize mask back to original image size
-        mask_pil = Image.fromarray(mask.astype(np.uint8))
+        mask_pil = Image.fromarray(mask.astype(np.int32))
         mask_pil = mask_pil.resize(original_image.size, Image.Resampling.NEAREST)
         mask_resized = np.array(mask_pil)
 
@@ -260,50 +264,180 @@ class DragonSegmentationInference(_BaseVisionInferenceHandler):
             
         return pixel_counts
     
-    def predict_count_pixels_from_tiled_directory(self, directory_path: Union[str, Path],
+    def predict_count_pixels_from_tiled_directory(self, 
+                                                  directory_path: Union[str, Path],
                                                   valid_extensions: Optional[list[str]] = None,
                                                   verbose: int = 2) -> dict[str, int]:
         """
-        Predicts pixel counts for all images in a tiled directory. 
-        Assumes that the images are tiles of a larger image and that they are non-overlapping. 
-        The method aggregates pixel counts across all tiles.
-        
-        Images that have the 'overlapped' suffix will be ignored.
+        Counts fused source pixels from a DragonTiler project, excluding overlap/padding.
 
         Args:
-            directory_path (Union[str, Path]): The path to the directory containing tiled images.
-            valid_extensions (Optional[list[str]]): List of valid image file extensions. Defaults to common formats.
-            verbose (int): The verbosity level for logging.
+            directory_path (str | Path): Project directory, manifest path, or its images/
+                directory. A geometry manifest is now required; legacy filename-only
+                tile folders cannot identify padding or duplicate source pixels.
+            valid_extensions (list[str] | None): Retained for call compatibility. When
+                supplied, raises an error: the manifest must determine the complete tile set.
+            verbose (int): Verbosity level for logging.
 
         Returns:
-            dict[str, int]: A dictionary mapping class labels to their respective pixel counts across all images.
+            dict[str, int]: Class counts summed over all reconstructed source masks.
+                Use predict_count_pixels_from_tiles() to retain per-source counts.
         """
-        total_pixel_counts: dict[str, int] = {}
-        
-        dir_path = make_fullpath(directory_path, make=False, enforce="directory")
-        
-        found_images = self._iterate_directory_for_images(dir_path=dir_path, valid_extensions=valid_extensions)
-        
-        if not found_images:
-            if verbose >= 1:
-                _LOGGER.warning(f"No valid images found in directory: '{dir_path}' matching extensions: {valid_extensions}.")
-            return total_pixel_counts
-        
+        if valid_extensions is not None:
+            _LOGGER.error("Do not filter manifest-managed tiles by extension; complete coverage is required.")
+            raise ValueError()
+        path = Path(directory_path).expanduser().resolve()
+        if path.name == "images" and (path.parent / DragonTiler.MANIFEST_FILENAME).is_file():
+            path = path.parent
+        counts = self.predict_count_pixels_from_tiles(path, verbose=verbose)
+        total = {}
+        for source_counts in counts.values():
+            for class_name, count in source_counts.items():
+                total[class_name] = total.get(class_name, 0) + count
+        return total
+
+    def _labels_from_probabilities(self, probabilities: np.ndarray) -> np.ndarray:
+        if self.task == MLTaskKeys.BINARY_SEGMENTATION:
+            if probabilities.shape[0] != 1:
+                _LOGGER.error("Binary segmentation must return one probability channel.")
+                raise ValueError()
+            return (probabilities[0] >= self._classification_threshold).astype(np.int64)
+        return probabilities.argmax(axis=0).astype(np.int64)
+
+    def predict_from_tiles(self,
+                           tiler: Union[DragonTiler, str, Path],
+                           *, 
+                           output_dir: Optional[Union[str, Path]] = None,
+                           save_overlay: bool = True, 
+                           save_tile_overlays: bool = False,
+                           save_tile_predictions: bool = True, 
+                           verbose: int = 2) -> dict[str, dict[str, Any]]:
+        """
+        Predicts tiles and fuses probabilities in each original image's coordinates.
+
+        Args:
+            tiler (DragonTiler | str | Path): Tiler instance or project/manifest path.
+                Complete source coverage is required; dropped-mask holes raise an error.
+            output_dir (str | Path | None): New/empty result directory; defaults to a
+                unique inference/ directory inside the tile project.
+            save_overlay (bool): Saves full-source images with '_overlapped.png'.
+            save_tile_overlays (bool): Also saves overlays in original tile coordinates.
+            save_tile_predictions (bool): Saves raw model-grid labels/probabilities
+                per tile, together with the applied geometry in the inference manifest.
+            verbose (int): Verbosity level for logging.
+
+        Returns:
+            dict[str, dict[str, Any]]: Source IDs mapped to labels (H, W) and
+                probabilities (C, H, W), including C=1 for binary tasks. Arrays are
+                read-only NumPy memory maps backed by last_tiled_output_dir. Copy an
+                array before modifying it; retain that directory while using results.
+
+        Probabilities are restored through supported resize/padding/flip transforms,
+        cropped to valid pixels and averaged uniformly over overlapping tiles. Labels
+        are computed only after fusion. Padding never contributes to the result.
+        Crops and opaque transforms raise an error instead of guessing their geometry.
+        Disk-backed accumulation limits RAM usage; full-image overlays still need RAM.
+        Tiling metadata is unchanged; inference metadata/results live separately.
+        """
+        from tempfile import TemporaryDirectory
+
+        tiler, metadata, entries = self._prepare_tile_project(tiler)
+        root, run = self._start_tile_run(tiler, metadata, output_dir,
+                                       {"aggregation": "mean_probabilities", "save_overlay": save_overlay,
+                                        "save_tile_overlays": save_tile_overlays,
+                                        "save_tile_predictions": save_tile_predictions})
+        results = {}
+        for source_id, source in metadata["sources"].items():
+            width, height = source["size_wh"]
+            probability_path = root / "sources" / f"{source_id}_probabilities.npy"
+            label_path = root / "sources" / f"{source_id}_labels.npy"
+            probabilities = None
+            with TemporaryDirectory(prefix="coverage_", dir=root) as scratch:
+                coverage = np.lib.format.open_memmap(Path(scratch) / "coverage.npy", mode="w+", dtype=np.uint32, shape=(height, width))
+                coverage[:] = 0
+                for tile_id, record in entries[source_id]:
+                    with Image.open(tiler.project_dir / record["image_path"]) as source_tile:
+                        image = self._tile_input_image(source_tile)
+                    tensor, operations = self._transform_spatial_tile(image)
+                    raw = self.predict_numpy(tensor)
+                    restored = self._restore_tile_probabilities(raw[PyTorchInferenceKeys.PROBABILITIES],
+                                                               (tensor.shape[-1], tensor.shape[-2]), operations)
+                    window = metadata["config"]["window_size"]
+                    if restored.shape[1:] != (window, window) or np.any((restored < 0) | (restored > 1)):
+                        _LOGGER.error("Restored tile probabilities have invalid dimensions or values.")
+                        raise ValueError()
+                    if self.task == MLTaskKeys.BINARY_SEGMENTATION and restored.shape[0] != 1:
+                        _LOGGER.error("Binary segmentation must return one probability channel.")
+                        raise ValueError()
+                    if probabilities is None:
+                        probabilities = np.lib.format.open_memmap(probability_path, mode="w+", dtype=np.float32,
+                                                                 shape=(restored.shape[0], height, width))
+                        probabilities[:] = 0
+                    if probabilities.shape[0] != restored.shape[0]:
+                        _LOGGER.error("Probability channel count changed between tiles.")
+                        raise ValueError()
+                    left, top, right, bottom = record["source_box_xyxy"]
+                    x0, y0, x1, y1 = record["valid_box_xyxy"]
+                    probabilities[:, top:bottom, left:right] += restored[:, y0:y1, x0:x1]
+                    coverage[top:bottom, left:right] += 1
+                    entry = {"transformed_size_wh": [tensor.shape[-1], tensor.shape[-2]], "operations": operations}
+                    if save_tile_predictions:
+                        self._save_tile_arrays(root / "tiles" / f"{tile_id}.npz", raw)
+                        entry["raw_prediction"] = f"tiles/{tile_id}.npz"
+                    if save_tile_overlays:
+                        overlay = self._create_overlapped_image(image, {PyTorchInferenceKeys.LABELS: self._labels_from_probabilities(restored)})
+                        overlay.save(root / "tiles" / f"{tile_id}_overlapped.png")
+                        entry["overlay"] = f"tiles/{tile_id}_overlapped.png"
+                    run["tiles"][tile_id] = entry
+                if probabilities is None:
+                    _LOGGER.error(f"No prediction tiles are available for '{source_id}'.")
+                    raise ValueError()
+                labels = np.lib.format.open_memmap(label_path, mode="w+", dtype=np.int64, shape=(height, width))
+                for row in range(0, height, 256):
+                    counts = coverage[row:row + 256]
+                    if np.any(counts == 0):
+                        _LOGGER.error(f"Uncovered source pixels in '{source_id}'.")
+                        raise ValueError()
+                    block = probabilities[:, row:row + 256]
+                    block /= counts[None]
+                    labels[row:row + 256] = self._labels_from_probabilities(block)
+                labels.flush()
+                probabilities.flush()
+                # Close the temporary memory map before its directory is removed (Windows).
+                del counts, coverage
+            del labels, block, probabilities
+            prediction = {PyTorchInferenceKeys.LABELS: np.load(label_path, mmap_mode="r", allow_pickle=False),
+                          PyTorchInferenceKeys.PROBABILITIES: np.load(probability_path, mmap_mode="r", allow_pickle=False)}
+            entry = {"labels": f"sources/{source_id}_labels.npy", "probabilities": f"sources/{source_id}_probabilities.npy"}
+            if save_overlay:
+                with tiler.reconstruct_image(source_id) as image:
+                    overlay = self._create_overlapped_image(image, prediction)
+                    overlay.save(root / "sources" / f"{source_id}_overlapped.png")
+                entry["overlay"] = f"sources/{source_id}_overlapped.png"
+            results[source_id] = prediction
+            run["sources"][source_id] = entry
+            self._save_tile_run(root, run)
+        run["state"] = "complete"
+        self._save_tile_run(root, run)
         if verbose >= 2:
-            _LOGGER.info(f"Found {len(found_images)} images in directory: '{dir_path}'. Processing...")
-        
-        for img_path in found_images:
-            try:
-                inner_verbose = 3 if verbose >= 3 else (0 if verbose <= 0 else 1)
-                pixel_counts = self.predict_count_pixels_from_file(image_path=img_path, verbose=inner_verbose)
-            
-                # Aggregate counts
-                for class_name, count in pixel_counts.items():
-                    total_pixel_counts[class_name] = total_pixel_counts.get(class_name, 0) + count
-            except Exception as e:
-                _LOGGER.error(f"Error occurred while processing tile '{img_path}': {e}")
+            _LOGGER.info(f"Segmented {len(results)} source images. Results saved to '{root}'.")
+        return results
 
-        if verbose >= 3:
-            _LOGGER.info(f"Total pixel counts across all images in '{dir_path}': {total_pixel_counts}")
+    def predict_count_pixels_from_tiles(self, tiler, *, output_dir: Optional[Union[str, Path]] = None,
+                                        verbose: int = 2) -> dict[str, dict[str, int]]:
+        """
+        Predicts and counts classes once per original pixel, excluding tile padding.
 
-        return total_pixel_counts
+        Args:
+            tiler (DragonTiler | str | Path): Tiler instance or project/manifest path.
+            output_dir (str | Path | None): New/empty result directory for fused outputs.
+            verbose (int): Verbosity level for logging.
+
+        Returns:
+            dict[str, dict[str, int]]: Source IDs mapped to class names and pixel counts.
+                Counts are based on fused labels; overlapping pixels are counted once.
+        """
+        predictions = self.predict_from_tiles(tiler, output_dir=output_dir, save_overlay=False,
+                                              save_tile_predictions=False, verbose=verbose)
+        return {source_id: self._count_pixels(result[PyTorchInferenceKeys.LABELS])
+                for source_id, result in predictions.items()}

@@ -103,6 +103,7 @@ class DragonFaultyEntryManager:
         """
         Locates occurrences of target values within specified DataFrame columns 
         and registers them as active faulty entries.
+        Missing columns are logged and skipped without modifying the supplied dictionary.
         
         Args:
             targets (dict[str, ScalarValue]): A dictionary mapping column names 
@@ -120,15 +121,16 @@ class DragonFaultyEntryManager:
             _LOGGER.error("Targets dictionary cannot be empty.")
             raise ValueError()
         
-        dict_copy = targets.copy()
+        valid_targets: dict[str, ScalarValue] = {}
         
         # validate that all specified columns exist in the DataFrame
-        for col in dict_copy.keys():
+        for col, value in targets.items():
             if col not in self._df.columns:
                 _LOGGER.warning(f"Column '{col}' not found in DataFrame. Skipping this target.")
-                dict_copy.pop(col)
+            else:
+                valid_targets[col] = value
         
-        self._current_targets = dict_copy
+        self._current_targets = valid_targets
         self._current_id_map.clear()
         self._active_faulty_ids.clear()
         

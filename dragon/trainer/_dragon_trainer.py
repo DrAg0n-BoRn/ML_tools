@@ -194,8 +194,10 @@ class DragonTrainer(_BaseDragonTrainer):
             self._callbacks_hook('on_batch_end', batch_idx, logs=batch_logs)
         
         if total_samples == 0:
-            _LOGGER.warning("No samples processed in a train_step. Returning 0 loss.")
-            return {PyTorchLogKeys.TRAIN_LOSS: 0.0}
+            loader = self.train_loader
+            self._raise_empty_loader_error("Training", loader.dataset if loader is not None else None,
+                                          loader.batch_size if loader is not None else None,
+                                          loader.drop_last if loader is not None else False)
 
         return {PyTorchLogKeys.TRAIN_LOSS: running_loss / total_samples}
 
@@ -217,9 +219,11 @@ class DragonTrainer(_BaseDragonTrainer):
                 running_loss += loss.item() * features.size(0)
                 total_samples += features.size(0)
                 
-        if not self.validation_loader.dataset: # type: ignore
-            _LOGGER.warning("No samples processed in _validation_step. Returning 0 loss.")
-            return {PyTorchLogKeys.VAL_LOSS: 0.0}
+        if total_samples == 0:
+            loader = self.validation_loader
+            self._raise_empty_loader_error("Validation", loader.dataset if loader is not None else None,
+                                          loader.batch_size if loader is not None else None,
+                                          loader.drop_last if loader is not None else False)
         
         logs = {PyTorchLogKeys.VAL_LOSS: running_loss / total_samples}
         return logs

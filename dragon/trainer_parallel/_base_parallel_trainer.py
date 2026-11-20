@@ -1,6 +1,6 @@
 import os
 from abc import ABC, abstractmethod
-from typing import Optional, Union, Any
+from typing import Optional, Union, Any, NoReturn
 from pathlib import Path
 import torch
 import torch.distributed as dist
@@ -86,13 +86,14 @@ class _BaseParallelTrainer(ABC):
         
         if self.is_main_process():
             _LOGGER.info("Converting standard BatchNorm layers to SyncBatchNorm for DDP training.")
-        self.model = torch.nn.SyncBatchNorm.convert_sync_batchnorm(model)
+        self.model: nn.Module = torch.nn.SyncBatchNorm.convert_sync_batchnorm(model)
         
         # Move model to device and wrap in DDP
         self.model = self.model.to(self.device)
         self.model = DDP(self.model, device_ids=[self.local_rank], output_device=self.local_rank)
         
         self.optimizer = optimizer
+        self.scheduler: Optional[torch.optim.lr_scheduler.LRScheduler] = None
         # Move optimizer states to the device
         for state in self.optimizer.state.values():
             for k, v in state.items():
@@ -303,6 +304,84 @@ class _BaseParallelTrainer(ABC):
                 collate_fn=self.collate_fn
             )
     
+    def _raise_empty_loader_error(self, role: str) -> NoReturn:
+        """Report dataset and batching requirements for a failed distributed preflight."""
+        loader = self.train_loader if role == "Training" else self.validation_loader
+        dataset = self.train_dataset if role == "Training" else self.validation_dataset
+        dataset_size = len(dataset) if dataset is not None else 0  # type: ignore
+        batch_size = loader.batch_size if loader is not None else None
+        message = (f"{role} loader has no usable batches globally or on a required training rank: "
+                   f"dataset_size={dataset_size} samples/windows, batch_size={batch_size} per rank, "
+                   f"rank_count={self.world_size}.")
+        if role == "Training":
+            message += (" Distributed training uses drop_last=True. Reduce batch_size or rank_count, "
+                        "or provide at least batch_size * rank_count training samples/windows.")
+        else:
+            length = None
+            for source in (dataset, self.train_dataset):
+                seen = set()
+                while source is not None and id(source) not in seen:
+                    seen.add(id(source))
+                    length = getattr(source, "sequence_length", None)
+                    if length is not None:
+                        break
+                    source = getattr(source, "dataset", None)
+                if length is not None:
+                    break
+            if length is not None:
+                message += (f" sequence_length={length}. Increase the validation holdout size or reduce "
+                            "sequence_length so the holdout produces at least one valid window.")
+            else:
+                message += " Provide a non-empty validation dataset or increase the validation holdout size."
+        if self.is_main_process():
+            _LOGGER.error(message)
+        raise ValueError()
+
+    def _validate_fit_loaders(self) -> None:
+        """Check all ranks before any optimizer updates or training callbacks run."""
+        train_batches = len(self.train_loader) if self.train_loader is not None else -1
+        val_batches = len(self.validation_loader) if self.validation_loader is not None else -1
+        validation_requested = self.validation_dataset is not None or self.validation_loader is not None
+        local = torch.tensor([train_batches, val_batches, int(validation_requested), self._val_samples_limit()],
+                             dtype=torch.int64, device=self.device)
+        gathered = [torch.empty_like(local) for _ in range(self.world_size)]
+        dist.all_gather(gathered, local)
+        counts: list[list[int]] = [row.tolist() for row in gathered]
+        if any(row[0] <= 0 for row in counts):
+            self._raise_empty_loader_error("Training")
+        if len({row[0] for row in counts}) != 1:
+            _LOGGER.error("DDP training requires the same positive batch count on every rank.")
+            raise ValueError()
+        if any(row[2] for row in counts):
+            if not all(row[2] and row[1] >= 0 for row in counts):
+                _LOGGER.error("Validation was requested but a validation loader is missing on one or more ranks. "
+                              "Every rank must participate, including ranks with no local validation samples.")
+                raise ValueError()
+            if sum(row[3] for row in counts) == 0 or sum(row[1] for row in counts) == 0:
+                self._raise_empty_loader_error("Validation")
+
+    def _run_validation_step(self) -> dict[str, float]:
+        """Allow unequal local validation sizes without per-forward DDP collectives."""
+        wrapped_model = self.model
+        distributed_model = wrapped_model
+        while hasattr(distributed_model, "_orig_mod"):
+            distributed_model = getattr(distributed_model, "_orig_mod")
+        if not isinstance(distributed_model, DDP):
+            return self._validation_step()
+
+        # Synchronize buffers once while every rank participates. The task-specific
+        # steps may then skip padded samples or process no local samples at all.
+        if distributed_model.broadcast_buffers:
+            for buffer in distributed_model.module.buffers():
+                dist.broadcast(buffer, src=0)
+        self.model = distributed_model.module
+        try:
+            return self._validation_step()
+        finally:
+            distributed_model.training = self.model.training
+            wrapped_model.training = self.model.training
+            self.model = wrapped_model
+
     def _val_samples_limit(self) -> int:
         """Returns the exact number of valid samples for this specific GPU rank, excluding padding."""
         if self.validation_dataset is None:
@@ -328,28 +407,20 @@ class _BaseParallelTrainer(ABC):
         Sums raw metric totals and sample counts across GPUs to compute exact global averages,
         safely ignoring padded validation samples.
         """
-        val_samples = metrics.pop(DDPKeys.VALIDATION_SAMPLES, 0.0)
-        
-        synced_metrics = {}
-        for key in sorted(metrics.keys()):
-            value = metrics[key]
-            # Bundle the raw loss sum and the sample count into a single tensor
-            local_metrics = torch.tensor([value, val_samples], dtype=torch.float32, device=self.device)
-            dist.all_reduce(local_metrics, op=dist.ReduceOp.SUM)
-            
-            global_sum = local_metrics[0].item()
-            global_samples = local_metrics[1].item()
-            
-            if global_samples == 0:
-                synced_metrics[key] = 0.0
-            else:
-                synced_metrics[key] = global_sum / global_samples
-                
-        return synced_metrics
-    
+        keys = sorted(key for key in metrics if key != DDPKeys.VALIDATION_SAMPLES)
+        # Reduce the count even when no other metrics are present, without mutating logs.
+        totals = torch.tensor([metrics.get(DDPKeys.VALIDATION_SAMPLES, 0.0),
+                               *(metrics[key] for key in keys)], dtype=torch.float64, device=self.device)
+        dist.all_reduce(totals, op=dist.ReduceOp.SUM)
+        global_samples = totals[0].item()
+        if global_samples <= 0:
+            self._raise_empty_loader_error("Validation")
+        return {key: totals[index + 1].item() / global_samples for index, key in enumerate(keys)}
+
     def load_checkpoint(self, checkpoint_file: Union[str, Path]) -> None:
         """
-        Loads a saved checkpoint to resume training.
+        Loads model, optimizer, scheduler, epoch and history to resume training.
+        Older checkpoints without scheduler state remain loadable.
         
         Args:
             checkpoint_file (Union[str, Path]): Path to the checkpoint file.
@@ -387,6 +458,17 @@ class _BaseParallelTrainer(ABC):
                 if isinstance(v, torch.Tensor):
                     state[k] = v.to(self.device)
         
+        if PyTorchCheckpointKeys.SCHEDULER_STATE in checkpoint:
+            if self.scheduler is None:
+                _LOGGER.error("Checkpoint contains an LR scheduler state, but no scheduler is configured.")
+                raise ValueError()
+            self.scheduler.load_state_dict(checkpoint[PyTorchCheckpointKeys.SCHEDULER_STATE])
+            if self.is_main_process():
+                _LOGGER.info(f"Restored LR scheduler state for: {self.scheduler.__class__.__name__}")
+        elif self.scheduler is not None and self.is_main_process():
+            _LOGGER.warning("No scheduler state was found in the checkpoint. "
+                            "The configured scheduler retains its current state; saved patience and cooldown cannot be restored.")
+
         self.start_epoch = checkpoint[PyTorchCheckpointKeys.EPOCH] + 1
         self.history = checkpoint.get(PyTorchCheckpointKeys.HISTORY, {})
         
@@ -426,12 +508,19 @@ class _BaseParallelTrainer(ABC):
             batch_size (int): Batch size for training and validation.
             shuffle (bool): Whether to shuffle the training dataset each epoch.
             use_torch_compile (bool): If True, attempts to compile the model with torch.compile for potential speedups.
+
+        Raises:
+            ValueError: If any rank has no full training batches, training batch counts differ,
+                or requested validation has no samples globally. Empty local validation partitions
+                are allowed when other ranks have valid samples.
         """
         self.epochs = epochs
         self._create_dataloaders(batch_size, shuffle)
         
-        if self.train_loader is None:
-            _LOGGER.error("Train loader is not initialized")
+        self._validate_fit_loaders()
+        train_loader = self.train_loader
+        if train_loader is None:
+            _LOGGER.error("Training loader is not initialized.")
             raise ValueError()
 
         if use_torch_compile:
@@ -445,8 +534,8 @@ class _BaseParallelTrainer(ABC):
             epoch_logs: dict[str, Any] = {}
             
             # Crucial: set epoch for sampler to ensure proper shuffling across epochs
-            if hasattr(self.train_loader, 'sampler') and isinstance(self.train_loader.sampler, DistributedSampler):
-                self.train_loader.sampler.set_epoch(epoch)
+            if isinstance(train_loader.sampler, DistributedSampler):
+                train_loader.sampler.set_epoch(epoch)
             
             self._callbacks_hook('on_epoch_begin', epoch, logs=epoch_logs)
             
@@ -457,7 +546,7 @@ class _BaseParallelTrainer(ABC):
             
             # 2. Validate and synchronize exact metrics
             if self.validation_loader is not None:
-                val_logs = self._validation_step()
+                val_logs = self._run_validation_step()
                 val_logs = self._sync_val_metrics(val_logs)
                 epoch_logs.update(val_logs)
             

@@ -417,11 +417,11 @@ class DragonDatasetImageClassification(_BaseVisionDataset):
             t_class = t.__class__
             kwargs = {}
             
-            if t_name in TRANSFORM_REGISTRY:
+            if t_name in TRANSFORM_REGISTRY and hasattr(t, VisionTransformRecipeKeys.KWARGS):
                 _LOGGER.debug(f"Found '{t_name}' in TRANSFORM_REGISTRY.")
                 kwargs = getattr(t, VisionTransformRecipeKeys.KWARGS, {})
             else:
-                _LOGGER.debug(f"'{t_name}' not in registry. Attempting introspection...")
+                _LOGGER.debug(f"No explicit recipe kwargs for '{t_name}'. Attempting introspection...")
                 try:
                     sig = inspect.signature(t_class.__init__)
                     

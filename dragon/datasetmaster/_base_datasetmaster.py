@@ -13,7 +13,7 @@ from ..schema import FeatureSchema
 
 from ..path_manager import make_fullpath, sanitize_filename
 from .._core import get_logger
-from ..keys._keys import DatasetKeys, ScalerKeys
+from ..keys._keys import DatasetKeys, ScalerKeys, SchemaKeys
 
 
 _LOGGER = get_logger("DragonDataset")
@@ -137,6 +137,7 @@ class _BaseDatasetMaker(ABC):
         self._val_ds: Optional[_PytorchDataset] = None
         self._test_ds: Optional[_PytorchDataset] = None
         
+        self.schema: Optional[FeatureSchema] = None
         self.feature_scaler: Optional[DragonScaler] = None
         self.target_scaler: Optional[DragonScaler] = None
         
@@ -323,6 +324,7 @@ class _BaseDatasetMaker(ABC):
                                      label_dtype: torch.dtype, 
                                      schema: FeatureSchema, 
                                      verbose: int) -> tuple:
+        self.schema = schema
         if feature_scaler_arg == "fit":
             self.feature_scaler = None
             _apply_scaling = True
@@ -372,6 +374,10 @@ class _BaseDatasetMaker(ABC):
             if ds is not None:
                 ds._feature_scaler = self.feature_scaler # type: ignore
                 ds._target_scaler = self.target_scaler # type: ignore
+                setattr(ds, "schema", self.schema)
+                if hasattr(self, "sequence_length"):
+                    setattr(ds, "sequence_length", getattr(self, "sequence_length"))
+                    setattr(ds, "last_dataset_sequence", getattr(self, "last_dataset_sequence"))
 
     @property
     def train_dataset(self) -> Dataset:
@@ -588,6 +594,7 @@ class _BaseDatasetMaker(ABC):
         filepath = save_path / filename
         
         bundle = {
+            SchemaKeys.SCHEMA_DICT: self.schema.to_dict() if self.schema is not None else None,
             DatasetKeys.TRAIN_SUBSET: {
                 "features": self.train_dataset.features if self._train_ds else None, # type: ignore
                 "labels": self.train_dataset.labels if self._train_ds else None  # type: ignore
@@ -713,6 +720,8 @@ class _BaseDatasetMaker(ABC):
         instance._y_test_shape = (0,)
         
         # 2. Extract Metadata
+        schema_data = bundle.get(SchemaKeys.SCHEMA_DICT)
+        instance.schema = FeatureSchema.from_dict(schema_data) if schema_data is not None else None
         instance._feature_names = bundle.get(DatasetKeys.FEATURE_NAMES, [])
         instance._target_names = bundle.get(DatasetKeys.TARGET_NAMES, [])
         instance.class_map = bundle.get(DatasetKeys.CLASS_MAP, {})
@@ -750,6 +759,7 @@ class _BaseDatasetMaker(ABC):
                 ds._class_map = instance.class_map
                 ds._feature_scaler = instance.feature_scaler
                 ds._target_scaler = instance.target_scaler
+                setattr(ds, "schema", instance.schema)
                 return ds, features.shape, labels.shape
             return None, (0,0), (0,)
 

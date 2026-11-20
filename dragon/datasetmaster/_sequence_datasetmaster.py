@@ -26,6 +26,9 @@ class DragonDatasetSequenceAutoregressive(_BaseSequenceDataset):
     Creates windowed PyTorch datasets for autoregressive sequence tasks.
     Targets are extracted directly from the feature columns, allowing columns 
     to serve simultaneously as historical inputs and future outputs.
+
+    Validation and test sequence-to-sequence target windows stay within their
+    respective splits. Each split needs sequence_length rows for one full window.
     """
     def __init__(self, 
                 pandas_df: pandas.DataFrame,
@@ -127,6 +130,12 @@ class DragonDatasetSequenceExogenous(_BaseSequenceDataset):
     Creates windowed PyTorch datasets for exogenous sequence tasks.
     Targets are explicitly excluded from the input feature windows, 
     meaning the model only relies on independent (exogenous) variables to predict the targets.
+
+    Feature and target columns are selected before windowing. Overlapping windows
+    share the selected two-dimensional arrays.
+    
+    Validation and test target windows stay within their respective splits, requiring sequence_length held-out rows
+    for one full sequence-to-sequence target window.
     """
     def __init__(self, 
                  pandas_df: pandas.DataFrame,
@@ -206,22 +215,30 @@ class DragonDatasetSequenceExogenous(_BaseSequenceDataset):
                                target_names=self._target_names,
                                target_types=self._target_types)
         
+        # Columns selected while data is two-dimensional.
+        feature_values = data[:, feature_indices]
+        target_values = data[:, self._target_indices]
         n_windows = len(data) - self.sequence_length + 1
-        row_stride, col_stride = data.strides
-        
-        strided_data = numpy.lib.stride_tricks.as_strided(
-            data, 
-            shape=(n_windows, self.sequence_length, data.shape[1]), 
-            strides=(row_stride, row_stride, col_stride)
+
+        feature_row_stride, feature_col_stride = feature_values.strides
+        feature_windows = numpy.lib.stride_tricks.as_strided(
+            feature_values,
+            shape=(n_windows, self.sequence_length, len(feature_indices)),
+            strides=(feature_row_stride, feature_row_stride, feature_col_stride)
         )
-        
-        # Drop the last window for inputs and isolate ONLY exogenous features
-        features = strided_data[:-1][..., feature_indices]
+        # The final input window has no following target.
+        features = feature_windows[:-1]
         
         if self.prediction_mode == MLTaskKeys.EXOGENOUS_SEQUENCE_VALUE:
-            labels = data[self.sequence_length:, self._target_indices]
+            labels = target_values[self.sequence_length:]
         else: # exogenous-sequence-to-sequence
-            labels = strided_data[1:, :, self._target_indices]
+            target_row_stride, target_col_stride = target_values.strides
+            target_windows = numpy.lib.stride_tricks.as_strided(
+                target_values,
+                shape=(n_windows, self.sequence_length, len(self._target_indices)),
+                strides=(target_row_stride, target_row_stride, target_col_stride)
+            )
+            labels = target_windows[1:]
         
         subset_dataset = _PytorchSequenceDataset(features, labels,
                                labels_dtype=torch.float32,

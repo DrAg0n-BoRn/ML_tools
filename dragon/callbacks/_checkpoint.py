@@ -5,6 +5,7 @@ from pathlib import Path
 
 from ..keys._keys import PyTorchLogKeys, PyTorchCheckpointKeys
 from .._core import get_logger
+from .._helpers import atomic_output
 
 from ._base import _Callback
 
@@ -150,7 +151,8 @@ class DragonModelCheckpoint(_Callback):
         if hasattr(self.trainer, 'scheduler') and self.trainer.scheduler is not None: # type: ignore
             checkpoint_data[PyTorchCheckpointKeys.SCHEDULER_STATE] = self.trainer.scheduler.state_dict() # type: ignore
         
-        torch.save(checkpoint_data, filepath)
+        with atomic_output(filepath, overwrite=True, suffix=".tmp") as temporary:
+            torch.save(checkpoint_data, temporary)
         self._latest_checkpoint_path = filepath
         
         return filepath

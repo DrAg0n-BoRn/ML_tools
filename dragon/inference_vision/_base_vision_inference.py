@@ -1,3 +1,8 @@
+import json
+import os
+from uuid import uuid4
+from zipfile import ZIP_DEFLATED, ZipFile
+
 import torch
 from torch import nn
 import numpy as np
@@ -6,13 +11,20 @@ from typing import Union, Optional, Callable, Any
 from PIL import Image
 from abc import abstractmethod
 
-from ..vision_transformers._core_transforms import _load_recipe_and_build_transform
+from ..vision_transformers._geometry_helpers import (
+    apply_transform_with_geometry,
+    restore_probabilities,
+    restore_boxes,
+)
+
+from ..ML_finalize_handler import FinalizedFileHandler
+from ..vision_transformers._core_transforms import _load_recipe_and_build_transform, _build_transform_from_recipe
+from ..inference._base_inference import _CoreInferenceHandler, _ClassificationMixin
+from ..vision_utilities._tiling import DragonTiler
 
 from .._core import get_logger
-from ..keys._keys import VisionKeys
+from ..keys._keys import VisionKeys, PyTorchCheckpointKeys
 from ..path_manager import make_fullpath
-
-from ..inference._base_inference import _CoreInferenceHandler, _ClassificationMixin
 
 
 _LOGGER = get_logger("Vision Inference")
@@ -44,10 +56,10 @@ class _BaseVisionInferenceHandler(_CoreInferenceHandler, _ClassificationMixin):
     """
     def __init__(self,
                  model: nn.Module,
-                 state_dict: Union[str, Path],
+                 state_dict: Union[str, Path, FinalizedFileHandler],
                  device: str = 'cpu',
                  task: Optional[str] = None,
-                 transform_source: Optional[Union[str, Path, Callable]] = None):
+                 transform_source: Optional[Union[str, Path, Callable, dict[str, Any]]] = None):
         
         # 1. Initialize Universal Core
         _CoreInferenceHandler.__init__(self, model=model, state_dict=state_dict, device=device, task=task)
@@ -64,9 +76,21 @@ class _BaseVisionInferenceHandler(_CoreInferenceHandler, _ClassificationMixin):
         if hasattr(model, 'in_channels'):
             self.expected_in_channels = model.in_channels # type: ignore
             _LOGGER.info(f"Model expects {self.expected_in_channels} input channels.")
-        else:
+        elif not self._file_handler.is_bundle:
             _LOGGER.warning("Could not determine 'in_channels' from model. Defaulting to 3 (RGB). Modify with '.expected_in_channels'.")
         
+        if self._file_handler.is_bundle:
+            bundle = self._file_handler.bundle
+            saved_channels = bundle[PyTorchCheckpointKeys.IN_CHANNELS]
+            if hasattr(model, 'in_channels') and model.in_channels != saved_channels:
+                _LOGGER.error("Model input channels differ from the finalized metadata.")
+                raise ValueError()
+            self.expected_in_channels = saved_channels
+            if transform_source is not None:
+                _LOGGER.error("The FinalizedFile contains its inference recipe. Omit transform_source when loading the bundle.")
+                raise ValueError()
+            transform_source = bundle[PyTorchCheckpointKeys.TRANSFORM_RECIPE]
+
         if transform_source:
             self.set_transform(transform_source)
             self._is_transformed = True
@@ -85,12 +109,12 @@ class _BaseVisionInferenceHandler(_CoreInferenceHandler, _ClassificationMixin):
             # Fallback if no class map is present
             all_labels = list(range(100))
             
-        np.random.seed(42)
+        rng = np.random.RandomState(42)
         for i, label in enumerate(all_labels):
             if i < len(_VISION_PALETTE_50):
                 self._color_map[label] = _VISION_PALETTE_50[i]
             else:
-                self._color_map[label] = tuple(np.random.randint(0, 255, 3).tolist())
+                self._color_map[label] = tuple(rng.randint(0, 255, 3).tolist())
 
     def set_class_map(self, class_map: dict[str, int], force_overwrite: bool = False) -> None:
         """
@@ -103,7 +127,7 @@ class _BaseVisionInferenceHandler(_CoreInferenceHandler, _ClassificationMixin):
         super().set_class_map(class_map, force_overwrite)
         self._initialize_color_map()
 
-    def set_transform(self, transform_source: Union[str, Path, Callable]):
+    def set_transform(self, transform_source: Union[str, Path, Callable, dict[str, Any]]):
         """
         Sets or updates the inference transformation pipeline.
         """
@@ -117,11 +141,13 @@ class _BaseVisionInferenceHandler(_CoreInferenceHandler, _ClassificationMixin):
             except Exception as e:
                 _LOGGER.error(f"Failed to load transform from recipe '{transform_source}': {e}")
                 raise
+        elif isinstance(transform_source, dict):
+            self._transform = _build_transform_from_recipe(transform_source)
         elif isinstance(transform_source, Callable):
             _LOGGER.info("Inference transform has been set from a direct Callable.")
             self._transform = transform_source
         else:
-            _LOGGER.error(f"Invalid transform_source type: {type(transform_source)}. Must be str, Path, or Callable.")
+            _LOGGER.error(f"Invalid transform_source type: {type(transform_source)}. Must be str, Path, a recipe dictionary, or Callable.")
             raise TypeError()
 
     def predict_from_pil(self, image: Image.Image) -> tuple[Image.Image, dict[str, Any]]:
@@ -133,6 +159,12 @@ class _BaseVisionInferenceHandler(_CoreInferenceHandler, _ClassificationMixin):
         Returns:
             tuple[Image.Image, dict[str, Any]]: A tuple containing the overlapped PIL image and the prediction results as a dictionary.
         """
+        results = self._predict_from_pil_raw(image)
+        overlapped_image = self._create_overlapped_image(image, results)
+        return overlapped_image, results
+
+    def _predict_from_pil_raw(self, image: Image.Image) -> dict[str, Any]:
+        """Applies the existing callable transform without requiring an overlay."""
         if self._transform is None:
             _LOGGER.error("Cannot predict from PIL image: No transform has been set. Call .set_transform() or provide transform_source in __init__.")
             raise RuntimeError()
@@ -156,10 +188,7 @@ class _BaseVisionInferenceHandler(_CoreInferenceHandler, _ClassificationMixin):
                 _LOGGER.error(f"Transform must output a 3D (C, H, W) tensor, got {transformed_image.shape}.")
                 raise ValueError()
 
-        results = self.predict_numpy(transformed_image)
-        overlapped_image = self._create_overlapped_image(image, results)
-
-        return overlapped_image, results
+        return self.predict_numpy(transformed_image)
 
     def predict_from_file(self, 
                           image_path: Union[str, Path], 
@@ -295,6 +324,117 @@ class _BaseVisionInferenceHandler(_CoreInferenceHandler, _ClassificationMixin):
                     
         if verbose >= 2:
             _LOGGER.info(f"Successfully deleted {deleted_count} overlapped images from '{dir_path}'.")
+
+    @property
+    def last_tiled_output_dir(self) -> Optional[Path]:
+        """Returns the most recent tiled inference run directory, if one was started."""
+        return getattr(self, "_last_tiled_output_dir", None)
+
+    def _prepare_tile_project(self, tiler):
+        if isinstance(tiler, (str, Path)):
+            tiler = DragonTiler.load(tiler)
+        if not isinstance(tiler, DragonTiler):
+            _LOGGER.error("tiler must be a DragonTiler instance or a saved project/manifest path.")
+            raise TypeError()
+        report = tiler.validate("tiles")
+        if any(report["uncovered_pixels"].values()):
+            _LOGGER.error("Tiled inference requires complete source coverage. Recreate the project without empty-mask filtering.")
+            raise ValueError()
+        metadata = tiler.metadata
+        entries = {source_id: sorted(
+            ((tile_id, record) for tile_id, record in metadata["tiles"].items()
+             if record["source_id"] == source_id and record["state"] == "written"),
+            key=lambda item: (item[1]["source_box_xyxy"][1], item[1]["source_box_xyxy"][0], item[0]))
+            for source_id in metadata["sources"]}
+        return tiler, metadata, entries
+
+    def _start_tile_run(self, tiler, metadata: dict[str, Any], output_dir, options: dict[str, Any]) -> tuple[Path, dict[str, Any]]:
+        root = (Path(output_dir).expanduser().resolve() if output_dir is not None else
+                tiler.project_dir / "inference" / f"run_{uuid4().hex}")
+        if root.exists() and (not root.is_dir() or any(root.iterdir())):
+            _LOGGER.error(f"Inference output directory must be new or empty: '{root}'.")
+            raise ValueError()
+        root.mkdir(parents=True, exist_ok=True)
+        for name in ("sources", "tiles"):
+            (root / name).mkdir()
+        self._last_tiled_output_dir = root
+        run = {"format": "dragon-tiled-inference", "schema_version": 1,
+               "state": "running", "task": self.task, "project_id": metadata["project_id"],
+               "geometry_sha256": metadata["geometry_sha256"], "class_map": self._class_map,
+               "classification_threshold": self._classification_threshold,
+               "transform": repr(self._transform), "options": options,
+               "source_geometry": {key: {"image_path": value["image_path"], "size_wh": value["size_wh"]}
+                                   for key, value in metadata["sources"].items()},
+               "tile_geometry": {key: {k: record[k] for k in ("source_id", "source_box_xyxy", "valid_box_xyxy")}
+                                 for key, record in metadata["tiles"].items() if record["state"] == "written"},
+               "tiles": {}, "sources": {}}
+        self._save_tile_run(root, run)
+        return root, run
+
+    @staticmethod
+    def _save_tile_run(root: Path, run: dict[str, Any]) -> None:
+        path = root / "inference_manifest.json"
+        temporary = root / f".{uuid4().hex}.json.tmp"
+        try:
+            temporary.write_text(json.dumps(run, indent=4, ensure_ascii=False, allow_nan=False), encoding="utf-8")
+            os.replace(temporary, path)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+    @staticmethod
+    def _save_tile_arrays(path: Path, predictions: dict[str, Any]) -> None:
+        temporary = path.with_name(f".{uuid4().hex}.npz.tmp")
+        try:
+            arrays = {key: np.asarray(value) for key, value in predictions.items()}
+            if any(value.dtype.hasobject for value in arrays.values()):
+                _LOGGER.error("Tiled prediction fields must contain numeric arrays or strings, not Python objects.")
+                raise ValueError()
+            # An NPZ is a ZIP archive of named NPY arrays. Writing each entry
+            # avoids collisions with savez_compressed keyword parameters and
+            # keeps the archive format compatible with NumPy >= 2.0.
+            with temporary.open("xb") as stream:
+                with ZipFile(stream, mode="w", compression=ZIP_DEFLATED) as archive:
+                    for name, array in arrays.items():
+                        with archive.open(f"{name}.npy", mode="w", force_zip64=True) as entry:
+                            np.save(entry, array, allow_pickle=False)
+            os.replace(temporary, path)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+    def _tile_input_image(self, image: Image.Image) -> Image.Image:
+        modes = {1: "L", 3: "RGB", 4: "RGBA"}
+        if self.expected_in_channels not in modes:
+            _LOGGER.error("PIL tiled inference supports models with 1, 3 or 4 input channels.")
+            raise ValueError()
+        return image.convert(modes[self.expected_in_channels])
+
+    def _transform_spatial_tile(self, image: Image.Image) -> tuple[torch.Tensor, list[dict[str, Any]]]:
+        """
+        Applies the configured transform and obtains its recorded pixel geometry.
+
+        Uses the same transform instance loaded from transform_source. Geometry
+        adapters are maintained in vision_transformers; custom transforms can be
+        registered there without changing this handler or its prediction methods.
+        """
+        if self._transform is None:
+            _LOGGER.error("No inference transform is configured. Call set_transform() first.")
+            raise RuntimeError()
+        tensor, operations = apply_transform_with_geometry(self._transform, image)
+        if not isinstance(tensor, torch.Tensor) or tensor.ndim != 3:
+            _LOGGER.error("Inference transforms must return a tensor with shape (C, H, W).")
+            raise ValueError()
+        return tensor, operations
+
+    @staticmethod
+    def _restore_tile_probabilities(probabilities: np.ndarray, tensor_wh: tuple[int, int],
+                                    operations: list[dict[str, Any]]) -> np.ndarray:
+        """Delegates probability restoration to vision_transformers."""
+        return restore_probabilities(probabilities, tensor_wh, operations)
+
+    @staticmethod
+    def _restore_tile_boxes(boxes: np.ndarray, operations: list[dict[str, Any]]) -> np.ndarray:
+        """Delegates box restoration to vision_transformers."""
+        return restore_boxes(boxes, operations)
 
     @abstractmethod
     def predict_numpy(self, single_input: torch.Tensor) -> dict[str, Any]:

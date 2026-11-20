@@ -2,11 +2,6 @@ from ._feature_schema import (
     FeatureSchema
 )
 
-from ._gui_schema import (
-    create_guischema_template, 
-    make_multibinary_groups
-)
-
 from ._schema_ops import (
     finalize_feature_schema,
     apply_feature_schema,
@@ -27,9 +22,6 @@ from .._core import _imprimir_disponibles
 
 __all__ = [
     "FeatureSchema",
-    # GUI Schema
-    "create_guischema_template",
-    "make_multibinary_groups",
     # Schema Ops
     "finalize_feature_schema",
     "apply_feature_schema",

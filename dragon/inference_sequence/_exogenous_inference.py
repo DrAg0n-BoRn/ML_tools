@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Union, Optional, Literal
 
 from ..schema import FeatureSchema
+from ..ML_finalize_handler import FinalizedFileHandler
 
 from .._core import get_logger
 from ..keys._keys import MLTaskKeys, DatasetKeys
@@ -30,9 +31,11 @@ class DragonSequenceExogenousHandler(_BaseSequenceInferenceHandler):
     
     This handler automatically scales inputs and de-scales outputs.
     """
+    _finalized_tasks = (MLTaskKeys.EXOGENOUS_SEQUENCE_VALUE, MLTaskKeys.EXOGENOUS_SEQUENCE_SEQUENCE)
+
     def __init__(self,
                  model: nn.Module,
-                 state_dict: Union[str, Path],
+                 state_dict: Union[str, Path, FinalizedFileHandler],
                  schema: Union[str, Path, FeatureSchema],
                  scaler: Optional[Union[str, Path]],
                  target_types: Optional[dict[str, str]] = None,
@@ -44,7 +47,7 @@ class DragonSequenceExogenousHandler(_BaseSequenceInferenceHandler):
         Args:
             model (nn.Module): A trained model architecture that must output a dictionary mapping target names to their respective prediction tensors.
             state_dict (str | Path): Path to the saved .pth model state_dict file or a FinalizedFile format.
-            scaler (str | Path): File path to a saved DragonScaler state. This is required to correctly scale continuous inputs and de-scale predictions.
+            scaler (str | Path | None): External scaler file for legacy loading. Pass None for a self-contained FinalizedFile.
             schema (str | Path | FeatureSchema): The feature schema or a path to a directory containing the schema.
             target_types (dict[str, str], optional): A dictionary mapping target names to their types ('categorical', 'continuous').
             task (str, optional): The type of sequence task. If None, detected from file if a FinalizedFile is provided.

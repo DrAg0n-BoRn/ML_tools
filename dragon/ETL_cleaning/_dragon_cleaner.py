@@ -1,4 +1,5 @@
 import polars as pl
+from numbers import Integral
 from pathlib import Path
 from typing import Union, Optional
 
@@ -139,6 +140,7 @@ class DragonColumnCleaner:
                 rule_batch_size: int = 150):
         """
         Generates a preview report of unique values in the specified column after applying the current cleaning rules.
+        Verification failures affect only the current preview; configured checks are preserved.
         
         Args:
             csv_path (str | Path):
@@ -150,7 +152,7 @@ class DragonColumnCleaner:
             add_value_separator (bool):
                 If True, adds a separator line between each unique value in the report.
             rule_batch_size (int):
-                Splits the regex rules into chunks of this size. Helps prevent memory errors.
+                A positive integer specifying the number of regex rules per chunk. Helps prevent memory errors.
         """
         # Load DataFrame
         df, _ = load_dataframe(df_path=csv_path, use_columns=[self.column_name], kind="polars", all_strings=True)
@@ -176,18 +178,19 @@ class DragonColumnCleaner:
                                  keep_column_order=False)
         
         # Verify numerical casting if requested
+        can_verify_range = True
         if self._verify_numerical:
             try:
                 df_preview.select(pl.col(self.column_name).drop_nulls().cast(pl.Float64, strict=True))
             except Exception:
                 _LOGGER.warning(f"🔢 Numerical verification: Column '{self.column_name}' contains non-numerical values (besides None) after cleaning.")
-                # cancel range verification if requested
-                self._verify_continuous_range = None
+                # Skip range verification only for this preview.
+                can_verify_range = False
             else:
                 _LOGGER.info("🔢 Numerical verification: All values are numerical or None.")
         
         # verify continuous range if applicable
-        if self._verify_continuous_range is not None:
+        if can_verify_range and self._verify_continuous_range is not None:
             verify_continuous_range(data=df_preview, min_max=self._verify_continuous_range)
 
 
@@ -230,11 +233,18 @@ class DragonDataFrameCleaner:
             df (pl.DataFrame | pl.LazyFrame): 
                 The data to clean.
             rule_batch_size (int): 
-                Splits the regex rules into chunks of this size. Helps prevent memory errors.
+                A positive integer specifying the number of regex rules per chunk. Helps prevent memory errors.
 
         Returns:
             pl.DataFrame: The cleaned, collected DataFrame.
         """
+        if isinstance(rule_batch_size, bool) or not isinstance(rule_batch_size, Integral):
+            _LOGGER.error("The 'rule_batch_size' argument must be a positive integer.")
+            raise TypeError()
+        if rule_batch_size <= 0:
+            _LOGGER.error(f"The 'rule_batch_size' argument must be greater than 0. Received: {rule_batch_size}.")
+            raise ValueError()
+
         # 1. Validate Columns (Only if eager, or simple schema check if lazy)
         # Note: For LazyFrames, we assume columns exist or let it fail at collection.
         if isinstance(df, pl.DataFrame):
@@ -327,7 +337,7 @@ class DragonDataFrameCleaner:
             output_filepath (Union[str, Path]):
                 The full path, where the cleaned data file will be saved.
             rule_batch_size (int):
-                Splits the regex rules into chunks of this size. Helps prevent memory errors.
+                A positive integer specifying the number of regex rules per chunk. Helps prevent memory errors.
         """
         df, _ = load_dataframe(df_path=input_filepath, kind="polars", all_strings=True)
         

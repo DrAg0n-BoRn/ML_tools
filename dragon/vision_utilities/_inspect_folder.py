@@ -49,6 +49,8 @@ def inspect_folder(directory: Union[str, Path], save_dir_log: Optional[Union[str
     
     # Use rglob to recursively find all files
     for filepath in path_obj.rglob('*'):
+        if filepath.name in {"tiling_manifest.json", "inference_manifest.json"}:
+            continue
         if filepath.is_file():
             try:
                 # Using PIL to open is a reliable check. It's lazy and only reads the header.

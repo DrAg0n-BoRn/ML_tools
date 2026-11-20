@@ -5,6 +5,9 @@ from pathlib import Path
 from typing import Union, Literal, Any, Optional, Callable
 from PIL import Image, ImageDraw
 
+from ..ML_finalize_handler import FinalizedFileHandler
+from ..vision_utilities._tiling import DragonTiler
+
 from .._core import get_logger
 from ..keys._keys import PyTorchInferenceKeys, MLTaskKeys
 
@@ -24,9 +27,11 @@ class DragonVisionClassificationInference(_BaseVisionInferenceHandler):
     Handles loading a PyTorch vision model's state dictionary and performing inference 
     for image classification tasks.
     """
+    _finalized_tasks = (MLTaskKeys.BINARY_IMAGE_CLASSIFICATION, MLTaskKeys.MULTICLASS_IMAGE_CLASSIFICATION,)
+
     def __init__(self,
                  model: nn.Module,
-                 state_dict: Union[str, Path],
+                 state_dict: Union[str, Path, FinalizedFileHandler],
                  task: Optional[Literal["binary image classification", "multiclass image classification"]] = None,
                  device: str = 'cpu',
                  transform_source: Optional[Union[str, Path, Callable]] = None):
@@ -146,7 +151,13 @@ class DragonVisionClassificationInference(_BaseVisionInferenceHandler):
         }
 
     def _create_overlapped_image(self, original_image: Image.Image, predictions: dict[str, Any]) -> Image.Image:
-        """Helper method to create a PIL Image with the predicted class and probability written on it."""
+        """
+        Draws the predicted class and its probability on the original image.
+
+        For binary classification, the stored probability represents class 1.
+        Displays its complement when the predicted label is class 0, without
+        changing the prediction dictionary or the classification threshold.
+        """
         result_image = original_image.copy()
         draw = ImageDraw.Draw(result_image)
         
@@ -159,6 +170,9 @@ class DragonVisionClassificationInference(_BaseVisionInferenceHandler):
         else:
             prob_val = float(prob)
             
+        if self.task == MLTaskKeys.BINARY_IMAGE_CLASSIFICATION and label_id == 0:
+            prob_val = 1.0 - prob_val
+
         text = f"{label_name} ({prob_val:.2f})"
         
         # Fetch color from initialized map, fallback to a random color if missing
@@ -175,3 +189,53 @@ class DragonVisionClassificationInference(_BaseVisionInferenceHandler):
         draw.text((10, 10), text, fill=color)
         
         return result_image
+
+    def predict_from_tiles(self, 
+                           tiler: Union[DragonTiler, str, Path],
+                           *, 
+                           output_dir: Optional[Union[str, Path]] = None,
+                           save_overlay: bool = True, 
+                           verbose: int = 2) -> dict[str, dict[str, Any]]:
+        """
+        Reconstructs each original image and predicts one class for that image.
+
+        Args:
+            tiler (DragonTiler | str | Path): Tiler instance or saved project/manifest.
+                Complete image coverage is required, including original padding metadata.
+            output_dir (str | Path | None): New/empty result directory. Defaults to a
+                unique directory under the tile project's inference/ directory.
+            save_overlay (bool): Saves one <source_id>_overlapped.png per source.
+            verbose (int): Verbosity level for logging.
+
+        Returns:
+            dict[str, dict[str, Any]]: Source IDs mapped to the usual labels,
+                label_names and probabilities. Predictions and a separate inference
+                manifest are saved in last_tiled_output_dir. The tiling manifest
+                stays unchanged. There is no voting over tile classifications.
+
+        The reconstructed source passes through the existing classification transform.
+        Model input size and memory requirements therefore match whole-image inference.
+        """
+        tiler, metadata, _ = self._prepare_tile_project(tiler)
+        root, run = self._start_tile_run(tiler, metadata, output_dir,
+                                       {"aggregation": "reconstruct_then_classify", "save_overlay": save_overlay})
+        results = {}
+        for source_id in metadata["sources"]:
+            with tiler.reconstruct_image(source_id) as source:
+                image = self._tile_input_image(source)
+                prediction = self._predict_from_pil_raw(image)
+                self._save_tile_arrays(root / "sources" / f"{source_id}.npz", prediction)
+                entry = {"prediction": f"sources/{source_id}.npz"}
+                if save_overlay:
+                    # RGB is required for colored labels even for grayscale model inputs.
+                    overlay = self._create_overlapped_image(source.convert("RGB"), prediction)
+                    overlay.save(root / "sources" / f"{source_id}_overlapped.png")
+                    entry["overlay"] = f"sources/{source_id}_overlapped.png"
+                run["sources"][source_id] = entry
+                results[source_id] = prediction
+            self._save_tile_run(root, run)
+        run["state"] = "complete"
+        self._save_tile_run(root, run)
+        if verbose >= 2:
+            _LOGGER.info(f"Classified {len(results)} reconstructed images. Results saved to '{root}'.")
+        return results

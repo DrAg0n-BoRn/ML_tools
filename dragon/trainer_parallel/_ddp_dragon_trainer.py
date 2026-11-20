@@ -139,7 +139,7 @@ class DragonTrainerDDP(_BaseParallelTrainer):
             self._callbacks_hook('on_batch_end', batch_idx, logs=batch_logs)
         
         if total_samples == 0:
-            return {PyTorchLogKeys.TRAIN_LOSS: 0.0}
+            self._raise_empty_loader_error("Training")
 
         return {PyTorchLogKeys.TRAIN_LOSS: running_loss / total_samples}
 

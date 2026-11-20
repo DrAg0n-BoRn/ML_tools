@@ -1,15 +1,8 @@
-from ._ensemble_inference import (
-    DragonEnsembleInferenceHandler,
-    model_report
-)
-
+from ._ensemble_inference import DragonEnsembleInference
 from .._core import _imprimir_disponibles
 
 
-__all__ = [
-    "DragonEnsembleInferenceHandler",
-    "model_report"
-]
+__all__ = ["DragonEnsembleInference"]
 
 
 def info():

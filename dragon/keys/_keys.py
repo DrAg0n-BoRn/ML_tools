@@ -102,6 +102,7 @@ class DatasetKeys:
     JSON_REPORT_PREFIX = "dragon-dataset_report"
     
     # Sequence
+    EVALUATION_HISTORY_ROWS = "evaluation_history_rows"
     SEQUENCE_LENGTH = "sequence_length"
     PREDICTION_MODE = "prediction_mode"
     LAST_SEQUENCE = "last_dataset_sequence"
@@ -158,6 +159,21 @@ class PyTorchCheckpointKeys:
     TARGET_NAME = "target_name"
     TARGET_NAMES = "target_names"
     TARGET_TYPES = "target_types"
+    FEATURE_SCALING_ENABLED = "feature_scaling_enabled"
+    TARGET_SCALING_ENABLED = "target_scaling_enabled"
+
+    # Self-contained inference bundles
+    ARTIFACT_TYPE = "artifact_type"
+    FORMAT_VERSION = "format_version"
+    PACKAGE_VERSION = "package_version"
+    MODEL_ARCHITECTURE = "model_architecture"
+    SCHEMA = "schema"
+    FEATURE_NAMES = "feature_names"
+    SCALERS = "scalers"
+    TRANSFORM_RECIPE = "transform_recipe"
+    IN_CHANNELS = "in_channels"
+    DISTRIBUTION_MODE = "distribution_mode"
+    CUSTOM_METADATA = "custom_metadata"
 
 
 class UtilityKeys:

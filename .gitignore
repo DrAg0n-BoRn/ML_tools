@@ -12,3 +12,4 @@ test_dir
 .venv
 Icon?
 test_paths.py
+codex

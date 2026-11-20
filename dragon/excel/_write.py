@@ -10,9 +10,9 @@ from typing import Any, Mapping, Literal
 from itertools import chain
 import polars as pl
 
-from ..path_manager import make_fullpath
+from .._helpers import atomic_output
 
-from ._common import atomic_output, require, to_polars, LOGGER
+from ._common import require, to_polars, LOGGER
 from ._types import Frame
 
 
@@ -133,7 +133,7 @@ def save_workbook_dataframes(
     Returns:
         Path: Absolute path to the saved Excel file.
     """
-    path = make_fullpath(full_path)
+    path = Path(full_path).expanduser().resolve()
     if path.suffix.lower() != ".xlsx":
         LOGGER.error("Dataframe export writes .xlsx only.")
         raise ValueError()

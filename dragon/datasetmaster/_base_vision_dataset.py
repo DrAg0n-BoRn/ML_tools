@@ -4,6 +4,7 @@ from pathlib import Path
 import torch
 from torch.utils.data import Dataset
 import os
+from copy import deepcopy
 
 from ..vision_transformers._core_transforms import _save_recipe, _load_recipe
 from ..vision_utilities._inspect_folder import inspect_folder
@@ -210,6 +211,11 @@ class _BaseVisionDataset(ABC):
             VisionTransformRecipeKeys.PIPELINE: self._build_recipe_pipeline(),
             VisionTransformRecipeKeys.CONFIGURATION: self._config_kwargs
         }
+        # Training subsets carry the inference recipe, not their augmentation pipeline.
+        for dataset in (self._train_dataset, self._val_dataset, self._test_dataset):
+            if dataset is not None:
+                setattr(dataset, "transform_recipe", deepcopy(self.transform_recipe))
+
     
     def save_dataset_manifest(self, save_dir: Union[str, Path], filename: str = "dataset_manifest.json") -> None:
         """

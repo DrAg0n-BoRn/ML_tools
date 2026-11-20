@@ -4,7 +4,7 @@ A collection of machine learning pipelines and utilities, structured as modular 
 
 Modular scripts for data science workflows, including data exploration, ETL, model training, evaluation, and inference.
 
-Support for PyTorch-based models, ensemble learning (XGBoost, LightGBM), MICE imputation, and basic GUI factory classes for model deployment.
+The toolbox supports PyTorch models, ensemble learning (XGBoost, CatBoost, and LightGBM), MICE imputation, and desktop GUIs for inference with finalized models.
 
 ### Base Dependencies
 
@@ -118,7 +118,7 @@ constants
 
 ### 🌳 Ensemble Learning [ensemble]
 
-Comprehensive set of tools for typical data science workflows focused on **XGBoost** and **LightGBM**.
+Comprehensive set of tools for typical data science workflows focused on **XGBoost**, **CatBoost**, and **LightGBM**.
 
 ```Bash
 pip install "dragon-ml-toolbox[ensemble]"
@@ -128,10 +128,8 @@ pip install "dragon-ml-toolbox[ensemble]"
 
 ```Bash
 data_exploration
-ensemble_evaluation
+ensemble_training
 ensemble_inference
-ensemble_learning
-ensemble_optimization
 ETL_cleaning
 ETL_engineering
 imputation
@@ -214,9 +212,9 @@ path_manager
 
 ---
 
-### 🎰 GUI for Boosting Algorithms (XGBoost, LightGBM) [gui-boost]
+### 🎰 GUI for Boosting Algorithms (XGBoost, CatBoost, LightGBM) [gui-boost]
 
-GUI tools compatible with XGBoost and LightGBM models used for inference.
+Load the FinalizedFile saved by `DragonEnsembleTrainer.finalize()` with `DragonEnsembleGUI.from_finalizedfile(path)`, then call `.run()` to open the prediction form.
 
 ```Bash
 pip install "dragon-ml-toolbox[gui-boost]"
@@ -226,7 +224,8 @@ pip install "dragon-ml-toolbox[gui-boost]"
 
 ```Bash
 ensemble_inference
-GUI_tools
+GUI_ensemble
+GUI_schema
 IO
 path_manager
 schema
@@ -237,7 +236,7 @@ serde
 
 ### 🤖 GUI for PyTorch Models [gui-torch]
 
-GUI tools compatible with PyTorch models used for inference.
+Use `DragonTabularGUI`, `DragonSequenceGUI`, or `DragonVisionGUI` for the corresponding PyTorch task. Each class loads a FinalizedFile with `from_finalizedfile(path)` and opens its window with `.run()`.
 
 ```Bash
 pip install "dragon-ml-toolbox[gui-torch]"
@@ -246,17 +245,20 @@ pip install "dragon-ml-toolbox[gui-torch]"
 #### Modules:
 
 ```Bash
-GUI_tools
+GUI_tabular
+GUI_sequence
+GUI_vision
+GUI_schema
 IO
 keys
 models
 models_sequence
-models_vision # Requires: torchvision and Pillow
+models_vision
 inference
 inference_sequence
-inference_vision # Requires: torchvision and Pillow
-vision_transformers # Requires: torchvision and Pillow
-vision_utilities # Requires: torchvision and Pillow
+inference_vision
+vision_transformers
+vision_utilities
 scaler
 path_manager
 schema

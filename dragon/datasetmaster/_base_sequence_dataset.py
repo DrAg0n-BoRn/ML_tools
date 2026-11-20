@@ -12,7 +12,7 @@ from ..schema import FeatureSchema
 from ..IO import save_json
 from ..path_manager import make_fullpath
 from .._core import get_logger
-from ..keys._keys import DatasetKeys, MLTaskKeys, ScalerKeys
+from ..keys._keys import DatasetKeys, MLTaskKeys, ScalerKeys, SchemaKeys
 
 from ._base_datasetmaster import _BaseDatasetMaker
 
@@ -116,6 +116,12 @@ class _BaseSequenceDataset(_BaseDatasetMaker, ABC):
     """
     Abstract base class for sequence datasets.
     Handles shared chronological splitting, scaling, and validation logic.
+
+    Validation and test target windows belong entirely to their own splits.
+    Sequence-to-sequence subsets need at least sequence_length held-out rows
+    to produce one full target window. A split with H rows yields
+    max(H - sequence_length + 1, 0) windows. Requested shorter holdouts
+    raise ValueError; splits disabled with 0 or None remain allowed.
     """
     def __init__(self, 
                  pandas_df: pandas.DataFrame,
@@ -245,6 +251,23 @@ class _BaseSequenceDataset(_BaseDatasetMaker, ABC):
                 f"sequence length, or decrease the validation/test split percentages."
             )
             raise ValueError()
+
+        # Report actual held-out rows, excluding the earlier input history.
+        if self.prediction_mode in [MLTaskKeys.AUTOREGRESSIVE_SEQUENCE_SEQUENCE,
+                                    MLTaskKeys.EXOGENOUS_SEQUENCE_SEQUENCE]:
+            for split_name, split_size, holdout_rows in [
+                ("validation", self.validation_split, test_split_idx - val_split_idx),
+                ("test", self.test_split, total_size - test_split_idx)
+            ]:
+                if split_size > 0 and holdout_rows < self.sequence_length:
+                    _LOGGER.error(
+                        f"The {split_name} holdout contains {holdout_rows} rows, but "
+                        f"sequence-to-sequence evaluation requires at least "
+                        f"sequence_length={self.sequence_length} rows for one full target window. "
+                        f"Increase {split_name}_size to include at least {self.sequence_length} "
+                        f"held-out rows, or reduce sequence_length to fit within the holdout."
+                    )
+                    raise ValueError()
         
         # Train sequence
         X_train = features_df.iloc[:val_split_idx]
@@ -257,10 +280,11 @@ class _BaseSequenceDataset(_BaseDatasetMaker, ABC):
             _LOGGER.error("The total dataset size is smaller than the specified sequence length. Cannot extract a valid last sequence.")
             raise ValueError()
         
-        # Validation and Test sequences
-        # Clamp to 0 to prevent negative slicing
-        start_val = max(0, val_split_idx - self.sequence_length) if self.validation_split > 0 else val_split_idx
-        start_test = max(0, test_split_idx - self.sequence_length) if self.test_split > 0 else test_split_idx
+        # Sequence-to-value targets follow a full input window. Sequence-to-sequence
+        # targets are shifted by one row, so only one earlier input row is needed for the first target window to start at the held-out boundary.
+        history_rows = self._evaluation_history_rows
+        start_val = max(0, val_split_idx - history_rows) if self.validation_split > 0 else val_split_idx
+        start_test = max(0, test_split_idx - history_rows) if self.test_split > 0 else test_split_idx
         
         X_val = features_df.iloc[start_val : test_split_idx]
         X_test = features_df.iloc[start_test :]
@@ -328,6 +352,14 @@ class _BaseSequenceDataset(_BaseDatasetMaker, ABC):
     def _create_windowed_dataset(self, data: numpy.ndarray, verbose: int = 3) -> _PytorchSequenceDataset:
         """Abstract method to define logic for window striding and feature extraction."""
         pass
+
+    @property
+    def _evaluation_history_rows(self) -> int:
+        """Returns the input history needed before a held-out target split."""
+        if self.prediction_mode in [MLTaskKeys.AUTOREGRESSIVE_SEQUENCE_SEQUENCE,
+                                    MLTaskKeys.EXOGENOUS_SEQUENCE_SEQUENCE]:
+            return 1
+        return self.sequence_length
     
     @property
     def last_dataset_sequence(self) -> numpy.ndarray:
@@ -363,6 +395,7 @@ class _BaseSequenceDataset(_BaseDatasetMaker, ABC):
         filepath = save_path / filename
 
         bundle = {
+            SchemaKeys.SCHEMA_DICT: self.schema.to_dict() if self.schema is not None else None,
             DatasetKeys.TRAIN_SUBSET: {
                 "features": self.train_dataset.features if self._train_ds else None, # type: ignore
                 "labels": self.train_dataset.labels if self._train_ds else None # type: ignore
@@ -382,6 +415,7 @@ class _BaseSequenceDataset(_BaseDatasetMaker, ABC):
             DatasetKeys.TEST_SPLIT: self.test_split,
             DatasetKeys.PREDICTION_MODE: self.prediction_mode,
             DatasetKeys.SEQUENCE_LENGTH: self.sequence_length,
+            DatasetKeys.EVALUATION_HISTORY_ROWS: self._evaluation_history_rows,
             DatasetKeys.ID: self.id,
             ScalerKeys.FEATURE_SCALER: self.feature_scaler._get_state() if self.feature_scaler else None,
             ScalerKeys.TARGET_SCALER: self.target_scaler._get_state() if self.target_scaler else None,
@@ -442,6 +476,8 @@ class _BaseSequenceDataset(_BaseDatasetMaker, ABC):
         subsets. If a directory is provided instead of a file, it will attempt to 
         automatically resolve the `.pth` file using the default naming pattern.
         
+        Restores the class map on each reconstructed subset. 
+        
         Args:
             filepath (Union[str, Path]): The direct path to the `.pth` file, or a 
                 directory containing exactly one matching dataset bundle.
@@ -487,13 +523,23 @@ class _BaseSequenceDataset(_BaseDatasetMaker, ABC):
         instance.sequence_length = bundle.get(DatasetKeys.SEQUENCE_LENGTH)
         instance.validation_split = bundle.get(DatasetKeys.VALIDATION_SPLIT, 0.0)
         instance.test_split = bundle.get(DatasetKeys.TEST_SPLIT, 0.0)
-        instance._feature_names = bundle.get(DatasetKeys.FEATURE_NAMES, [])
+        schema_data = bundle.get(SchemaKeys.SCHEMA_DICT)
+        instance.schema = FeatureSchema.from_dict(schema_data) if schema_data is not None else None
+        instance._feature_names = list(instance.schema.feature_names) if instance.schema is not None else bundle.get(DatasetKeys.FEATURE_NAMES, [])
         instance._target_names = bundle.get(DatasetKeys.TARGET_NAMES, [])
         instance._id = bundle.get(DatasetKeys.ID, "")
         instance.class_map = bundle.get(DatasetKeys.CLASS_MAP, {})
         instance.classes = list() # not used in sequence datasets
         instance._target_types = bundle.get(DatasetKeys.TARGET_TYPES, {})
         instance._last_dataset_sequence = bundle.get(DatasetKeys.LAST_SEQUENCE)
+
+        # Older bundles used sequence_length rows of history for every mode.
+        saved_history_rows = bundle.get(DatasetKeys.EVALUATION_HISTORY_ROWS, instance.sequence_length)
+        expected_history_rows = instance._evaluation_history_rows
+        if saved_history_rows not in [expected_history_rows, instance.sequence_length]:
+            _LOGGER.error(f"Unsupported evaluation history length in dataset bundle: {saved_history_rows}.")
+            raise ValueError()
+        windows_to_skip = saved_history_rows - expected_history_rows
 
         # scalers
         f_scaler_state = bundle.get(ScalerKeys.FEATURE_SCALER)
@@ -515,23 +561,51 @@ class _BaseSequenceDataset(_BaseDatasetMaker, ABC):
             if split_data and split_data.get("features") is not None and split_data.get("labels") is not None:
                 features = split_data["features"]
                 labels = split_data["labels"]
+                if split_key in [DatasetKeys.VALIDATION_SUBSET, DatasetKeys.TEST_SUBSET] and windows_to_skip:
+                    removed_windows = min(windows_to_skip, len(features))
+                    features = features[windows_to_skip:]
+                    labels = labels[windows_to_skip:]
+                    if verbose and removed_windows:
+                        _LOGGER.warning(
+                            f"Removed {removed_windows} leading windows from legacy '{split_key}' "
+                            f"because their targets cross the split boundary. {len(features)} windows remain."
+                        )
                 ds = _PytorchSequenceDataset(
                     features=features.numpy(),
                     labels=labels.numpy(),
                     labels_dtype=labels.dtype,
                     features_dtype=features.dtype,
-                    feature_names=instance._feature_names,
+                    feature_names=instance.feature_names,
                     target_names=instance._target_names,
                     target_types=instance._target_types,
                 )
+                ds._class_map = instance.class_map
                 ds._feature_scaler = instance.feature_scaler
                 ds._target_scaler = instance.target_scaler
+                setattr(ds, "schema", instance.schema)
+                setattr(ds, "sequence_length", instance.sequence_length)
+                setattr(ds, "last_dataset_sequence", instance.last_dataset_sequence)
                 return ds, features.shape, labels.shape
             return None, (0,0), (0,)
 
         instance._train_ds, instance._X_train_shape, instance._y_train_shape = _build_ds(DatasetKeys.TRAIN_SUBSET)
         instance._val_ds, instance._X_val_shape, instance._y_val_shape = _build_ds(DatasetKeys.VALIDATION_SUBSET)
         instance._test_ds, instance._X_test_shape, instance._y_test_shape = _build_ds(DatasetKeys.TEST_SUBSET)
+
+        if instance.prediction_mode in [MLTaskKeys.AUTOREGRESSIVE_SEQUENCE_SEQUENCE,
+                                       MLTaskKeys.EXOGENOUS_SEQUENCE_SEQUENCE]:
+            for split_name, split_size, subset in [
+                ("validation", instance.validation_split, instance._val_ds),
+                ("test", instance.test_split, instance._test_ds)
+            ]:
+                if split_size > 0 and (subset is None or len(subset) == 0):
+                    _LOGGER.error(
+                        f"The loaded {split_name} dataset has no valid sequence-to-sequence windows. "
+                        f"Increase {split_name}_size to include at least "
+                        f"sequence_length={instance.sequence_length} held-out rows, or reduce "
+                        f"sequence_length to fit within the holdout, then rebuild the dataset bundle."
+                    )
+                    raise ValueError()
         
         if verbose:
             _LOGGER.info(

@@ -158,12 +158,22 @@ class DragonSequenceTransformer(_ArchitectureBuilder):
         self.sequence_length = sequence_length
         self._heads = heads
         
-        # Handle NLP features if present
-        self.nlp_indices = []
-        if getattr(schema, 'embedding_feature_names', None):
-            if schema.embedding_feature_names is not None:
-                self.nlp_indices = [schema.feature_names.index(name) for name in schema.embedding_feature_names]
-        
+        # Resolve the actual tensor layout before calculating feature indices.
+        # Exogenous datasets remove targets while preserving schema order.
+        self.input_feature_names = list(schema.feature_names)
+        if prediction_mode in [MLTaskKeys.EXOGENOUS_SEQUENCE_SEQUENCE, MLTaskKeys.EXOGENOUS_SEQUENCE_VALUE]:
+            self.input_feature_names = [name for name in self.input_feature_names if name not in targets]
+
+        # Preserve the declared embedding order within the projection.
+        self.nlp_indices = [
+            self.input_feature_names.index(name)
+            for name in (schema.embedding_feature_names or ())
+            if name in self.input_feature_names
+        ]
+        self.non_nlp_indices = [
+            i for i in range(len(self.input_feature_names)) if i not in self.nlp_indices
+        ]
+
         self.nlp_projection = None
         if self.nlp_indices:
             self.nlp_projection = nn.Sequential(
@@ -172,11 +182,9 @@ class DragonSequenceTransformer(_ArchitectureBuilder):
                 nn.Dropout(nlp_dropout)
             )
         
-        # Adjust input features based on prediction mode and NLP features
-        base_features = schema.number_of_features
-        if prediction_mode in [MLTaskKeys.EXOGENOUS_SEQUENCE_SEQUENCE, MLTaskKeys.EXOGENOUS_SEQUENCE_VALUE]:
-            base_features -= len(targets)
-        
+        # Count only the features that remain in the model input.
+        base_features = len(self.input_feature_names)
+
         if self.nlp_indices:
             self.in_features = (base_features - len(self.nlp_indices)) + nlp_project_dim
         else:
@@ -245,8 +253,7 @@ class DragonSequenceTransformer(_ArchitectureBuilder):
         # --- Handle NLP Features ---
         if self.nlp_projection is not None:
             # 1. Isolate non-NLP features
-            non_nlp_indices = [i for i in range(x.shape[-1]) if i not in self.nlp_indices]
-            x_standard = x[:, :, non_nlp_indices]
+            x_standard = x[:, :, self.non_nlp_indices]
             
             # 2. Project NLP features
             x_nlp = x[:, :, self.nlp_indices]

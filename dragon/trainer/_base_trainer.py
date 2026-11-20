@@ -1,4 +1,4 @@
-from typing import Literal, Union, Optional, Any
+from typing import Literal, Union, Optional, Any, NoReturn
 from pathlib import Path
 from torch.utils.data import DataLoader, Dataset
 import torch
@@ -10,10 +10,12 @@ from ..callbacks._checkpoint import DragonModelCheckpoint
 from ..callbacks._early_stop import _DragonEarlyStopping
 from ..callbacks._scheduler import _DragonLRScheduler
 from ..configuration._config_finalize import _FinalizeModelTraining
+from ..ML_finalize_handler._finalized_bundle import create_bundle, SUPPORTED_TASKS
 from ..configuration import DragonCheckpointConfig
 from ..evaluation import plot_losses
 from ..ML_utilities import inspect_pth_file, validate_torch_device
 from ..IO import train_logger
+from .._helpers import atomic_output
 
 from ..path_manager import make_fullpath
 from ..keys._keys import PyTorchCheckpointKeys, MagicWords, DragonTrainerKeys
@@ -118,6 +120,13 @@ class _BaseDragonTrainer(ABC):
         Shared logic to initialize standard DataLoaders. 
         Subclasses can call this inside their _create_dataloaders implementation.
         """
+        if train_dataset is None:
+            _LOGGER.error("Training dataset is not provided. Cannot create DataLoaders.")
+            raise ValueError()
+        # RandomSampler rejects empty datasets before fit can inspect the loader.
+        if len(train_dataset) == 0:
+            self._raise_empty_loader_error("Training", train_dataset, batch_size, drop_last=True)
+
         # Ensure stability on MPS devices by setting num_workers to 0
         loader_workers = 0 if self.device.type == 'mps' else self.dataloader_workers
         pin_memory = ("cuda" in self.device.type)
@@ -140,6 +149,35 @@ class _BaseDragonTrainer(ABC):
             pin_memory=pin_memory,
             collate_fn=collate_fn
         )
+
+    def _raise_empty_loader_error(self, role: str, dataset: Any, batch_size: Optional[int],
+                                  drop_last: bool = False) -> NoReturn:
+        """Report an unusable dataset or loader without treating it as a measured loss."""
+        dataset_size = len(dataset) if dataset is not None else 0
+        message = (f"{role} loader has no usable batches: dataset_size={dataset_size} samples/windows, "
+                   f"batch_size={batch_size}, rank_count=1, drop_last={drop_last}.")
+        if role == "Training":
+            message += " Reduce batch_size or provide more training samples/windows."
+        else:
+            length = self._get_dataset_attr(dataset, "sequence_length")
+            if length is None:
+                length = self._get_dataset_attr(getattr(self, "train_dataset", None), "sequence_length")
+            if length is not None:
+                message += (f" sequence_length={length}. Increase the validation holdout size or reduce "
+                            "sequence_length so the holdout produces at least one valid window.")
+            else:
+                message += " Provide a non-empty validation dataset or increase the validation holdout size."
+        _LOGGER.error(message)
+        raise ValueError()
+
+    def _validate_fit_loaders(self) -> None:
+        """Validate both loaders before loading checkpoints, compiling, or calling callbacks."""
+        for role, loader in (("Training", self.train_loader), ("Validation", self.validation_loader)):
+            if loader is None:
+                _LOGGER.error(f"{role} loader is not initialized. Provide its dataset before calling fit().")
+                raise ValueError()
+            if len(loader) == 0:
+                self._raise_empty_loader_error(role, loader.dataset, loader.batch_size, loader.drop_last)
 
     def _validate_checkpoint_arg(self, model_checkpoint: Union[Path, str]) -> Union[Path, str]:
         """Validates the model_checkpoint argument."""
@@ -210,7 +248,9 @@ class _BaseDragonTrainer(ABC):
     def _save_finalized_artifact(self, 
                                  finalize_config: _FinalizeModelTraining):
         """
-        Handles the common logic for saving the finalized model dictionary to disk.
+        Collects model, schema, scalers and inference preprocessing into a versioned bundle.
+        Custom datasets must expose their inference metadata or supply it through the finalization configuration.
+        Diffusion and autoencoder tasks retain their existing file format.
         """
         # handle save path
         dir_path = self._validate_save_dir(self.training_directory_root)
@@ -219,19 +259,24 @@ class _BaseDragonTrainer(ABC):
         # Add support for compiled model
         base_model: nn.Module = getattr(self.model, "_orig_mod", self.model) # type: ignore
         
-        # dynamically build the dictionary with core requirements
-        finalized_data = {
-            PyTorchCheckpointKeys.EPOCH: self.epoch,
-            PyTorchCheckpointKeys.MODEL_STATE: base_model.state_dict()
-        }
-        
-        # Map configuration attributes directly, ignoring None values and the filename itself
-        for key, value in vars(finalize_config).items():
-            if key != 'filename' and value is not None:
-                finalized_data[key] = value
-        
-        torch.save(finalized_data, full_path)
-        
+        if finalize_config.task in SUPPORTED_TASKS:
+            finalized_data = create_bundle(self, finalize_config)
+        else:
+            # Diffusion and its autoencoder keep their existing artifact contract.
+            finalized_data = {
+                PyTorchCheckpointKeys.EPOCH: self.epoch,
+                PyTorchCheckpointKeys.MODEL_STATE: base_model.state_dict()
+            }
+            for key, value in vars(finalize_config).items():
+                if key != 'filename' and value is not None:
+                    finalized_data[key] = value
+
+        if finalize_config.task not in SUPPORTED_TASKS:
+            torch.save(finalized_data, full_path)
+        else:
+            with atomic_output(full_path, overwrite=True, suffix=".tmp") as temporary:
+                torch.save(finalized_data, temporary)
+
         _LOGGER.info(f"Finalized model file saved to '{full_path}'")
         
         if full_path.is_file():
@@ -353,10 +398,15 @@ class _BaseDragonTrainer(ABC):
             shuffle (bool): Whether to shuffle the training data at each epoch.
             return_history_log (bool): If True, returns the training history log at the end of training.
             resume_from_checkpoint (str | Path | None): Optional path to a checkpoint to resume training.
+
+        Raises:
+            ValueError: If training produces no full batches or validation has no samples/windows.
+                Loaders are checked before checkpoint loading and training callbacks.
         """
         self.epochs = epochs
         self._batch_size = batch_size
         self._create_dataloaders(self._batch_size, shuffle) # type: ignore
+        self._validate_fit_loaders()
         
         if resume_from_checkpoint:
             self._load_checkpoint(resume_from_checkpoint)
@@ -371,14 +421,6 @@ class _BaseDragonTrainer(ABC):
         self.stop_training = False
 
         self._callbacks_hook('on_train_begin')
-        
-        if not self.train_loader:
-            _LOGGER.error("Train loader is not initialized.")
-            raise ValueError()
-        
-        if not self.validation_loader:
-            _LOGGER.error("Validation loader is not initialized.")
-            raise ValueError()
         
         for epoch in range(self.start_epoch, self.epochs + 1):
             self.epoch = epoch

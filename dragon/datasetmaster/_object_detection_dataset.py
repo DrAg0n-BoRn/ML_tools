@@ -1,4 +1,5 @@
 import random
+from math import isfinite
 import json
 from typing import Union, Optional, Callable, Any
 from pathlib import Path
@@ -12,6 +13,7 @@ from sklearn.model_selection import train_test_split
 
 from ..path_manager import make_fullpath
 from .._core import get_logger
+from .._detection_common._detection_helpers import _merge_detection_class_maps
 from ..keys._keys import VisionTransformRecipeKeys, ObjectDetectionKeys, MLTaskKeys, VisionDatasetManifestKeys
 
 from ._base_vision_dataset import _BaseVisionDataset
@@ -33,20 +35,21 @@ def _od_collate_fn(batch: list[tuple[torch.Tensor, dict[str, torch.Tensor]]]) ->
     This is required for models like Faster R-CNN, which accept a list
     of images of varying sizes.
     """
-    return tuple(zip(*batch)) # type: ignore
+    return [image for image, _ in batch], [target for _, target in batch]
 
 
 class _ObjectDetectionDataset(Dataset):
     """
     Internal helper class to load image-annotation pairs.
     
-    Loads an image as 'RGB' and parses its corresponding JSON annotation file
+    Loads an image in the configured PIL mode and parses its JSON annotation file
     to create the required target dictionary (boxes, labels).
     """
     def __init__(self, image_paths: list[Path], annotation_paths: list[Path], transform: Optional[Callable] = None):
         self.image_paths = image_paths
         self.annotation_paths = annotation_paths
         self.transform = transform
+        self.image_mode = "RGB"
         
         # --- Propagate 'classes' and 'class_map' if they exist ---
         self.classes: list[str] = []
@@ -58,39 +61,59 @@ class _ObjectDetectionDataset(Dataset):
     def __getitem__(self, idx):
         img_path = self.image_paths[idx]
         ann_path = self.annotation_paths[idx]
-        
         try:
-            # Open image safely to prevent file descriptor leaks
-            with open(img_path, 'rb') as f_img:
-                image = Image.open(f_img).convert("RGB")
-            
-            # Load and parse annotation
-            with open(ann_path, 'r') as f:
-                ann_data = json.load(f)
-            
-            # Get boxes and labels from JSON
-            boxes = ann_data[ObjectDetectionKeys.BOXES]  # Expected: [[x1, y1, x2, y2], ...]
-            labels = ann_data[ObjectDetectionKeys.LABELS] # Expected: [1, 2, 1, ...]
-            
-            # Convert to tensors
-            target: dict[str, Any] = {}
-            
-            if len(boxes) == 0:
-                target[ObjectDetectionKeys.BOXES] = torch.empty((0, 4), dtype=torch.float32)
-            else:
-                target[ObjectDetectionKeys.BOXES] = torch.as_tensor(boxes, dtype=torch.float32)
-            
-            target[ObjectDetectionKeys.LABELS] = torch.as_tensor(labels, dtype=torch.int64)
-            
-        except Exception as e:
-            _LOGGER.error(f"Error loading sample #{idx}: {img_path.name} / {ann_path.name}. Error: {e}")
-            # Fallback to the next index to prevent DataLoader collate crashes
-            return self.__getitem__((idx + 1) % len(self))
+            with Image.open(img_path) as source:
+                image = source.convert(self.image_mode)
+            with ann_path.open(encoding="utf-8") as stream:
+                annotation = json.load(stream)
+            target = self._read_target(annotation, image.size)
+        except (OSError, ValueError, TypeError, KeyError, RuntimeError, OverflowError) as error:
+            message = f"Invalid detection sample {img_path.name!r} / {ann_path.name!r}: {error}"
+            _LOGGER.error(message)
+            raise ValueError(message) from error
 
         if self.transform:
             image, target = self.transform(image, target)
-            
         return image, target
+
+    def _read_target(self, annotation: dict, size: tuple[int, int]) -> dict[str, torch.Tensor]:
+        """Reads source-pixel xyxy boxes and one foreground class ID per box."""
+        boxes = annotation[ObjectDetectionKeys.BOXES]
+        labels = annotation[ObjectDetectionKeys.LABELS]
+        if not isinstance(boxes, list) or not isinstance(labels, list) or len(boxes) != len(labels):
+            raise ValueError("Provide equally sized boxes and labels lists.")
+        if any(not isinstance(box, list) or len(box) != 4 or
+               any(type(x) not in (float, int) for x in box) for box in boxes):
+            raise ValueError("Each bounding box requires four numeric xyxy coordinates.")
+        if any(type(label) is not int or label <= 0 for label in labels):
+            raise ValueError("Each annotated object requires a positive integer class ID.")
+        if self.class_map and not set(labels).issubset(self.class_map.values()):
+            raise ValueError("Annotation contains a class ID absent from class_map.")
+
+        coords = torch.tensor(boxes, dtype=torch.float32).reshape(-1, 4)
+        width, height = size
+        if not (torch.isfinite(coords).all() and (coords[:, :2] >= 0).all()
+                and (coords[:, 2] <= width).all() and (coords[:, 3] <= height).all()
+                and (coords[:, 2:] > coords[:, :2]).all()):
+            raise ValueError(f"Boxes must have positive area and lie within the {width}x{height} image.")
+        target = {ObjectDetectionKeys.BOXES: coords,
+                  ObjectDetectionKeys.LABELS: torch.tensor(labels, dtype=torch.int64)}
+        if "iscrowd" in annotation:
+            crowd = annotation["iscrowd"]
+            if not isinstance(crowd, list) or len(crowd) != len(labels) or any(
+                type(value) not in (bool, int) or value not in (0, 1) for value in crowd
+            ):
+                raise ValueError("iscrowd requires one binary flag per box.")
+            target["iscrowd"] = torch.tensor(crowd, dtype=torch.int64)
+        if "area" in annotation:
+            areas = annotation["area"]
+            if not isinstance(areas, list) or len(areas) != len(labels) or any(
+                type(value) not in (float, int) or not isfinite(value) or value < 0 for value in areas
+            ):
+                raise ValueError("area requires one finite nonnegative area per box.")
+            target["area"] = torch.tensor(areas, dtype=torch.float64)
+        return target
+
 
 # Internal Paired Transform Helpers for Object Detection
 class _OD_PairedCompose:
@@ -124,9 +147,8 @@ class _OD_PairedRandomHorizontalFlip:
     
     def __call__(self, image: Image.Image, target: dict[str, Any]) -> tuple[Image.Image, dict[str, Any]]:
         if random.random() < self.p:
-            w, h = image.size
-            # Use new variable names to avoid linter confusion
-            flipped_image = TF.hflip(image) # type: ignore
+            w = image.width
+            flipped_image = image.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
             
             # Flip boxes
             boxes = target[ObjectDetectionKeys.BOXES].clone() # [N, 4]
@@ -137,7 +159,7 @@ class _OD_PairedRandomHorizontalFlip:
             boxes[:, 2] = w - target[ObjectDetectionKeys.BOXES][:, 0] # xmax'
             target[ObjectDetectionKeys.BOXES] = boxes
             
-            return flipped_image, target # type: ignore
+            return flipped_image, target
             
         return image, target
 
@@ -181,7 +203,9 @@ class DragonDatasetObjectDetection(_BaseVisionDataset):
         is a corresponding annotation `annotations/img_001.json`.
         
         The JSON file must contain "boxes" and "labels" keys:
-        `{"boxes": [[x1,y1,x2,y2], ...], "labels": [1, 2, ...]}`
+        `{"boxes": [[x1,y1,x2,y2], ...], "labels": [1, 2, ...]}`.
+        Use empty lists for an image without objects. COCO evaluation can also use
+        optional per-object `area` and `iscrowd` lists.
 
         Args:
             image_dir (str | Path): Path to the directory containing input images.
@@ -202,7 +226,7 @@ class DragonDatasetObjectDetection(_BaseVisionDataset):
         # Find all images
         image_files = sorted([
             p for p in img_path_obj.glob('*.*') 
-            if p.suffix.lower() in cls.IMG_EXTENSIONS
+            if p.is_file() and p.suffix.lower() in cls.IMG_EXTENSIONS
         ])
         
         if not image_files:
@@ -211,32 +235,35 @@ class DragonDatasetObjectDetection(_BaseVisionDataset):
 
         _LOGGER.info(f"Found {len(image_files)} images. Searching for matching .json annotations in {annotation_dir}...")
         
-        good_img_paths = []
-        good_ann_paths = []
+        pairs: dict[Path, Path] = {}
 
         for img_file in image_files:
             # Find annotation with same stem + .json
             ann_file = ann_path_obj / (img_file.stem + ".json")
             
-            if ann_file.exists():
-                good_img_paths.append(img_file)
-                good_ann_paths.append(ann_file)
+            if ann_file.is_file():
+                if ann_file in pairs:
+                    message = (f"Both {pairs[ann_file].name!r} and {img_file.name!r} match annotation "
+                               f"{ann_file.name!r}. Give each image and its annotation a unique shared stem.")
+                    _LOGGER.error(message)
+                    raise ValueError(message)
+                pairs[ann_file] = img_file
             else:
                 _LOGGER.warning(f"No corresponding .json annotation found for image: {img_file.name}")
         
-        if not good_img_paths:
+        if not pairs:
             _LOGGER.error("No matching image-annotation pairs were found.")
             raise FileNotFoundError()
             
-        _LOGGER.info(f"Successfully found {len(good_img_paths)} image-annotation pairs.")
-        maker.image_paths = good_img_paths
-        maker.annotation_paths = good_ann_paths
+        _LOGGER.info(f"Successfully found {len(pairs)} image-annotation pairs.")
+        maker.image_paths = list(pairs.values())
+        maker.annotation_paths = list(pairs)
         
         return maker
 
     def set_class_map(self, class_map: dict[str, int]) -> None:
         """
-        Sets a map of class_name -> pixel_value. This is used by the
+        Sets a map of class names to detection label IDs. This is used by the
         trainer for clear evaluation reports.
         
         **Important:** For object detection models, 'background' MUST
@@ -248,12 +275,13 @@ class DragonDatasetObjectDetection(_BaseVisionDataset):
         Args:
             class_map (Dict[str, int]): A dictionary mapping the string name to its integer label.
         """
-        if 'background' not in class_map or class_map['background'] != 0:
-            _LOGGER.warning("Object detection class map should include 'background' mapped to 0.")
-            raise ValueError()
-        
-        self.class_map = class_map
-        self.classes = list(class_map.keys())
+        if not isinstance(class_map, dict) or class_map.get("background") != 0 or len(class_map) < 2:
+            message = "Provide unique nonnegative integer class IDs, including 'background': 0 and a foreground class."
+            _LOGGER.error(message)
+            raise ValueError(message)
+
+        self.class_map = _merge_detection_class_maps(class_map)
+        self.classes = sorted(self.class_map, key=self.class_map.__getitem__)
         
         # Propagate to dataset subsets if they have already been created
         if self._is_split:
@@ -285,16 +313,17 @@ class DragonDatasetObjectDetection(_BaseVisionDataset):
             _LOGGER.warning("Data has already been split.")
             return
 
-        if val_size + test_size >= 1.0:
-            _LOGGER.error("The sum of val_size and test_size must be less than 1.")
-            raise ValueError()
+        if not (0 < val_size < 1 and 0 <= test_size < 1 and val_size + test_size < 1):
+            message = "val_size must be positive, test_size nonnegative, and their sum below 1."
+            _LOGGER.error(message)
+            raise ValueError(message)
         
         if not self.image_paths:
             _LOGGER.error("There is no data to split. Use .from_folders() first.")
             raise RuntimeError()
         
         # --- Manifest Tracking ---
-        self._split_config = {
+        split_config = {
             "val_size": val_size,
             "test_size": test_size,
             "random_state": random_state
@@ -326,6 +355,7 @@ class DragonDatasetObjectDetection(_BaseVisionDataset):
             self._test_dataset.classes = self.classes
             _LOGGER.info(f"Test set created with {len(self._test_dataset)} images.")
         else:
+            self._test_dataset = None
             val_imgs, val_anns = get_paths(val_test_indices)
         
         self._train_dataset = _ObjectDetectionDataset(train_imgs, train_anns, transform=None)
@@ -337,13 +367,16 @@ class DragonDatasetObjectDetection(_BaseVisionDataset):
         self._train_dataset.class_map = self.class_map
         self._val_dataset.class_map = self.class_map
 
+        self._split_config = split_config
         self._is_split = True
         _LOGGER.info(f"Data split into: \n- Training: {len(self._train_dataset)} images \n- Validation: {len(self._val_dataset)} images")
 
-    def configure_transforms(self, 
-                             mean: Optional[tuple[float, ...]] = (0.485, 0.456, 0.406), 
-                             std: Optional[tuple[float, ...]] = (0.229, 0.224, 0.225),
-                             random_horizontal_flip_probability: float = 0.5
+    # The abstract maker accepts task-specific keywords. Expose only the detection parameters.
+    def configure_transforms(self,  # pyright: ignore[reportIncompatibleMethodOverride]
+                             mean: Optional[tuple[float, ...]] = None,
+                             std: Optional[tuple[float, ...]] = None,
+                             random_horizontal_flip_probability: float = 0.5,
+                             *, image_channels: int = 3
                              ) -> None:
         """
         Configures and applies the image and target transformations.
@@ -351,77 +384,59 @@ class DragonDatasetObjectDetection(_BaseVisionDataset):
         This method must be called AFTER data is split.
         
         For object detection models like Faster R-CNN, images are NOT
-        resized or cropped, as the model handles variable input sizes.
-        Transforms are limited to augmentation (flip), ToTensor, and Normalize.
+        resized or cropped, as the model handles variable input sizes. By default the
+        dataset returns floats in [0, 1] and Faster R-CNN normalizes them internally.
+        When using explicit dataset normalization with DragonFastRCNN, set image_mean
+        to zeros and image_std to ones on the model to normalize only once.
 
         Args:
             mean (Tuple[float, ...] | None): The mean values for image normalization.
             std (Tuple[float, ...] | None): The std dev values for image normalization.
             random_horizontal_flip_probability (float): Probability of applying horizontal flip during training.
+            image_channels (int): Load grayscale (1), RGB (3), or RGBA (4) images.
         """
         if not self._is_split:
             _LOGGER.error("Transforms must be configured AFTER splitting data. Call .split_data() first.")
             raise RuntimeError()
         
-        if (mean is None and std is not None) or (mean is not None and std is None):
-            _LOGGER.error(f"'mean' and 'std' must be both None or both defined, but only one was provided.")
-            raise ValueError()
-        
-        # --- Capture configuration for the recipe ---
-        self._config_kwargs = {
-            "mean": mean,
-            "std": std,
-            "random_horizontal_flip_probability": random_horizontal_flip_probability
-        }
-        
-        self._val_recipe_components = {"_initialized": True}
-        
-        mean_list: list[float] = []
-        std_list: list[float] = []
-        # cast to list
-        if mean is not None and std is not None:
-            mean_list = list(mean)
-            std_list = list(std)
-        
-        if mean is not None and std is not None:
-            # --- Store components for validation recipe ---
-            self._val_recipe_components = {
-                VisionTransformRecipeKeys.MEAN: mean_list,
-                VisionTransformRecipeKeys.STD: std_list
-            }
-            self._has_mean_std = True
-            
-        if self._has_mean_std:
-            # --- Validation/Test Pipeline (Deterministic) ---
-            self.val_transform = _OD_PairedCompose([
-                _OD_PairedToTensor(),
-                _OD_PairedNormalize(mean_list, std_list)
-            ])
-            
-            # --- Training Pipeline (Augmentation) ---
-            self.train_transform = _OD_PairedCompose([
-                _OD_PairedRandomHorizontalFlip(p=random_horizontal_flip_probability),
-                _OD_PairedToTensor(),
-                _OD_PairedNormalize(mean_list, std_list)
-            ])
-        else:
-            # --- Validation/Test Pipeline (Deterministic) ---
-            self.val_transform = _OD_PairedCompose([
-                _OD_PairedToTensor()
-            ])
-            
-            # --- Training Pipeline (Augmentation) ---
-            self.train_transform = _OD_PairedCompose([
-                _OD_PairedRandomHorizontalFlip(p=random_horizontal_flip_probability),
-                _OD_PairedToTensor()
-            ])
+        modes = {1: "L", 3: "RGB", 4: "RGBA"}
+        if type(image_channels) is not int or image_channels not in modes:
+            message = "image_channels must be 1 (grayscale), 3 (RGB), or 4 (RGBA)."
+            _LOGGER.error(message)
+            raise ValueError(message)
+        if not 0 <= random_horizontal_flip_probability <= 1:
+            message = "random_horizontal_flip_probability must be between 0 and 1."
+            _LOGGER.error(message)
+            raise ValueError(message)
+        if (mean is None) != (std is None):
+            message = "Supply both mean and std for dataset normalization."
+            _LOGGER.error(message)
+            raise ValueError(message)
 
-        # --- Apply Transforms to the Datasets ---
-        self._train_dataset.transform = self.train_transform # type: ignore
-        self._val_dataset.transform = self.val_transform # type: ignore
-        if self._test_dataset:
-            self._test_dataset.transform = self.val_transform # type: ignore
-        
+        inference_steps: list[Callable] = [_OD_PairedToTensor()]
+        recipe_components = {}
+        if mean is not None and std is not None:
+            if (len(mean) != image_channels or len(std) != image_channels or
+                    not all(isfinite(x) for x in mean) or not all(isfinite(x) and x > 0 for x in std)):
+                message = "Supply one finite mean and one finite positive std per input channel."
+                _LOGGER.error(message)
+                raise ValueError(message)
+            inference_steps.append(_OD_PairedNormalize(list(mean), list(std)))
+            recipe_components = {VisionTransformRecipeKeys.MEAN: list(mean),
+                                 VisionTransformRecipeKeys.STD: list(std)}
+        self._val_recipe_components = recipe_components
+        self._has_mean_std = mean is not None
+        self._config_kwargs = {"mean": list(mean) if mean is not None else None,
+                               "std": list(std) if std is not None else None, "image_channels": image_channels,
+                               "random_horizontal_flip_probability": random_horizontal_flip_probability}
+        self.val_transform = _OD_PairedCompose(inference_steps)
+        self.train_transform = _OD_PairedCompose([_OD_PairedRandomHorizontalFlip(random_horizontal_flip_probability),
+                                                  *inference_steps])
+        for subset in (self._train_dataset, self._val_dataset, self._test_dataset):
+            if isinstance(subset, _ObjectDetectionDataset):
+                subset.image_mode = modes[image_channels]
+                subset.transform = self.train_transform if subset is self._train_dataset else self.val_transform
+
         self._are_transforms_configured = True
         self._populate_transform_recipe()
         _LOGGER.info("Paired object detection transforms configured and applied.")

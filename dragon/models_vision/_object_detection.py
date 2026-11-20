@@ -1,8 +1,11 @@
+from math import isfinite
+from collections.abc import Sequence
+
 import torch
 from torch import nn
 from torchvision.models import detection as detection_models, get_model_weights
 from torchvision.models.detection.faster_rcnn import FastRCNNPredictor
-from typing import Any, Optional
+from typing import Any, Optional, cast
 
 from ..models._base_save_load import _ArchitectureHandlerMixin
 
@@ -33,7 +36,10 @@ class DragonFastRCNN(_ArchitectureHandlerMixin):
                  num_classes: int,
                  in_channels: int = 3,
                  model_name: str = 'fasterrcnn_resnet50_fpn_v2',
-                 init_with_pretrained: bool = False):
+                 init_with_pretrained: bool = False,
+                 *,
+                 image_mean: Optional[Sequence[float]] = None,
+                 image_std: Optional[Sequence[float]] = None):
         """
         Args:
             num_classes (int):
@@ -46,6 +52,10 @@ class DragonFastRCNN(_ArchitectureHandlerMixin):
                 If True, initializes the model with weights pretrained on COCO.
                 This flag is for initialization only and is NOT saved in the
                 architecture config. Defaults to False.
+            image_mean, image_std (Sequence[float] | None):
+                Model-side normalization, one value per channel. Defaults to torchvision
+                ImageNet statistics for RGB and identity for other channel counts.
+                Use zeros and ones if the dataset already normalizes the inputs.
                 
         <br>
         
@@ -53,60 +63,61 @@ class DragonFastRCNN(_ArchitectureHandlerMixin):
         """
         super().__init__()
         
-        # --- 1. Validation and Configuration ---
-        if not hasattr(detection_models, model_name):
-            _LOGGER.error(f"'{model_name}' is not a valid model name in torchvision.models.detection.")
-            raise ValueError()
+        if type(num_classes) is not int or num_classes < 2 or type(in_channels) is not int or in_channels < 1:
+            message = "num_classes must include background and a foreground class; in_channels must be positive."
+            _LOGGER.error(message)
+            raise ValueError(message)
+        if (not isinstance(model_name, str) or not model_name.startswith("fasterrcnn_")
+                or not callable(getattr(detection_models, model_name, None))):
+            message = f"Unknown torchvision Faster R-CNN model {model_name!r}."
+            _LOGGER.error(message)
+            raise ValueError(message)
+        if (image_mean is None) != (image_std is None):
+            message = "Supply both image_mean and image_std, or omit both."
+            _LOGGER.error(message)
+            raise ValueError(message)
+        if image_mean is None or image_std is None:
+            means = [0.485, 0.456, 0.406] if in_channels == 3 else [0.0] * in_channels
+            stds = [0.229, 0.224, 0.225] if in_channels == 3 else [1.0] * in_channels
+        else:
+            means, stds = list(image_mean), list(image_std)
+            if (len(means) != in_channels or len(stds) != in_channels
+                    or not all(isfinite(x) for x in means) or not all(isfinite(x) and x > 0 for x in stds)):
+                message = "Supply one finite mean and one finite positive standard deviation per input channel."
+                _LOGGER.error(message)
+                raise ValueError(message)
 
         self.num_classes = num_classes
         self.in_channels = in_channels
         self.model_name = model_name
-        self._pretrained_default_transforms = None
-
-        # --- 2. Instantiate the base model ---
         model_constructor = getattr(detection_models, model_name)
-        
-        weights = None
-        if init_with_pretrained:
-            try:
-                weights_enum = get_model_weights(model_name)
-                weights = getattr(weights_enum, "DEFAULT", None)
-            except ValueError:
-                weights = None
-        
-        if weights:
-            self._pretrained_default_transforms = weights.transforms()
+        weights = getattr(get_model_weights(model_constructor), "DEFAULT") if init_with_pretrained else None
+        self._pretrained_default_transforms = weights.transforms() if weights is not None else None
+        self.model = model_constructor(weights=weights, weights_backbone=None,
+                                       num_classes=num_classes if weights is None else None,
+                                       image_mean=means, image_std=stds)
+        predictor = self.model.roi_heads.box_predictor
+        if predictor.cls_score.out_features != num_classes:
+            self.model.roi_heads.box_predictor = FastRCNNPredictor(predictor.cls_score.in_features, num_classes)
 
-        self.model = model_constructor(weights=weights, weights_backbone=weights)
-        
-        # --- 3. Modify the output layer (Box Predictor) ---
-        # Get the number of input features for the classifier
-        in_features = self.model.roi_heads.box_predictor.cls_score.in_features
-        # Replace the pre-trained head with a new one
-        self.model.roi_heads.box_predictor = FastRCNNPredictor(in_features, num_classes)
-
-        # --- 4. Modify the input layer (Backbone conv1) ---
         if in_channels != 3:
-            original_conv1 = self.model.backbone.body.conv1
-            
-            new_conv1 = nn.Conv2d(
-                in_channels,
-                original_conv1.out_channels,
-                kernel_size=original_conv1.kernel_size, # type: ignore
-                stride=original_conv1.stride, # type: ignore
-                padding=original_conv1.padding, # type: ignore
-                bias=(original_conv1.bias is not None)
-            )
-            
-            # (Optional) Average original weights if starting from pretrained
-            if init_with_pretrained and original_conv1.in_channels == 3 and weights is not None:
+            # ResNet and MobileNet expose the input convolution at different paths.
+            body = self.model.backbone.body
+            path, original = next((name, layer) for name, layer in body.named_modules()
+                                  if isinstance(layer, nn.Conv2d))
+            padding = original.padding if isinstance(original.padding, str) else cast(tuple[int, int], original.padding)
+            conv = nn.Conv2d(in_channels, original.out_channels, kernel_size=cast(tuple[int, int], original.kernel_size),
+                             stride=cast(tuple[int, int], original.stride), padding=padding,
+                             dilation=cast(tuple[int, int], original.dilation),
+                             groups=original.groups, bias=original.bias is not None,
+                             padding_mode=original.padding_mode)
+            if weights is not None:
                 with torch.no_grad():
-                    # Average the weights across the input channel dimension
-                    avg_weights = torch.mean(original_conv1.weight, dim=1, keepdim=True)
-                    # Repeat the averaged weights for the new number of input channels
-                    new_conv1.weight[:] = avg_weights.repeat(1, in_channels, 1, 1)
-
-            self.model.backbone.body.conv1 = new_conv1
+                    conv.weight.copy_(original.weight.mean(dim=1, keepdim=True).expand_as(conv.weight))
+                    if conv.bias is not None and original.bias is not None:
+                        conv.bias.copy_(original.bias)
+            conv.requires_grad_(original.weight.requires_grad)
+            body.set_submodule(path, conv)
 
     def forward(self, images: list[torch.Tensor], targets: Optional[list[dict[str, torch.Tensor]]] = None):
         """
@@ -115,7 +126,11 @@ class DragonFastRCNN(_ArchitectureHandlerMixin):
         - In train mode, expects (images, targets) and returns a dict of losses.
         - In eval mode, expects (images) and returns a list of prediction dicts.
         """
-        # The model's forward pass handles train/eval mode internally.
+        for image in images:
+            if image.ndim != 3 or image.shape[0] != self.in_channels:
+                message = f"Expected a detection image of shape ({self.in_channels}, H, W), received {tuple(image.shape)}."
+                _LOGGER.error(message)
+                raise ValueError(message)
         return self.model(images, targets)
 
     def get_architecture_config(self) -> dict[str, Any]:
@@ -127,7 +142,9 @@ class DragonFastRCNN(_ArchitectureHandlerMixin):
         return {
             'num_classes': self.num_classes,
             'in_channels': self.in_channels,
-            'model_name': self.model_name
+            'model_name': self.model_name,
+            'image_mean': list(self.model.transform.image_mean),
+            'image_std': list(self.model.transform.image_std),
         }
         
     def extra_repr(self) -> str:

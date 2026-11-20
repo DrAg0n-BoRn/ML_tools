@@ -197,10 +197,6 @@ class _BaseSegmentationWrapper(_ArchitectureHandlerMixin, ABC):
         self._pretrained_default_transforms = None
 
         # --- 2. Instantiate the base model ---
-        model_kwargs = {
-            'num_classes': num_classes,
-            'weights': None
-        }
         model_constructor = getattr(vision_models.segmentation, model_name)
 
         if init_with_pretrained:
@@ -209,21 +205,44 @@ class _BaseSegmentationWrapper(_ArchitectureHandlerMixin, ABC):
                 weights = getattr(weights_enum, "DEFAULT", None)
             except ValueError:
                 weights = None
-            
-            # save pretrained model transformations
-            if weights:
-                self._pretrained_default_transforms = weights.transforms()
-            
+
             if weights is None:
-                 _LOGGER.warning(f"Could not find modern weights for {model_name}. Using 'pretrained=True' legacy fallback.")
-                 # Legacy models used 'pretrained=True' and num_classes was separate
-                 self.model = model_constructor(pretrained=True, **model_kwargs)
+                _LOGGER.warning(f"Could not find modern weights for {model_name}. Using 'pretrained=True' legacy fallback.")
+                self.model = model_constructor(pretrained=True)
             else:
-                 # Modern way: weights object implies pretraining
-                 model_kwargs['weights'] = weights
-                 self.model = model_constructor(**model_kwargs)
+                self._pretrained_default_transforms = weights.transforms()
+                # Load the original class count and auxiliary head required by the weights.
+                self.model = model_constructor(weights=weights)
+
+            output_layer = self.model.classifier[-1]
+            if not isinstance(output_layer, nn.Conv2d):
+                _LOGGER.error(f"The segmentation classifier for '{model_name}' must end with a Conv2d layer.")
+                raise TypeError()
+            if output_layer.out_channels != num_classes:
+                self.model.classifier[-1] = nn.Conv2d(
+                    output_layer.in_channels,
+                    num_classes,
+                    kernel_size=(output_layer.kernel_size[0], output_layer.kernel_size[1]),
+                    stride=(output_layer.stride[0], output_layer.stride[1]),
+                    padding=(output_layer.padding if isinstance(output_layer.padding, str)
+                             else (output_layer.padding[0], output_layer.padding[1])),
+                    dilation=(output_layer.dilation[0], output_layer.dilation[1]),
+                    groups=output_layer.groups,
+                    bias=(output_layer.bias is not None),
+                    padding_mode=output_layer.padding_mode,
+                    device=output_layer.weight.device,
+                    dtype=output_layer.weight.dtype,
+                )
         else:
-            self.model = model_constructor(**model_kwargs)
+            self.model = model_constructor(
+                num_classes=num_classes,
+                weights=None,
+                weights_backbone=None,
+                aux_loss=False,
+            )
+
+        # The pipeline trains only the main output. Torchvision expects this attribute.
+        self.model.aux_classifier = None
 
         # --- 3. Modify the input layer (using abstract method) ---
         if in_channels != 3:
@@ -286,13 +305,7 @@ class _BaseSegmentationWrapper(_ArchitectureHandlerMixin, ABC):
         
     def _get_finetune_components(self) -> dict[str, nn.Module]:
         """Maps segmentation model components for the DragonFinetuner."""
-        components = {
+        return {
             "backbone": self.model.backbone,
             "classifier": self.model.classifier,
         }
-        
-        # Capture auxiliary classifier head if present (used during training/pretrained initialization)
-        if hasattr(self.model, "aux_classifier") and self.model.aux_classifier is not None:
-            components["aux_classifier"] = self.model.aux_classifier
-            
-        return components

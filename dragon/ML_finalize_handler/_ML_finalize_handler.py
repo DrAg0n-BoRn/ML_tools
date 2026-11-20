@@ -8,6 +8,8 @@ from .._core import get_logger
 from ..path_manager import make_fullpath
 from ..keys._keys import PyTorchCheckpointKeys, MagicWords, MLTaskKeys
 
+from ._finalized_bundle import validate_bundle, build_model, register_model
+
 
 _LOGGER = get_logger("Finalized-File")
 
@@ -32,6 +34,8 @@ class SequenceMetadata:
     initial_sequence: Optional[np.ndarray] = None
     sequence_length: Optional[int] = None
     target_types: Optional[dict[str, str]] = None
+    feature_scaling_enabled: Optional[bool] = None
+    target_scaling_enabled: Optional[bool] = None
 
 
 class FinalizedFileHandler:
@@ -41,12 +45,13 @@ class FinalizedFileHandler:
     It parses the dictionary into strongly-typed domain metadata objects (Dataclasses),
     providing robust cross-validation and safe fallback mechanisms.
     """
-    def __init__(self, finalized_file_path: Union[str, Path]) -> None:
+    def __init__(self, finalized_file_path: Union[str, Path], *, require_bundle: bool = False) -> None:
         """
         Initializes the handler by loading the file and validating its structure.
 
         Args:
             finalized_file_path (Union[str, Path]): The path to the Dragon-ML finalized-file or PyTorch state dictionary.
+            require_bundle (bool): Require the complete versioned inference format and use weights-only loading.
         """
         self._verbose: bool = True
         self.task: str = MagicWords.UNKNOWN
@@ -56,7 +61,7 @@ class FinalizedFileHandler:
         pth_path = make_fullpath(finalized_file_path, enforce="file")
         
         try:
-            pth_file_content = torch.load(pth_path, weights_only=False, map_location='cpu')
+            pth_file_content = torch.load(pth_path, weights_only=require_bundle, map_location='cpu')
         except Exception as e:
             _LOGGER.error(f"Failed to load finalized-file from '{pth_path}': {e}")
             raise
@@ -65,6 +70,13 @@ class FinalizedFileHandler:
             _LOGGER.error(f"The loaded content from '{pth_path.name}' is of type '{type(pth_file_content).__name__}', but a dictionary was expected.")
             raise TypeError()
         
+        self._bundle: Optional[dict[str, Any]] = None
+        is_bundle = (PyTorchCheckpointKeys.ARTIFACT_TYPE in pth_file_content or
+                     PyTorchCheckpointKeys.FORMAT_VERSION in pth_file_content)
+        if require_bundle or is_bundle:
+            validate_bundle(pth_file_content)
+            self._bundle = pth_file_content.copy()
+
         # Check for core finalized-file structure
         has_core_keys = (PyTorchCheckpointKeys.MODEL_STATE in pth_file_content and
                          PyTorchCheckpointKeys.EPOCH in pth_file_content and
@@ -84,6 +96,43 @@ class FinalizedFileHandler:
             _LOGGER.error("Error loading the model state dictionary from the file provided.")
             raise IOError()
     
+    @property
+    def is_bundle(self) -> bool:
+        """Whether this is a validated self-contained inference bundle."""
+        return self._bundle is not None
+
+    @property
+    def bundle(self) -> dict[str, Any]:
+        """Returns the validated bundle, raising for legacy files."""
+        if self._bundle is None:
+            _LOGGER.error("A versioned, self-contained FinalizedFile is required. Finalize the model with the updated trainer first.")
+            raise ValueError()
+        return self._bundle
+
+    def build_model(self, model: Optional[torch.nn.Module] = None) -> torch.nn.Module:
+        """
+        Reconstructs the saved model architecture or uses an explicitly supplied model.
+
+        Args:
+            model (nn.Module | None): Architecture for a custom model without a registered constructor.
+
+        Returns:
+            nn.Module: The model architecture, ready for weight loading.
+        """
+        return build_model(self.bundle, model)
+
+    @staticmethod
+    def register_model(name: str, model_class: type[torch.nn.Module], overwrite: bool = False) -> None:
+        """
+        Registers a custom model class for automatic reconstruction.
+
+        Args:
+            name (str): Stable model identifier used when finalizing and loading.
+            model_class (type[nn.Module]): Class implementing get_architecture_config().
+            overwrite (bool): Whether to replace an existing custom registration.
+        """
+        register_model(name, model_class, overwrite)
+
     @property
     def model_state_dict(self) -> dict[str, Any]:
         """Returns the model state dictionary strictly typed to satisfy linters."""
@@ -145,7 +194,20 @@ class FinalizedFileHandler:
         """
         seq_len = self._metadata.get(PyTorchCheckpointKeys.SEQUENCE_LENGTH)
         init_seq = self._metadata.get(PyTorchCheckpointKeys.INITIAL_SEQUENCE)
+        if isinstance(init_seq, torch.Tensor):
+            init_seq = init_seq.cpu().numpy().copy()
         target_types = self._metadata.get(PyTorchCheckpointKeys.TARGET_TYPES)
+        feature_scaling_enabled = self._metadata.get(PyTorchCheckpointKeys.FEATURE_SCALING_ENABLED)
+        target_scaling_enabled = self._metadata.get(PyTorchCheckpointKeys.TARGET_SCALING_ENABLED)
+
+        # None identifies older files without an explicit scaling declaration.
+        for name, value in [
+            (PyTorchCheckpointKeys.FEATURE_SCALING_ENABLED, feature_scaling_enabled),
+            (PyTorchCheckpointKeys.TARGET_SCALING_ENABLED, target_scaling_enabled)
+        ]:
+            if value is not None and not isinstance(value, bool):
+                _LOGGER.error(f"'{name}' must be a bool or None in the finalized model file.")
+                raise TypeError()
 
         # Validation
         if self.task in MLTaskKeys.ALL_SEQUENCE_TASKS:
@@ -162,7 +224,9 @@ class FinalizedFileHandler:
         return SequenceMetadata(
             initial_sequence=init_seq,
             sequence_length=seq_len,
-            target_types=target_types
+            target_types=target_types,
+            feature_scaling_enabled=feature_scaling_enabled,
+            target_scaling_enabled=target_scaling_enabled
         )
     
     @property
@@ -174,6 +238,8 @@ class FinalizedFileHandler:
         Note: The 'model_state_dict' and 'task' keys are extracted during 
         initialization. Access them via their dedicated properties instead of this dictionary.
         """
+        if self._bundle is not None:
+            return self._bundle[PyTorchCheckpointKeys.CUSTOM_METADATA]
         return self._metadata
     
     def print_available_keys(self) -> None:

@@ -5,11 +5,10 @@ from copy import copy
 from pathlib import Path
 from typing import Any, Literal
 
-from ..path_manager import make_fullpath
+from .._helpers import atomic_output
 
 from ._common import (
     OOXML_EXTENSIONS,
-    atomic_output,
     input_path,
     require,
     safe_stem,
@@ -95,7 +94,7 @@ def unmerge_excel_cells(
     """
     path, workbook = _open_editable(filepath)
     target = (
-        Path(make_fullpath(output_path))
+        Path(output_path).expanduser().resolve()
         if output_path
         else path.with_name(f"{path.stem}_unmerged{path.suffix}")
     )
@@ -204,7 +203,7 @@ def split_excel_sheets(
         raise ValueError("Worksheet copying requires an OOXML workbook.")
     ox = require("openpyxl")
     workbook = ox.load_workbook(path, data_only=formula_mode == "values")
-    directory = Path(make_fullpath(output_dir)) if output_dir else path.parent
+    directory = Path(output_dir).expanduser().resolve() if output_dir else path.parent
     try:
         names = select_sheets([s.title for s in workbook.worksheets], sheet_name)
         outputs = _split_output_paths(path, names, directory)

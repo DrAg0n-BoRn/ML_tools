@@ -1,7 +1,5 @@
 from ._tiling import (
-    make_tiled_dataset,
-    make_tiled_inference,
-    reconstruct_mask_overlapped_tiles
+    DragonTiler
 )
 
 from ._inspect_folder import (
@@ -23,9 +21,7 @@ from .._core import _imprimir_disponibles
 
 __all__ = [
     # Tiling
-    "make_tiled_dataset",
-    "make_tiled_inference",
-    "reconstruct_mask_overlapped_tiles",
+    "DragonTiler",
     # Mask Annotation
     "merge_masks",
     "merge_masks_with_inferred_class",

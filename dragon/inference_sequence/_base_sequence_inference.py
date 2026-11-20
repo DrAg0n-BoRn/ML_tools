@@ -3,13 +3,14 @@ from torch import nn
 import numpy as np
 import pandas as pd
 from pathlib import Path
-from typing import Union, Optional
+from typing import Union, Optional, Any
 from abc import ABC, abstractmethod
 import matplotlib.pyplot as plt
 import seaborn as sns
 from itertools import cycle
 
 from ..schema import FeatureSchema
+from ..ML_finalize_handler import FinalizedFileHandler
 from ..inference._base_inference import _CoreInferenceHandler, _ScalerMixin, _numpy_to_float_tensor
 
 from .._core import get_logger
@@ -35,7 +36,7 @@ class _BaseSequenceInferenceHandler(_CoreInferenceHandler, _ScalerMixin, ABC):
     """
     def __init__(self,
                  model: nn.Module,
-                 state_dict: Union[str, Path],
+                 state_dict: Union[str, Path, FinalizedFileHandler],
                  schema: Union[str, Path, FeatureSchema],
                  scaler: Optional[Union[str, Path]],
                  target_types: Optional[dict[str, str]] = None,
@@ -49,7 +50,7 @@ class _BaseSequenceInferenceHandler(_CoreInferenceHandler, _ScalerMixin, ABC):
         _ScalerMixin.__init__(self)
 
         # this safely returns None if no scaler is provided, or loads the scaler if a path is given
-        self._load_scalers(scaler)
+        self._load_scalers(scaler, finalized_file=self._file_handler)
         
         # --- Load Schema ---
         if isinstance(schema, (str, Path)):
@@ -61,6 +62,15 @@ class _BaseSequenceInferenceHandler(_CoreInferenceHandler, _ScalerMixin, ABC):
         else:
             _LOGGER.error("The 'schema' argument must be a FeatureSchema object or a valid path.")
             raise TypeError()
+
+        if self._file_handler.is_bundle:
+            saved_schema = FeatureSchema.from_dict(self._file_handler.bundle[PyTorchCheckpointKeys.SCHEMA])
+            if self.schema != saved_schema:
+                _LOGGER.error("The supplied schema differs from the finalized model schema.")
+                raise ValueError()
+            if target_types is not None and target_types != self._file_handler.bundle[PyTorchCheckpointKeys.TARGET_TYPES]:
+                _LOGGER.error("target_types differs from the finalized model metadata.")
+                raise ValueError()
 
         # --- Load Sequence Metadata ---
         seq_meta = self._file_handler.parse_sequence_metadata()
@@ -95,29 +105,32 @@ class _BaseSequenceInferenceHandler(_CoreInferenceHandler, _ScalerMixin, ABC):
         # Dynamically resolve indices using the definitive FeatureSchema
         self.target_indices = [self.schema.feature_names.index(t) for t in self.target_names]
         
-        ### Validate scaler
-        # If all features are categorical, feature_scaler can be None. If any features are continuous, feature_scaler must be provided.
+        ### Validate scalers against the training metadata
+        # Older files have no scaling flags, so preserve their schema-based requirements.
         _true_features = {f for f in self.schema.feature_names if f not in self.target_names}
-        _has_continuous_features = any(_true_feature in self.schema.continuous_feature_names for _true_feature in _true_features)
-        if _has_continuous_features and self.feature_scaler is None:
-            _LOGGER.error("A feature scaler is required for continuous features, but none was provided or loaded.")
-            raise ValueError()
-        
-        # If all targets are categorical, target_scaler can be None. If any targets are continuous, target_scaler must be provided.
+        _has_continuous_features = any(f in self.schema.continuous_feature_names for f in _true_features)
         _has_continuous_targets = any(t in self.schema.continuous_feature_names for t in self.target_names)
-        if _has_continuous_targets and self.target_scaler is None:
-            _LOGGER.error("A target scaler is required for continuous targets, but none was provided or loaded.")
-            raise ValueError()
-        
+
+        for name, enabled, loaded_scaler, legacy_required in [
+            ("feature", seq_meta.feature_scaling_enabled, self.feature_scaler, _has_continuous_features),
+            ("target", seq_meta.target_scaling_enabled, self.target_scaler, _has_continuous_targets)
+        ]:
+            if enabled is False:
+                if loaded_scaler is not None:
+                    _LOGGER.error(f"The finalized model declares {name} scaling disabled, but a {name} scaler was provided. Use the scalers from this model's training dataset.")
+                    raise ValueError()
+            elif loaded_scaler is None and (enabled is True or legacy_required):
+                if enabled is True:
+                    _LOGGER.error(f"The finalized model was trained with {name} scaling enabled, but no {name} scaler was provided or loaded.")
+                else:
+                    _LOGGER.error(f"A {name} scaler is required for continuous data because this model has no explicit scaling metadata. Re-finalize an intentionally unscaled model using its original training dataset.")
+                raise ValueError()
+
         ### Precompute exogenous features for efficiency
         self._num_features = self.schema.number_of_features
         self._exog_indices = [i for i in range(self._num_features) if i not in self.target_indices]
         self._exog_names = [self.schema.feature_names[i] for i in self._exog_indices]
         self._num_exog = len(self._exog_indices)
-        
-        if self.feature_scaler is None and self.target_scaler is None:
-            _LOGGER.error("A scaler is required to scale inputs and de-scale predictions.")
-            raise ValueError()
         
         # --- Load Sequence Dimensions ---
         self.sequence_length = seq_meta.sequence_length
@@ -128,6 +141,12 @@ class _BaseSequenceInferenceHandler(_CoreInferenceHandler, _ScalerMixin, ABC):
             
         if self.initial_sequence is not None:
             _LOGGER.info(f"'{PyTorchCheckpointKeys.INITIAL_SEQUENCE}' for forecasting loaded from model file.")
+
+    @classmethod
+    def _finalized_kwargs(cls, file_handler: FinalizedFileHandler) -> dict[str, Any]:
+        """Restores the full sequence schema; scaler states are loaded by the mixin."""
+        return {"schema": FeatureSchema.from_dict(file_handler.bundle[PyTorchCheckpointKeys.SCHEMA]),
+                "scaler": None}
 
     @property
     def _is_seq_to_val(self) -> bool:

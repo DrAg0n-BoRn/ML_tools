@@ -1,18 +1,17 @@
 import numpy as np
-import pandas as pd
 import matplotlib.pyplot as plt
 from sklearn.metrics import mean_squared_error, mean_absolute_error, accuracy_score, f1_score
 from pathlib import Path
 from typing import Union, Optional
 
 from ..configuration._config_metrics import (FormatAutoregressiveSequenceSequenceMetrics,
-                                                FormatExogenousSequenceSequenceMetrics)
+                                            FormatExogenousSequenceSequenceMetrics)
 
 from ..path_manager import make_fullpath
 from ..keys._config import _EvaluationConfig
 from .._core import get_logger
 
-from ._eval_regression import regression_metrics
+from ._eval_regression import _regression_metrics
 from ._eval_classification import classification_metrics
 
 
@@ -36,9 +35,12 @@ def sequence_to_sequence_regression_metrics(
 ):
     """
     Saves overall regression metrics and per-step plots for Sequence-to-Sequence data.
+    Numerical metrics use every target position. Only overall regression plots
+    are sampled when their size exceeds the configured plotting limit.
     """
     if y_true.ndim != 2 or y_pred.ndim != 2:
-        raise ValueError("Invalid dimensions. Sequence metrics expect (n_samples, sequence_length).")
+        _LOGGER.error("Invalid dimensions. Sequence metrics expect (n_samples, sequence_length).")
+        raise ValueError()
 
     save_dir_path = make_fullpath(save_dir, make=True, enforce="directory")
     
@@ -49,14 +51,8 @@ def sequence_to_sequence_regression_metrics(
     y_true_flat = y_true.flatten()
     y_pred_flat = y_pred.flatten()
     
-    max_points = _EvaluationConfig.SEQ_SEQ_MAX_POINTS
-    if len(y_true_flat) > max_points:
-        _LOGGER.info(f"Subsampling overall regression metrics to {max_points} points to prevent massive SVG generation.")
-        indices = np.random.choice(len(y_true_flat), max_points, replace=False)
-        y_true_flat = y_true_flat[indices]
-        y_pred_flat = y_pred_flat[indices]
-
-    regression_metrics(y_true=y_true_flat, y_pred=y_pred_flat, save_dir=save_dir_path, config=sub_config)
+    _regression_metrics(y_true=y_true_flat, y_pred=y_pred_flat, save_dir=save_dir_path,
+                        config=sub_config, max_plot_points=_EvaluationConfig.SEQ_SEQ_MAX_POINTS)
 
     # 2. Per-Step Metrics Plotting
     sequence_length = y_true.shape[1]
@@ -109,9 +105,11 @@ def sequence_to_sequence_classification_metrics(
 ):
     """
     Saves overall classification metrics and per-step plots for Sequence-to-Sequence data.
+    Reports, confusion matrices, and per-step metrics use every target position.
     """
     if y_true.ndim != 2 or y_pred.ndim != 2:
-        raise ValueError("Invalid dimensions. Sequence metrics expect (n_samples, sequence_length).")
+        _LOGGER.error("Invalid dimensions. Sequence metrics expect (n_samples, sequence_length).")
+        raise ValueError()
 
     save_dir_path = make_fullpath(save_dir, make=True, enforce="directory")
     
@@ -121,13 +119,6 @@ def sequence_to_sequence_classification_metrics(
     
     y_true_flat = y_true.flatten()
     y_pred_flat = y_pred.flatten()
-    
-    max_points = _EvaluationConfig.SEQ_SEQ_MAX_POINTS
-    if len(y_true_flat) > max_points:
-        _LOGGER.info(f"Subsampling overall classification metrics to {max_points} points to prevent massive SVG generation.")
-        indices = np.random.choice(len(y_true_flat), max_points, replace=False)
-        y_true_flat = y_true_flat[indices]
-        y_pred_flat = y_pred_flat[indices]
 
     classification_metrics(y_true=y_true_flat, y_pred=y_pred_flat, save_dir=save_dir_path, config=sub_config)
 

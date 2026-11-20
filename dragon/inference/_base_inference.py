@@ -2,7 +2,7 @@ import torch
 from torch import nn
 import numpy as np
 from pathlib import Path
-from typing import Union, Optional, Any
+from typing import Union, Optional, Any, Self
 from abc import ABC, abstractmethod
 
 from ..ML_finalize_handler._ML_finalize_handler import FinalizedFileHandler, ClassificationMetadata
@@ -95,8 +95,18 @@ class _ScalerMixin:
         self.feature_scaler: Optional[DragonScaler] = None
         self.target_scaler: Optional[DragonScaler] = None
         
-    def _load_scalers(self, scaler_path: Optional[Union[str, Path]]) -> None:
+    def _load_scalers(self, scaler_path: Optional[Union[str, Path]], finalized_file: Optional[FinalizedFileHandler] = None) -> None:
         """Helper to load single or unified scalers directly from a file path."""
+        if finalized_file is not None and finalized_file.is_bundle:
+            if scaler_path is not None:
+                _LOGGER.error("This FinalizedFile already contains its scalers. Omit the external scaler argument.")
+                raise ValueError()
+            states = finalized_file.bundle[PyTorchCheckpointKeys.SCALERS]
+            feature_state = states[ScalerKeys.FEATURE_SCALER]
+            target_state = states[ScalerKeys.TARGET_SCALER]
+            self.feature_scaler = DragonScaler.load(feature_state, verbose=False) if feature_state is not None else None
+            self.target_scaler = DragonScaler.load(target_state, verbose=False) if target_state is not None else None
+            return
         if scaler_path is None:
             return
             
@@ -128,14 +138,14 @@ class _CoreInferenceHandler(ABC):
     """
     def __init__(self,
                  model: nn.Module,
-                 state_dict: Union[str, Path],
+                 state_dict: Union[str, Path, FinalizedFileHandler],
                  device: str = 'cpu',
                  task: Optional[str] = None):
         self.model = model
         self.device = self._validate_device(device)
         
         # --- 1. Load File Handler ---
-        self._file_handler = FinalizedFileHandler(state_dict)
+        self._file_handler = state_dict if isinstance(state_dict, FinalizedFileHandler) else FinalizedFileHandler(state_dict)
         self._file_handler._verbose = False
         
         # --- 2. Task Resolution ---
@@ -143,12 +153,15 @@ class _CoreInferenceHandler(ABC):
         
         if task is None:
             if file_task == MagicWords.UNKNOWN:
-                _LOGGER.error(f"Task not specified in arguments and not found in file '{make_fullpath(state_dict).name}'.")
+                _LOGGER.error("Task not specified in arguments and not found in the supplied model file.")
                 raise ValueError()
             self.task = file_task
             _LOGGER.info(f"Task '{self.task}' detected from file.")
         else:
             if file_task != MagicWords.UNKNOWN and file_task != task:
+                if self._file_handler.is_bundle:
+                    _LOGGER.error(f"Provided task '{task}' conflicts with the finalized task '{file_task}'.")
+                    raise ValueError()
                 _LOGGER.warning(f"Provided task '{task}' differs from file metadata task '{file_task}'. Using provided task '{task}'.")
             self.task = task
 
@@ -163,6 +176,35 @@ class _CoreInferenceHandler(ABC):
         self.model.to(self.device)
         self.model.eval()
         _LOGGER.info(f"Model loaded and moved to {self.device} in evaluation mode.")
+
+    _finalized_tasks: tuple[str, ...] = ()
+
+    @classmethod
+    def from_finalizedfile(cls, filepath: Union[str, Path], device: str = 'cpu',
+                           *, model: Optional[nn.Module] = None) -> Self:
+        """
+        Creates an inference handler from one self-contained FinalizedFile.
+
+        Args:
+            filepath (str | Path): Path to the versioned finalized model bundle.
+            device (str): Device used for inference ('cpu', 'cuda', or 'mps').
+            model (nn.Module | None): Optional custom architecture when automatic reconstruction is unavailable.
+
+        Returns:
+            Self: An initialized handler with its weights, preprocessing and task metadata restored.
+        """
+        file_handler = FinalizedFileHandler(filepath, require_bundle=True)
+        if file_handler.task not in cls._finalized_tasks:
+            _LOGGER.error(f"Task '{file_handler.task}' cannot be loaded by '{cls.__name__}'.")
+            raise ValueError()
+        resolved_model = file_handler.build_model(model)
+        return cls(model=resolved_model, state_dict=file_handler, device=device,
+                   **cls._finalized_kwargs(file_handler))
+
+    @classmethod
+    def _finalized_kwargs(cls, file_handler: FinalizedFileHandler) -> dict[str, Any]:
+        """Supplies task-specific constructor arguments from the parsed bundle."""
+        return {}
 
     def _validate_device(self, device: str) -> torch.device:
         """Validates the selected device and returns a torch.device object."""

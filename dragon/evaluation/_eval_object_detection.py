@@ -1,123 +1,173 @@
-import torch
-import pandas as pd
-
-from pathlib import Path
-from typing import Union, Optional
+import csv
 import json
+from collections.abc import Mapping
+from numbers import Integral
+from pathlib import Path
+
+import torch
 from torchmetrics.detection import MeanAveragePrecision
 
-from ..path_manager import make_fullpath
 from .._core import get_logger
-from ..keys._keys import VisionKeys
-from ..keys._config import _EvaluationConfig
+from .._helpers import atomic_output
+from ..keys._keys import ObjectDetectionKeys as D, VisionKeys
 
 
 _LOGGER = get_logger("Object Detection Metrics")
 
 
-__all__ = [
-    "object_detection_metrics"
-]
+__all__ = ["object_detection_metrics"]
 
 
-DPI_value = _EvaluationConfig.DPI
+def _invalid(message: str) -> ValueError:
+    _LOGGER.error(message)
+    return ValueError(message)
+
+
+def _class_names_by_id(class_names: list[str] | Mapping[str, int] | None) -> dict[int, str]:
+    """Resolves the optional display names using the model's actual label IDs."""
+    if not class_names:
+        return {}
+    if isinstance(class_names, (str, bytes)):
+        raise _invalid("Pass a list of class names or a mapping from class names to IDs.")
+    if isinstance(class_names, Mapping):
+        entries = class_names.items()
+    else:
+        entries = ((name, index) for index, name in enumerate(class_names))
+    names = {}
+    for name, index in entries:
+        if not isinstance(name, str) or not name.strip():
+            raise _invalid("Detection class names must be nonempty strings.")
+        if isinstance(index, bool) or not isinstance(index, Integral) or int(index) < 0:
+            raise _invalid(f"Invalid class ID for {name!r}. Expected a nonnegative integer.")
+        if int(index) in names:
+            raise _invalid(f"Multiple names are assigned to detection class ID {index}.")
+        names[int(index)] = name
+    if len(set(names.values())) != len(names):
+        raise _invalid("Detection class names must be unique to identify per-class metrics.")
+    return names
+
+
+def _metric_item(item: dict[str, torch.Tensor], index: int, *, prediction: bool) -> dict[str, torch.Tensor]:
+    """Validates and transfers only the tensors used by the bounding-box metric."""
+    role = "Prediction" if prediction else "Target"
+    required = (D.BOXES, D.LABELS, D.SCORES) if prediction else (D.BOXES, D.LABELS)
+    missing = [key for key in required if key not in item]
+    if missing:
+        raise _invalid(f"{role} {index} is missing required fields {missing}.")
+    keys: list[str] = list(required)
+    if not prediction:
+        keys.extend(key for key in ("area", "iscrowd") if key in item)
+    data = {}
+    for key in keys:
+        if not isinstance(item[key], torch.Tensor):
+            raise _invalid(f"{role} {index} field {key!r} must be a tensor.")
+        data[key] = item[key].detach().cpu()
+    boxes, labels = data[D.BOXES], data[D.LABELS]
+    if boxes.ndim != 2 or boxes.shape[1] != 4:
+        raise _invalid(f"{role} {index} boxes must have shape (N, 4), including (0, 4) for an empty image.")
+    if boxes.is_complex() or boxes.dtype == torch.bool or not torch.isfinite(boxes).all():
+        raise _invalid(f"{role} {index} boxes must contain finite coordinates.")
+    if (boxes[:, 2:] <= boxes[:, :2]).any():
+        raise _invalid(f"{role} {index} boxes must have positive width and height in xyxy format.")
+    if labels.shape != (len(boxes),) or labels.is_floating_point() or labels.is_complex() or labels.dtype == torch.bool:
+        raise _invalid(f"{role} {index} requires one integer class ID per box.")
+    labels = data[D.LABELS] = labels.to(torch.int64)
+    if (labels <= 0).any():
+        raise _invalid(f"{role} {index} requires positive foreground IDs. Class 0 is reserved for background.")
+    if prediction:
+        scores = data[D.SCORES]
+        if (scores.shape != labels.shape or not scores.is_floating_point() or not torch.isfinite(scores).all()
+                or ((scores < 0) | (scores > 1)).any()):
+            raise _invalid(f"{role} {index} requires one finite floating-point score in [0, 1] per box.")
+    if "area" in data:
+        area = data["area"]
+        if (area.shape != labels.shape or area.is_complex() or area.dtype == torch.bool
+                or not torch.isfinite(area).all() or (area < 0).any()):
+            raise _invalid(f"Target {index} requires one finite nonnegative area per box.")
+    if "iscrowd" in data:
+        crowd = data["iscrowd"]
+        if crowd.shape != labels.shape or crowd.is_complex() or not ((crowd == 0) | (crowd == 1)).all():
+            raise _invalid(f"Target {index} requires one iscrowd flag (0 or 1) per box.")
+        data["iscrowd"] = crowd.to(torch.int64)
+    return data
 
 
 def object_detection_metrics(
     preds: list[dict[str, torch.Tensor]],
     targets: list[dict[str, torch.Tensor]],
-    save_dir: Union[str, Path],
-    class_names: Optional[list[str]] = None,
-    print_output: bool=False
-):
+    save_dir: str | Path,
+    class_names: list[str] | Mapping[str, int] | None = None,
+    print_output: bool = False,
+) -> None:
     """
-    Calculates and saves object detection metrics (mAP) using torchmetrics.
-
-    This function expects predictions and targets in the standard
-    torchvision format (list of dictionaries).
+    Calculates COCO bounding-box precision and recall and saves JSON and CSV reports.
 
     Args:
-        preds (List[Dict[str, torch.Tensor]]): A list of predictions.
-            Each dict must contain:
-            - 'boxes': [N, 4] (xmin, ymin, xmax, ymax)
-            - 'scores': [N]
-            - 'labels': [N]
-        targets (List[Dict[str, torch.Tensor]]): A list of ground truths.
-            Each dict must contain:
-            - 'boxes': [M, 4]
-            - 'labels': [M]
-        save_dir (str | Path): Directory to save the metrics report (as JSON).
-        class_names (List[str] | None): A list of class names, including 'background'
-            at index 0. Used to label per-class metrics in the report.
-        print_output (bool): If True, prints the JSON report to the console.
+        preds (list[dict[str, Tensor]]): One dictionary per image containing absolute
+            xyxy boxes shaped (N, 4), positive integer labels shaped (N,), and scores
+            between 0 and 1 shaped (N,). Class 0 is reserved for background.
+        targets (list[dict[str, Tensor]]): Matching per-image ground truths with boxes
+            and labels. Optional area and iscrowd tensors are passed to COCO evaluation.
+            Use empty tensors for images without boxes and include every evaluated image.
+        save_dir (str | Path): Directory for object_detection_report.json and .csv.
+        class_names (list[str] | Mapping[str, int] | None): Names indexed by class ID
+            (including the background entry at index 0 for torchvision detectors), or
+            a mapping from class name to ID. A mapping supports sparse and reordered IDs
+            and must cover the ground-truth labels. Predictions from unmapped output
+            slots are reported by numeric ID, wrapped in brackets if a name collides.
+            Without names, per-class arrays follow the IDs in the report's classes field.
+        print_output (bool): Print the JSON report in addition to saving it.
+
+    Notes:
+        Each observed class has its own precision and recall. COCO reports -1 for
+        unavailable metrics, such as a class with no evaluable ground-truth boxes.
+        The CSV stores its list and dictionary fields as JSON.
     """
-    save_dir_path = make_fullpath(save_dir, make=True, enforce="directory")
+    if not preds or len(preds) != len(targets):
+        raise _invalid("Detection evaluation requires one prediction and target per image and at least one image.")
+    names = _class_names_by_id(class_names)
+    _LOGGER.info("Calculating object detection metrics (COCO mAP and mAR).")
+    targets_cpu = [_metric_item(target, i, prediction=False) for i, target in enumerate(targets)]
+    if names:
+        target_ids = torch.cat([target[D.LABELS] for target in targets_cpu]).unique().tolist()
+        missing = sorted(set(target_ids).difference(names))
+        if missing:
+            raise _invalid(f"Ground-truth class IDs are missing from the supplied class names: {missing}.")
+    metric = MeanAveragePrecision(box_format="xyxy", class_metrics=True)
+    metric.update([_metric_item(pred, i, prediction=True) for i, pred in enumerate(preds)], targets_cpu)
+    results = metric.compute()
 
-    _LOGGER.info("--- Calculating Object Detection Metrics (mAP) ---")
+    class_ids: list[int] = results["classes"].reshape(-1).tolist()
+    if names:
+        used_names = set(names.values())
+        for class_id in class_ids:
+            if class_id not in names:
+                label = str(class_id)
+                while label in used_names:
+                    label = f"[{label}]"
+                names[class_id] = label
+                used_names.add(label)
+    report = {}
+    for key, value in results.items():
+        if key == "classes":
+            report[key] = class_ids
+        elif key.endswith("_per_class"):
+            scores = value.reshape(-1).tolist()
+            report[key] = dict(zip((names[i] for i in class_ids), scores, strict=True)) if names else scores
+        else:
+            report[key] = value.item()
 
-    try:
-        # Initialize the metric with standard COCO settings
-        metric = MeanAveragePrecision(box_format='xyxy')
-        
-        # Move preds and targets to the same device (e.g., CPU for metric calculation)
-        # This avoids device mismatches if model was on GPU
-        device = torch.device("cpu")
-        preds_cpu = [{k: v.to(device) for k, v in p.items()} for p in preds]
-        targets_cpu = [{k: v.to(device) for k, v in t.items()} for t in targets]
-        
-        # Update the metric
-        metric.update(preds_cpu, targets_cpu)
-        
-        # Compute the final metrics
-        results = metric.compute()
-        
-        # --- Handle class names for per-class metrics ---
-        report_class_names = None
-        if class_names:
-            if class_names[0].lower() in ['background', "bg"]:
-                report_class_names = class_names[1:] # Skip background (class 0)
-            else:
-                _LOGGER.warning("class_names provided to object_detection_metrics, but 'background' was not class 0. Using all provided names.")
-                report_class_names = class_names
-        
-        # Convert all torch tensors in results to floats/lists for JSON serialization
-        serializable_results = {}
-        for key, value in results.items():
-            if isinstance(value, torch.Tensor):
-                if value.numel() == 1:
-                    serializable_results[key] = value.item()
-                # Check if it's a 1D tensor, we have class names, and it's a known per-class key
-                elif value.ndim == 1 and report_class_names and key in ('map_per_class', 'mar_100_per_class', 'mar_1_per_class', 'mar_10_per_class'):
-                    per_class_list = value.cpu().numpy().tolist()
-                    # Map names to values
-                    if len(per_class_list) == len(report_class_names):
-                        serializable_results[key] = {name: val for name, val in zip(report_class_names, per_class_list)}
-                    else:
-                        _LOGGER.warning(f"Length mismatch for '{key}': {len(per_class_list)} values vs {len(report_class_names)} class names. Saving as raw list.")
-                        serializable_results[key] = per_class_list
-                else:
-                    serializable_results[key] = value.cpu().numpy().tolist()
-            else:
-                serializable_results[key] = value
-        
-        # Pretty print to console
-        if print_output:
-            print(json.dumps(serializable_results, indent=4))
-
-        # Save JSON report
-        detection_report_filename_json = VisionKeys.OBJECT_DETECTION_REPORT + ".json"
-        report_path_json = save_dir_path / detection_report_filename_json
-        with open(report_path_json, 'w') as f:
-            json.dump(serializable_results, f, indent=4)
-            
-        # Save CSV report
-        detection_report_filename_csv = VisionKeys.OBJECT_DETECTION_REPORT + ".csv"
-        report_path_csv = save_dir_path / detection_report_filename_csv
-        pd.DataFrame([serializable_results]).to_csv(report_path_csv, index=False)
-        
-        _LOGGER.info(f"📊 Object detection (mAP) reports saved as '{report_path_json.name}' and '{report_path_csv.name}'")
-
-    except Exception as e:
-        _LOGGER.error(f"Failed to compute mAP: {e}")
-        raise
-
+    directory = Path(save_dir).expanduser().resolve()
+    json_path = directory / f"{VisionKeys.OBJECT_DETECTION_REPORT}.json"
+    csv_path = directory / f"{VisionKeys.OBJECT_DETECTION_REPORT}.csv"
+    report_json = json.dumps(report, indent=4, ensure_ascii=False, allow_nan=False)
+    with atomic_output(json_path, overwrite=True) as json_temp, atomic_output(csv_path, overwrite=True) as csv_temp:
+        json_temp.write_text(report_json + "\n", encoding="utf-8")
+        with csv_temp.open("w", newline="", encoding="utf-8") as stream:
+            writer = csv.DictWriter(stream, fieldnames=list(report))
+            writer.writeheader()
+            writer.writerow({key: json.dumps(value, ensure_ascii=False) if isinstance(value, (list, dict)) else value
+                             for key, value in report.items()})
+    if print_output:
+        print(report_json)
+    _LOGGER.info(f"📊 Object detection reports saved as '{json_path.name}' and '{csv_path.name}'.")

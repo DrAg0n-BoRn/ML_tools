@@ -3,12 +3,9 @@
 from __future__ import annotations
 
 import importlib
-import os
 import re
-from contextlib import contextmanager
 from pathlib import Path
-from tempfile import NamedTemporaryFile
-from typing import Generator, Literal
+from typing import Literal
 import pandas as pd
 import polars as pl
 import polars.selectors as cs
@@ -188,24 +185,3 @@ def stack_frames(
 def safe_stem(value: str) -> str:
     result = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", value).strip(" .")
     return result or "sheet"
-
-
-@contextmanager
-def atomic_output(path: str | Path, *, overwrite: bool = False) -> Generator[Path, None, None]:
-    """Write beside the destination; publish only after the writer succeeds."""
-    target = Path(make_fullpath(path))
-    if target.exists() and not overwrite:
-        LOGGER.error(f"Output already exists: {target}")
-        raise FileExistsError()
-    target.parent.mkdir(parents=True, exist_ok=True)
-    with NamedTemporaryFile(dir=target.parent, suffix=target.suffix, delete=False) as handle:
-        temp = Path(handle.name)
-    try:
-        yield temp
-        if overwrite:
-            os.replace(temp, target)
-        else:
-            # Atomic no-clobber publication, including concurrent writers.
-            os.link(temp, target)
-    finally:
-        temp.unlink(missing_ok=True)

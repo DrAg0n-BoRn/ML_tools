@@ -113,6 +113,9 @@ class SegmentationFocalLoss(nn.Module, ClassNameMixin):
     Focal Loss dynamically scales the cross-entropy loss based on the prediction 
     confidence. It down-weights the contribution of easily classified examples 
     (often background) and focuses the model on hard, misclassified examples.
+
+    Mean reduction averages over valid pixels only. If all pixels are ignored,
+    the loss is a differentiable zero.
     
     Formula:
         $$ \\mathcal{L}_{\\text{Focal}} = -\\alpha (1 - p_t)^\\gamma \\log(p_t) $$
@@ -130,8 +133,7 @@ class SegmentationFocalLoss(nn.Module, ClassNameMixin):
                 scaling, or a 1D tensor of length `num_classes` containing 
                 class weights.
             gamma (float): The focusing parameter that dictates the rate at which 
-                easy examples are down-weighted. A value of 0 is equivalent to 
-                standard Cross-Entropy.
+                easy examples are down-weighted. A value of 0 removes focal modulation.
             ignore_index (int | None): Specifies a target value that is ignored and does 
                 not contribute to the input gradient.
         """
@@ -180,7 +182,14 @@ class SegmentationFocalLoss(nn.Module, ClassNameMixin):
         if self.alpha is not None and self.alpha.numel() == 1:
             focal_loss = self.alpha * focal_loss
 
-        loss = _apply_reduction(focal_loss, self.reduction)
+        if self.reduction == "mean" and targets.ndim == logits.ndim - 1:
+            # Ignored class-index targets must not contribute to the mean denominator.
+            valid_loss = focal_loss[targets != ce_ignore_index]
+            # Summing an empty selection preserves the graph for backward().
+            loss = valid_loss.mean() if valid_loss.numel() > 0 else valid_loss.sum()
+        else:
+            # Preserve per-pixel output, sum reduction, and probability-target behavior.
+            loss = _apply_reduction(focal_loss, self.reduction)
         return loss
 
 

@@ -34,6 +34,8 @@ class DragonDistributionTrainer(_BaseDragonTrainer):
     
     Built-in Callbacks: `History`, `TqdmProgressBar`
     """
+    _finalized_distribution_mode = True
+
     def __init__(self, 
                  model: nn.Module, 
                  train_dataset: Dataset, 

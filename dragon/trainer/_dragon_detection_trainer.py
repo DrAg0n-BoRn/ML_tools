@@ -11,6 +11,9 @@ from ..configuration import FinalizeObjectDetection, DragonCheckpointConfig
 
 from ..keys._keys import PyTorchLogKeys, MLTaskKeys, DragonTrainerKeys, DatasetKeys
 from .._core import get_logger
+from .._detection_common._detection_helpers import (
+    _check_detection_class_count, _detection_validation_mode, _merge_detection_class_maps, _sum_detection_losses,
+)
 
 from ._base_trainer import _BaseDragonTrainer
 
@@ -37,8 +40,8 @@ class DragonDetectionTrainer(_BaseDragonTrainer):
                  save_dir: Union[str, Path],
                  optimizer: torch.optim.Optimizer, 
                  device: Union[Literal['cuda', 'mps', 'cpu'],str],
-                 early_stopping_callback: Optional[_DragonEarlyStopping],
-                 lr_scheduler_callback: Optional[_DragonLRScheduler],
+                 early_stopping_callback: Optional[_DragonEarlyStopping] = None,
+                 lr_scheduler_callback: Optional[_DragonLRScheduler] = None,
                  checkpoint_config: Union[DragonCheckpointConfig, Literal["default", "No-Checkpoints"]] = "default",
                  dataloader_workers: int = 2):
         """
@@ -48,7 +51,7 @@ class DragonDetectionTrainer(_BaseDragonTrainer):
             model (nn.Module): The PyTorch object detection model to train.
             train_dataset (Dataset): The training dataset.
             validation_dataset (Dataset): The testing/validation dataset.
-            collate_fn (Callable): The collate function from `ObjectDetectionDatasetMaker.collate_fn`.
+            collate_fn (Callable): The collate function from `DragonDatasetObjectDetection.collate_fn`.
             save_dir (str | Path): The root directory where all training artifacts (checkpoints, metrics, plots) will be saved. Subdirectories will be automatically created.
             optimizer (torch.optim.Optimizer): The optimizer.
             device (str): The device to run training on ('cpu', 'cuda', 'mps').
@@ -79,6 +82,11 @@ class DragonDetectionTrainer(_BaseDragonTrainer):
         self.kind = MLTaskKeys.OBJECT_DETECTION
         self.collate_fn = collate_fn
         self.criterion = None # Criterion is handled inside the model
+        self._detection_classes = _merge_detection_class_maps(
+            self._get_dataset_attr(train_dataset, DatasetKeys.CLASS_MAP),
+            self._get_dataset_attr(validation_dataset, DatasetKeys.CLASS_MAP),
+        )
+        _check_detection_class_count(model, self._detection_classes)
 
     def _create_dataloaders(self, batch_size: int, shuffle: bool):
         """Initializes the DataLoaders with the object detection collate_fn."""
@@ -108,23 +116,12 @@ class DragonDetectionTrainer(_BaseDragonTrainer):
 
             # Move data to device
             images = list(img.to(self.device) for img in images)
-            targets = [{k: v.to(self.device) for k, v in t.items()} for t in targets]
+            targets = [{k: v.to(self.device) if isinstance(v, torch.Tensor) else v for k, v in t.items()}
+                       for t in targets]
             
             self.optimizer.zero_grad()
             
-            # Model returns a loss dict when in train() mode and targets are passed
-            loss_dict = self.model(images, targets)
-            
-            if not loss_dict:
-                # No losses returned, skip batch
-                _LOGGER.warning(f"Model returned no losses for batch {batch_idx}. Skipping.")
-                batch_logs[PyTorchLogKeys.BATCH_LOSS] = 0
-                self._callbacks_hook('on_batch_end', batch_idx, logs=batch_logs)
-                continue
-            
-            # Sum all losses
-            loss: torch.Tensor = sum(l for l in loss_dict.values()) # type: ignore
-            
+            loss = _sum_detection_losses(self.model(images, targets))
             loss.backward()
             self.optimizer.step()
 
@@ -137,56 +134,31 @@ class DragonDetectionTrainer(_BaseDragonTrainer):
             batch_logs[PyTorchLogKeys.BATCH_LOSS] = batch_loss # type: ignore
             self._callbacks_hook('on_batch_end', batch_idx, logs=batch_logs)
         
-        # Calculate loss using the correct denominator
-        if total_samples == 0:
-            _LOGGER.warning("No samples processed in _train_step. Returning 0 loss.")
-            return {PyTorchLogKeys.TRAIN_LOSS: 0.0}
-
+        if not total_samples:
+            message = "Detection training processed no images."
+            _LOGGER.error(message)
+            raise ValueError(message)
         return {PyTorchLogKeys.TRAIN_LOSS: running_loss / total_samples}
 
     def _validation_step(self):
-        self.model.train() # Set to train mode even for validation loss calculation
-        
-        # Prevent BatchNorm running stats and Dropout from mutating/dropping during validation
-        for module in self.model.modules():
-            if isinstance(module, (torch.nn.modules.batchnorm._BatchNorm, 
-                                    torch.nn.Dropout, 
-                                    torch.nn.Dropout2d, 
-                                    torch.nn.Dropout3d)):
-                module.eval()
-        
         running_loss = 0.0
-        total_samples = 0 
-        
-        with torch.no_grad():
-            for images, targets in self.validation_loader: # type: ignore
-                batch_size = len(images)
-                
-                # Move data to device
-                images = list(img.to(self.device) for img in images)
-                targets = [{k: v.to(self.device) for k, v in t.items()} for t in targets]
-                
-                # Get loss dict
-                loss_dict = self.model(images, targets)
-                
-                if not loss_dict:
-                    _LOGGER.warning("Model returned no losses during validation step. Skipping batch.")
-                    continue # Skip if no losses
-                
-                # Sum all losses
-                loss: torch.Tensor = sum(l for l in loss_dict.values()) # type: ignore
-                
-                running_loss += loss.item() * batch_size
-                total_samples += batch_size # <-- Accumulate total samples
-        
-        # Calculate loss using the correct denominator
-        if total_samples == 0:
-            _LOGGER.warning("No samples processed in _validation_step. Returning 0 loss.")
-            return {PyTorchLogKeys.VAL_LOSS: 0.0}
-        
-        logs = {PyTorchLogKeys.VAL_LOSS: running_loss / total_samples}
-        return logs
-    
+        total_samples = 0
+
+        with _detection_validation_mode(self.model):
+            for images, targets in self.validation_loader:  # type: ignore
+                images = [image.to(self.device) for image in images]
+                targets = [{k: v.to(self.device) if isinstance(v, torch.Tensor) else v for k, v in t.items()}
+                           for t in targets]
+                loss = _sum_detection_losses(self.model(images, targets))
+                running_loss += loss.item() * len(images)
+                total_samples += len(images)
+
+        if not total_samples:
+            message = "Detection validation processed no images."
+            _LOGGER.error(message)
+            raise ValueError(message)
+        return {PyTorchLogKeys.VAL_LOSS: running_loss / total_samples}
+
     def evaluate(self, 
                  model_checkpoint: Union[Path, str, Literal["best", "current"]],
                  test_data: Optional[Union[DataLoader, Dataset]] = None):
@@ -219,7 +191,7 @@ class DragonDetectionTrainer(_BaseDragonTrainer):
             _LOGGER.info(f"🔎 Evaluating on validation dataset. Metrics will be saved to '{validation_metrics_path.name}'")
             self._evaluate(save_dir=validation_metrics_path,
                            model_checkpoint=checkpoint_validated, # type: ignore
-                           data=None) # 'None' triggers use of self.test_dataset
+                           data=None)
             
             # Dispatch test set
             _LOGGER.info(f"🔎 Evaluating on test dataset. Metrics will be saved to '{test_metrics_path.name}'")
@@ -231,7 +203,7 @@ class DragonDetectionTrainer(_BaseDragonTrainer):
             _LOGGER.info(f"🔎 Evaluating on validation dataset. Metrics will be saved to '{validation_metrics_path.name}'")
             self._evaluate(save_dir=validation_metrics_path,
                            model_checkpoint=checkpoint_validated, # type: ignore
-                           data=None) # 'None' triggers use of self.test_dataset
+                           data=None)
     
     def _evaluate(self, 
                  save_dir: Union[str, Path], 
@@ -243,8 +215,8 @@ class DragonDetectionTrainer(_BaseDragonTrainer):
 
         Args:
             save_dir (str | Path): Directory to save all reports and plots.
-            data (DataLoader | Dataset | None): The data to evaluate on. If None, defaults to the trainer's internal test_dataset.
-            model_checkpoint ('auto' | Path | None): 
+            data (DataLoader | Dataset | None): The data to evaluate on. If None, defaults to the trainer's validation_dataset.
+            model_checkpoint ('best' | 'current' | Path): 
                 - Path to a valid checkpoint for the model. The state of the trained model will be overwritten in place.
                 - If 'best', the best checkpoint will be loaded if a DragonModelCheckpoint was provided. The state of the trained model will be overwritten in place.
                 - If 'current', use the current state of the trained model up the latest trained epoch.
@@ -258,6 +230,10 @@ class DragonDetectionTrainer(_BaseDragonTrainer):
             self.validation_dataset,
             collate_fn=self.collate_fn # Important for Detection
         )
+        class_names = _merge_detection_class_maps(
+            self._detection_classes, self._get_dataset_attr(dataset_for_artifacts, DatasetKeys.CLASS_MAP),
+        )
+        _check_detection_class_count(self.model, class_names)
         
         # Gather all predictions and targets
         all_predictions = []
@@ -274,20 +250,25 @@ class DragonDetectionTrainer(_BaseDragonTrainer):
                 # Model returns predictions when in eval() mode
                 predictions = self.model(images)
                 
-                # Move predictions and targets to CPU for aggregation
-                cpu_preds = [{k: v.to('cpu') for k, v in p.items()} for p in predictions]
-                cpu_targets = [{k: v.to('cpu') for k, v in t.items()} for t in targets]
+                if not isinstance(predictions, (list, tuple)) or len(predictions) != len(targets):
+                    message = "Evaluation requires one predicted detection dictionary per target image."
+                    _LOGGER.error(message)
+                    raise ValueError(message)
+                cpu_preds = [{k: p[k].detach().cpu() for k in ("boxes", "labels", "scores")} for p in predictions]
+                cpu_targets = [{k: t[k].detach().cpu() for k in ("boxes", "labels", "area", "iscrowd") if k in t}
+                               for t in targets]
                 
                 all_predictions.extend(cpu_preds)
                 all_targets.extend(cpu_targets)
 
         if not all_targets:
-            _LOGGER.error("Evaluation failed: No data was processed.")
-            return
+            message = "Detection evaluation processed no images."
+            _LOGGER.error(message)
+            raise ValueError(message)
         
         # Get class names from the dataset for the report
-        class_names = self._get_dataset_attr(dataset_for_artifacts, DatasetKeys.CLASSES)
-        if class_names is None:
+        report_names = class_names or self._get_dataset_attr(dataset_for_artifacts, DatasetKeys.CLASSES) or None
+        if report_names is None:
             _LOGGER.warning("Could not find 'classes' attribute on dataset. Per-class metrics will not be named.")
 
         # --- Routing Logic ---
@@ -295,7 +276,7 @@ class DragonDetectionTrainer(_BaseDragonTrainer):
             preds=all_predictions, 
             targets=all_targets, 
             save_dir=save_dir,
-            class_names=class_names,
+            class_names=report_names,
             print_output=False
         )
     

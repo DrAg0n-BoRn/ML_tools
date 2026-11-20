@@ -8,12 +8,12 @@ import polars as pl
 import polars.selectors as cs
 
 from ..path_manager import make_fullpath
+from .._helpers import atomic_output
 
 from ._cells import _split_output_paths, split_excel_sheets, unmerge_excel_cells
 from ._common import (
     OOXML_EXTENSIONS,
     add_source,
-    atomic_output,
     input_path,
     output_kind,
     select_sheets,
@@ -92,8 +92,8 @@ class ExcelProcessor:
 
     def _finish(self, frame: pl.DataFrame, output_path, overwrite: bool) -> Frame:
         if output_path is not None:
-            target = make_fullpath(output_path)
-            if target.resolve() in {p.resolve() for p in self.paths}:
+            target = Path(output_path).expanduser().resolve()
+            if target in {p.resolve() for p in self.paths}:
                 LOGGER.error("Transformation output must not replace a source workbook.")
                 raise ValueError()
             self.save(frame, target, overwrite=overwrite)
@@ -122,7 +122,7 @@ class ExcelProcessor:
         Returns:
             Path: The path where the DataFrame was saved.
         """
-        path = make_fullpath(output_path)
+        path = Path(output_path).expanduser().resolve()
         if path.suffix.lower() == ".xlsx":
             return save_dataframe_excel(frame, path, overwrite=overwrite, **write_options)
         
@@ -384,7 +384,7 @@ class ExcelProcessor:
         return report
 
     def _output_directory(self, output_dir) -> Path | None:
-        directory = make_fullpath(output_dir) if output_dir is not None else None
+        directory = Path(output_dir).expanduser().resolve() if output_dir is not None else None
         if directory is not None and len({p.stem.casefold() for p in self.paths}) != len(
             self.paths
         ):

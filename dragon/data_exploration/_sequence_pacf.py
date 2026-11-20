@@ -9,9 +9,10 @@ from sklearn.metrics import mutual_info_score
 from scipy.linalg import toeplitz
 from scipy.stats import norm
 
+from .._matplotlib_helpers import get_valid_matplotlib_color
+
 from ..path_manager import make_fullpath, sanitize_filename
 from .._core import get_logger
-from .._helpers import get_valid_matplotlib_color
 
 
 _LOGGER = get_logger("Data Exploration: Visualization")

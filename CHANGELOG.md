@@ -4,6 +4,157 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
+
+## [29.0.0] 2026-11-20
+
+### Added
+
+- ETL_engineering
+    - Added `binarize_single_text_column()`, `binarize_text_columns()`, and `binarize_merge_text_columns()` for categorical data. Keyword lists match whole values case-insensitively. A `BinaryTransformer` supports regex patterns and can map matches to either `1` or `0`.
+    - The text functions support `none_as` and preserve CSV labels with leading zeros, such as `"001"`. The merge function sets the output to `1` if any column matches. Set `drop_originals=False` to retain the individual binary flags.
+
+- ensemble_training, ensemble_inference
+    - Added `DragonEnsembleTrainer` in `dragon.ensemble_training` and `DragonEnsembleInference` in `dragon.ensemble_inference` for single-target tabular regression and classification with XGBoost, LightGBM, and CatBoost.
+    - The trainer can compare multiple backends on the same validation split, reserve a separate test split, and apply optional class balancing to training rows. It accepts a `FeatureSchema` or learns one from the training rows. A supplied schema supports both raw category labels and previously encoded inputs.
+    - Added held-out evaluation reports, learning curves, and tree SHAP feature importance. `finalize()` saves the selected estimator and its prediction metadata in one joblib FinalizedFile. `DragonEnsembleInference.from_finalizedfile()` restores it for single-row or batch prediction. For classification, `predict_batch_with_proba()` returns the estimator's predicted labels alongside probabilities keyed by the original class labels.
+
+- GUI_ensemble, GUI_tabular, GUI_sequence, GUI_vision
+    - Added four desktop inference classes. Create one from a saved model with `from_finalizedfile(path)` or from a loaded handler with `from_inference(handler)`. Call `run()` to open the window or `predict()` for programmatic inference.
+    - `DragonEnsembleGUI` and `DragonTabularGUI` build their input fields from the saved `FeatureSchema`. Classification displays the probability of the predicted label. The PyTorch tabular form also supports multiple outputs and reports variance for distribution regression.
+    - `DragonSequenceGUI` predicts from the saved history window or a user-supplied history table. It supports multi-step forecasts with future exogenous inputs and can display the original labels for categorical targets. The window clears stale results when inputs change and reports invalid submissions in the status line.
+    - `DragonVisionGUI` predicts on a single image and returns an overlay with the task results. Classification reports confidence for the displayed label. Segmentation returns masks and per-class pixel counts, and object detection returns boxes in the original image coordinates.
+
+- GUI_schema
+    - Added `DragonGUISchema` to customize feature and target labels, units, inclusive numeric ranges, and category display names on ensemble and PyTorch tabular forms. The optional `presentation` argument accepts a settings object or a path to its saved JSON file (`GUIPresentation.json` by default when saving to a directory).
+    - `DragonGUIGroup` can present existing indicator columns as a single-choice one-hot control with an optional all-zero baseline, or as independent binary choices. The form submits values in the model's saved feature order.
+
+- ML_finalize_handler, inference, inference_sequence, inference_vision
+    - Added FinalizedFile format v2 for supported tabular, distribution, sequence, and vision models. One `.pth` file stores the model architecture and weights together with the applicable schema, fitted scalers, class labels, thresholds, sequence metadata, and vision inference transform recipe.
+    - Added `from_finalizedfile()` to the supported inference handlers and `DragonArtifactFinder.find_finalizedfile()` to locate the bundle. Custom architectures can be registered with `FinalizedFileHandler.register_model()` or supplied through `model=` when loading. The new class method requires a v2 bundle. Older files can still be opened through the existing constructors.
+
+- vision_utilities, inference_vision
+    - Added `DragonTiler` to plan, save, resume, validate, and reconstruct tile projects. Its `tiling_manifest.json` records source dimensions, tile coordinates, padding, paired masks, skipped tiles, and file checksums. Background-only mask tiles can be omitted for training. Reconstruction and tiled inference require the retained tiles to cover every source pixel.
+    - Added `predict_from_tiles()` for classification, segmentation, and object detection. Classification predicts one label for the reconstructed source image. Segmentation averages probabilities across overlapping tiles and counts each source pixel once. Detection restores boxes to source coordinates and can suppress duplicate detections within each class.
+
+- plot_fonts
+    - Added `configure_simplified_chinese_fonts()`, `configure_traditional_chinese_fonts()`, `configure_japanese_fonts()`, and `configure_korean_fonts()`. Each selects an installed Matplotlib font for the requested language and returns its family name, or `None` if no candidate is installed.
+
+### Changed
+
+- data_exploration, ETL_cleaning
+    - Breaking change. `threshold` now means the minimum proportion of available values in `drop_rows_with_missing_data()`, `drop_columns_with_missing_data()`, `drop_macro()`, `basic_clean_drop()`, and `drop_macro_polars()`. A threshold of `0.6` keeps rows or columns with at least 60% available data. Row completeness is calculated over feature columns. Values exactly at the cutoff are kept.
+    - The four functions with a default now use `0.6`. To preserve the previous default cutoffs, pass `0.3` to the pandas functions or `0.2` to `basic_clean_drop()`. `drop_macro_polars()` still requires an explicit threshold. To migrate an explicitly configured missing-data cutoff, use its complementary available-data proportion.
+
+- ETL_engineering
+    - Breaking change. `binarize_single_column()` now requires `threshold` to be provided.
+    - `binarize_columns()` and `binarize_merge_columns()` now require a numeric cutoff for every entry in `columns_thresholds`. Replace `None` with `0` wherever the implicit zero cutoff was intended.
+
+- ETL_cleaning
+    - Expanded the replacement rules used by `basic_clean()` and `basic_clean_drop()` to cover Unicode Roman numerals (`Ⅳ` → `IV`, `ⅳ` → `iv`), circled and parenthesized numbers (`⑫` → `12`, `⑴` → `(1)`), and common metric symbols (`㎏` → `kg`).
+    - Added mappings for more full-width, half-width, and vertical punctuation forms, including brackets, dashes, and quotation marks. Characters such as `背` retain their original spelling.
+
+- configuration
+    - Finalization configurations now infer available metadata from Dragon trainers, datasets, and models. Custom components can supply missing metadata explicitly. Conflicting settings are validated before saving.
+
+- datasetmaster
+    - Sequence datasets now select feature and target columns before constructing sliding windows. Overlapping windows share storage, reducing memory use for long sequences.
+
+- evaluation, packaging
+    - Ensemble training now uses the shared classification and regression reports in `dragon.evaluation` without importing PyTorch. Ensemble inference can be imported independently of the trainer and its evaluation tools.
+    - Added CatBoost to the `ensemble` and `gui-boost` extras and Plotly to the `ensemble` extra.
+    - The `gui-boost` extra now uses the same Python-specific scikit-learn constraints as `ensemble`. The `gui-torch` extra includes torchvision, Pillow, Matplotlib, and seaborn for the tabular, sequence, and vision GUIs.
+
+- NLP
+    - Breaking change. `DragonNLP.svd_components` now accepts integers from `1` to `100` and defaults to `30`. Multi-term TF-IDF vocabularies use truncated SVD, bounded by the available training rows and vocabulary size. A one-term vocabulary keeps its single TF-IDF feature. Refit older artifacts created with `svd_components=None`.
+
+- scaler
+    - `DragonScaler` accepts `float32` and `float64` tensor inputs. `transform()` and `inverse_transform()` return `float32` on the input device.
+
+- vision_transformers
+    - Tiled inference now uses the saved inference transform recipe. Geometry tracking and coordinate restoration live in `vision_transformers`, where new geometric transforms can supply their own adapters.
+
+- Third-party licenses
+    - Added CatBoost, Kaleido, socksio, and SciPy to the license inventory. Identified Transformers as an indirect NLP dependency and removed the obsolete OmegaConf entry.
+    - Corrected upstream links for imbalanced-learn, XGBoost, tqdm, openpyxl, and miceforest. Included the copyright notices and MIT terms for code adapted from PyTorch Tabular, NODE, pytorch-widedeep, and pytorch-fm.
+
+### Fixed
+
+- datasetmaster, models_vision
+    - Object detection now keeps images with empty annotations and identifies the offending image and JSON file when a box or label is invalid. Bounding boxes use source-image pixels in `[left, top, right, bottom]` order.
+    - Detection datasets now return unnormalized image tensors by default. `DragonFastRCNN` handles normalization, supports grayscale and RGBA inputs, and saves its normalization settings in the FinalizedFile. When normalizing in the dataset explicitly, set the model's `image_mean` to zeros and `image_std` to ones for every channel.
+    - Fixed Faster R-CNN construction with pretrained weights and with non-RGB MobileNet backbones. Training from scratch works offline.
+
+- trainer, trainer_parallel, evaluation
+    - Detection validation computes loss without updating BatchNorm statistics or applying dropout. Invalid losses stop training before the optimizer step. Distributed validation excludes padded samples.
+    - Detection evaluation writes overall and per-class COCO precision and recall with the actual foreground IDs, including sparse IDs. The `ML` extra now installs the COCO metrics backend.
+
+- inference_vision, GUI_vision
+    - Detection on PIL images, files, directories, and tiles uses the saved inference transforms to return boxes in source-image pixels. Overlays and the vision GUI use the same coordinates and class names. Tensor prediction methods return boxes in input-tensor pixels.
+
+- SQL
+    - `DragonSQL` now commits pending work on successful context exit and rolls it back on exceptions, including DataFrame writes. Failed bulk or DataFrame writes roll back to a savepoint, preserving earlier pending work when the caller handles the error.
+    - `insert_many()` now matches values by column name even when dictionaries use different key orders. Rows with missing or extra keys are rejected before insertion.
+
+- ETL_cleaning, data_exploration
+    - Fixed pandas row filtering with duplicate index labels. Repeated pruning now respects protected target columns, including constant targets. Polars cleaning treats floating-point `NaN` as missing and normalizes it to null. Completeness thresholds are validated in the inclusive range `0` to `1`.
+    - `DragonColumnCleaner.preview()` preserves configured range checks after a failed numeric preview. `DragonDataFrameCleaner` rejects invalid `rule_batch_size` values. `DragonFaultyEntryManager` skips missing target columns without modifying the caller's dictionary.
+
+- ETL_cleaning
+    - Tabs, newlines, and zero-width spaces between words now collapse to one space. Both `North\tEast` and `North \n East` clean to `North East`.
+    - Full-width Latin letters retain their case when `all_lowercase=False` (`ａＢ` → `aB`).
+    - Preserved joiners and variation selectors within text and emoji, keeping sequences such as `👩‍🔬` intact. Cells containing only these marks or whitespace become null.
+
+- ETL_engineering
+    - Fixed `binarize_single_column()` so the binary result replaces the requested column under its original name.
+    - Fixed `binarize_merge_columns()` so skipped nonnumeric columns are preserved and `drop_originals=True` retains the merged output when its name matches an input column.
+
+- datasetmaster, models_sequence, inference_sequence
+    - Fixed validation and test leakage in sequence-to-sequence datasets. Each target window now falls entirely within its own split. A requested holdout with fewer than `sequence_length` rows raises `ValueError`. Increase the holdout size or reduce `sequence_length` to produce a full window. Loading an older dataset trims windows that crossed a split boundary.
+    - Fixed LSTM and Transformer feature indexing for exogenous inputs with embedding features. Column selection now follows the actual input layout after target columns are excluded.
+    - Sequence inference now respects the saved feature- and target-scaling settings, including intentionally unscaled continuous inputs or targets.
+
+- evaluation, trainer
+    - Sequence-to-sequence classification and regression metrics now use every evaluated target position. Only large overall regression plots are sampled, using a fixed seed.
+    - Mixed-target sequence evaluation now matches predictions to targets by name and inverse-transforms continuous values in the original target-column order. Categorical labels retain their class IDs.
+    - Classification evaluation now aligns probability columns with class IDs when classes are absent or IDs are nonconsecutive. Ambiguous mappings raise an error. Single-class ROC AUC and Youden thresholds are reported as unavailable. Multilabel average precision is `1.0` for all-positive labels and `0.0` when there are no positives.
+
+- trainer, trainer_parallel, callbacks
+    - Training now detects empty or unusable loaders before optimizer updates. Distributed training checks batch counts across ranks and handles uneven validation partitions, including ranks with no local validation samples.
+    - Distributed checkpoints now save and restore learning-rate scheduler state when configured. Checkpoints and v2 FinalizedFiles are published atomically so an interrupted write preserves the previous file.
+
+- scaler, loss
+    - `DragonScaler.fit_tensor()` rejects empty tensors and uses a standard deviation of one for single-sample or constant features.
+    - `SegmentationFocalLoss` now excludes ignored class-index pixels from the mean denominator and returns a differentiable zero when every pixel is ignored.
+
+- models_vision, inference_vision
+    - `DragonFCN` and `DragonDeepLabv3` now load pretrained weights before adapting the classifier to the requested class count. Training uses the main segmentation head. Initializing without pretrained weights also skips the backbone download.
+    - Binary classification overlays now show the probability of the displayed class. For example, a positive-class probability of `0.08` displays as `Negative (0.92)` when the negative class is predicted.
+
+- vision_utilities
+    - `inspect_folder()` now skips `tiling_manifest.json` and `inference_manifest.json` when counting non-image or corrupted files.
+
+- outlier_detection, imputation, resampling
+    - Isolation Forest and Local Outlier Factor now assign outlier flags by row position, preserving alignment when pandas index labels repeat.
+    - `DragonImputationEvaluator` now verifies that original and imputed DataFrames have identical row indices in the same order before calculating metrics.
+    - `DragonMultiResampler` now preserves input columns whose names collide with its temporary label-combination column.
+
+### Removed
+
+- GUI_tools, schema
+    - Removed `dragon.GUI_tools`, including `DragonGUIFactory`, `DragonGUIConfig`, `DragonFeatureMaster`, `DragonGUIHandler`, and `catch_exceptions()`. Import the GUI class for your task from `dragon.GUI_ensemble`, `dragon.GUI_tabular`, `dragon.GUI_sequence`, or `dragon.GUI_vision`.
+    - Removed `create_guischema_template()` and `make_multibinary_groups()` from `dragon.schema`. When migrating an old `GUISchema.json`, omit `presentation` to use the model's defaults, or recreate your display settings with `dragon.GUI_schema.DragonGUISchema`.
+
+- ensemble_learning, ensemble_evaluation, ensemble_optimization, ensemble_inference
+    - Removed the legacy training, evaluation, and optimization modules, including the PyTorch-based PSO optimizer. Replace `run_ensemble_pipeline()` with `DragonEnsembleTrainer.fit()` and use `evaluate()`, `learning_curve()`, or `shap_importance()` as needed.
+    - `dragon.ensemble_inference` replaced `DragonEnsembleInferenceHandler` and `model_report()` with `DragonEnsembleInference`. The new loader requires an ensemble FinalizedFile produced by `DragonEnsembleTrainer.finalize()`. Legacy standalone estimator files use a different format.
+
+- vision_utilities
+    - Removed `make_tiled_dataset()`, `make_tiled_inference()`, and `reconstruct_mask_overlapped_tiles()`. Use `DragonTiler` for tile creation and reconstruction.
+
+- plot_fonts
+    - Removed `configure_cjk_fonts()`. Use the helper for the language being plotted.
+
+
 ## [28.6.0] 2026-11-09
 
 ### Added

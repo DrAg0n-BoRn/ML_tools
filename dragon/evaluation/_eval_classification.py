@@ -133,31 +133,51 @@ def _save_confusion_matrix(y_true: np.ndarray, y_pred: np.ndarray, labels: Optio
 
 def _save_roc_and_threshold(y_true_binary: np.ndarray, y_score: np.ndarray, class_name: str, 
                             save_dir_path: Path, save_suffix: str, format_config, auc: float, title: str):
-    """Generates and saves the ROC curve and the optimal Youden's J threshold."""
-    fpr, tpr, thresholds = roc_curve(y_true_binary, y_score)
-    
-    try:
-        J = tpr - fpr
-        best_index = np.argmax(J)
-        optimal_threshold = thresholds[best_index]
-        
-        threshold_path = save_dir_path / f"best_threshold{save_suffix}.txt"
+    """Saves ROC and threshold outputs, marking single-class results as unavailable."""
+    roc_available = len(np.unique(y_true_binary)) > 1 and np.isfinite(auc)
+    threshold_path = save_dir_path / f"best_threshold{save_suffix}.txt"
+    fpr, tpr = np.empty(0), np.empty(0)
+    if roc_available:
+        fpr, tpr, thresholds = roc_curve(y_true_binary, y_score)
+        try:
+            J = tpr - fpr
+            best_index = np.argmax(J)
+            optimal_threshold = thresholds[best_index]
+
+            file_content = (
+                f"Optimal Classification Threshold (Youden's J Statistic)\n"
+                f"Class: {class_name}\n"
+                f"--------------------------------------------------\n"
+                f"Threshold: {optimal_threshold:.6f}\n"
+                f"True Positive Rate (TPR): {tpr[best_index]:.6f}\n"
+                f"False Positive Rate (FPR): {fpr[best_index]:.6f}\n"
+            )
+            threshold_path.write_text(file_content, encoding="utf-8")
+            _LOGGER.info(f"📝 Optimal threshold saved as '{threshold_path.name}'")
+        except Exception as e:
+            _LOGGER.warning(f"Could not calculate or save optimal threshold: {e}")
+    else:
+        _LOGGER.warning(f"ROC AUC and Youden's threshold are unavailable for '{class_name}': both positive and negative samples are required.")
+        # Overwrite the usual output so reusing a report directory cannot leave
+        # a threshold from an earlier, two-class evaluation in place.
         file_content = (
             f"Optimal Classification Threshold (Youden's J Statistic)\n"
             f"Class: {class_name}\n"
             f"--------------------------------------------------\n"
-            f"Threshold: {optimal_threshold:.6f}\n"
-            f"True Positive Rate (TPR): {tpr[best_index]:.6f}\n"
-            f"False Positive Rate (FPR): {fpr[best_index]:.6f}\n"
+            f"ROC AUC: N/A\n"
+            f"Threshold: N/A\n"
+            f"Reason: Both positive and negative samples are required.\n"
         )
         threshold_path.write_text(file_content, encoding="utf-8")
-        _LOGGER.info(f"📝 Optimal threshold saved as '{threshold_path.name}'")
-    except Exception as e:
-        _LOGGER.warning(f"Could not calculate or save optimal threshold: {e}")
         
     fig_roc, ax_roc = plt.subplots(figsize=CLASSIFICATION_PLOT_SIZE, dpi=DPI_value)
-    ax_roc.plot(fpr, tpr, label=f'AUC = {auc:.2f}', color=format_config.ROC_PR_line)
-    ax_roc.plot([0, 1], [0, 1], 'k--')
+    if roc_available:
+        ax_roc.plot(fpr, tpr, label=f'AUC = {auc:.2f}', color=format_config.ROC_PR_line)
+        ax_roc.plot([0, 1], [0, 1], 'k--')
+        ax_roc.legend(loc='lower right', fontsize=format_config.legend_size)
+    else:
+        ax_roc.text(0.5, 0.5, "ROC AUC: N/A\nBoth positive and negative\nsamples are required.",
+                    ha='center', va='center', transform=ax_roc.transAxes, fontsize=format_config.font_size)
 
     ax_roc.set_title(title, pad=_EvaluationConfig.LABEL_PADDING, fontsize=format_config.font_size + 2)
     ax_roc.set_xlabel('False Positive Rate', labelpad=_EvaluationConfig.LABEL_PADDING, fontsize=format_config.font_size)
@@ -165,7 +185,6 @@ def _save_roc_and_threshold(y_true_binary: np.ndarray, y_score: np.ndarray, clas
     
     ax_roc.tick_params(axis='x', labelsize=format_config.xtick_size)
     ax_roc.tick_params(axis='y', labelsize=format_config.ytick_size)
-    ax_roc.legend(loc='lower right', fontsize=format_config.legend_size)
     
     ax_roc.spines['top'].set_visible(False)
     ax_roc.spines['right'].set_visible(False)
@@ -177,10 +196,14 @@ def _save_roc_and_threshold(y_true_binary: np.ndarray, y_score: np.ndarray, clas
 
 def _save_pr_curve(y_true_binary: np.ndarray, y_score: np.ndarray, save_path: Path, format_config, ap_score: float, title: str):
     """Generates and saves the Precision-Recall curve."""
-    precision, recall, _ = precision_recall_curve(y_true_binary, y_score)
-    
     fig_pr, ax_pr = plt.subplots(figsize=CLASSIFICATION_PLOT_SIZE, dpi=DPI_value)
-    ax_pr.plot(recall, precision, label=f'Avg Precision = {ap_score:.2f}', color=format_config.ROC_PR_line)
+    if np.any(y_true_binary == 1):
+        precision, recall, _ = precision_recall_curve(y_true_binary, y_score)
+        ax_pr.plot(recall, precision, label=f'Avg Precision = {ap_score:.2f}', color=format_config.ROC_PR_line)
+        ax_pr.legend(loc='lower left', fontsize=format_config.legend_size)
+    else:
+        ax_pr.text(0.5, 0.5, "No positive samples.\nRecall is unavailable.\nAverage precision = 0.00",
+                   ha='center', va='center', transform=ax_pr.transAxes, fontsize=format_config.font_size)
 
     ax_pr.set_title(title, pad=_EvaluationConfig.LABEL_PADDING, fontsize=format_config.font_size + 2)
     ax_pr.set_xlabel('Recall', labelpad=_EvaluationConfig.LABEL_PADDING, fontsize=format_config.font_size)
@@ -188,7 +211,6 @@ def _save_pr_curve(y_true_binary: np.ndarray, y_score: np.ndarray, save_path: Pa
     
     ax_pr.tick_params(axis='x', labelsize=format_config.xtick_size)
     ax_pr.tick_params(axis='y', labelsize=format_config.ytick_size)
-    ax_pr.legend(loc='lower left', fontsize=format_config.legend_size)
     
     ax_pr.spines['top'].set_visible(False)
     ax_pr.spines['right'].set_visible(False)
@@ -242,6 +264,30 @@ def _save_calibration_plot(y_true_binary: np.ndarray, y_score: np.ndarray, save_
 # MAIN FUNCTIONS
 # =====================================================================
 
+def _resolve_probability_labels(y_true: np.ndarray, y_pred: np.ndarray,
+                                num_classes: int, map_labels: Optional[list]) -> list:
+    """Resolves columns using the class map, sorted observed labels, or canonical 0..C-1 IDs."""
+    observed_labels = np.unique(np.concatenate((np.asarray(y_true).reshape(-1), np.asarray(y_pred).reshape(-1))))
+    if map_labels is not None:
+        probability_labels = np.asarray(map_labels)
+    elif len(observed_labels) == num_classes:
+        probability_labels = observed_labels
+    elif np.isin(observed_labels, np.arange(num_classes)).all():
+        # Model outputs with IDs 0..C-1 remain identifiable when a class is absent.
+        _LOGGER.warning("Not all probability classes are present in the observed labels. Assuming class IDs 0..C-1; provide a complete 'class_map' if your encoding differs.")
+        probability_labels = np.arange(num_classes)
+    else:
+        _LOGGER.error("Cannot determine the class ID for each probability column. Provide a complete 'class_map' and order y_prob columns by ascending class ID.")
+        raise ValueError()
+
+    if (len(probability_labels) != num_classes or
+        len(np.unique(probability_labels)) != num_classes or
+        not np.isin(observed_labels, probability_labels).all()):
+        _LOGGER.error("The class labels must uniquely cover every probability column and every observed label. Check 'class_map' and y_prob column order.")
+        raise ValueError()
+    return probability_labels.tolist()
+
+
 def classification_metrics(save_dir: Union[str, Path], 
                            y_true: np.ndarray, 
                            y_pred: np.ndarray, 
@@ -258,8 +304,11 @@ def classification_metrics(save_dir: Union[str, Path],
         save_dir (str | Path): Directory to save plots.
         y_true (np.ndarray): Ground truth labels.
         y_pred (np.ndarray): Predicted labels.
-        y_prob (np.ndarray): Predicted probabilities for ROC curve.
-        class_map (dict): Optional mapping of class names to integer labels.
+        y_prob (np.ndarray): Predicted probabilities, with columns ordered by ascending class ID.
+        class_map (dict): Optional mapping of class names to integer labels. When probabilities
+            are supplied, include every probability column's class. Without a mapping, labels
+            are inferred in sorted order when all classes are observed, or as 0..C-1 when
+            the observed IDs fit that range. Other incomplete class sets require a mapping.
         config (object): Formatting configuration object.
     """
     format_config = config if config is not None else _BaseClassificationFormat()
@@ -276,6 +325,10 @@ def classification_metrics(save_dir: Union[str, Path],
             plot_display_labels = [wrap_text(mapped_name, width=format_config.wrap_text_width) for mapped_name in map_display_labels]
         except Exception as e:
             _LOGGER.warning(f"Could not parse 'class_map': {e}")
+
+    probability_labels: list = []
+    if y_prob is not None and y_prob.ndim == 2 and y_prob.shape[1] >= 2:
+        probability_labels = _resolve_probability_labels(y_true, y_pred, y_prob.shape[1], map_labels)
 
     report_text: str = classification_report(y_true, y_pred, labels=map_labels, target_names=map_display_labels, zero_division=0) # type: ignore
     report_dict: dict = classification_report(y_true, y_pred, output_dict=True, labels=map_labels, target_names=plot_display_labels, zero_division=0) # type: ignore
@@ -309,7 +362,7 @@ def classification_metrics(save_dir: Union[str, Path],
                 plot_titles = [f"'{name}'" for name in map_display_labels]
                 save_suffixes = [f"_{safe_names[i]}" for i in class_indices_to_plot]
             else:
-                plot_titles = [f"'Class {i}'" for i in class_indices_to_plot]
+                plot_titles = [f"'Class {probability_labels[i]}'" for i in class_indices_to_plot]
                 save_suffixes = [f"_class_{i}" for i in class_indices_to_plot]
         else:
             _LOGGER.warning(f"Probability array has invalid shape {y_prob.shape}. Skipping ROC/PR/Calibration plots.")
@@ -319,12 +372,13 @@ def classification_metrics(save_dir: Union[str, Path],
             plot_title = plot_titles[i]
             save_suffix = save_suffixes[i]
             y_score = y_prob[:, class_index]
-            y_true_binary = (y_true == class_index).astype(int)
+            class_label = probability_labels[class_index]
+            y_true_binary = (np.asarray(y_true).reshape(-1) == class_label).astype(int)
             
-            class_name = map_display_labels[class_index] + (" (vs. Rest)" if num_classes > 2 else "") if (map_display_labels and class_index < len(map_display_labels)) else (plot_title.strip() or "Binary Positive Class")
+            class_name = (map_display_labels[class_index] if map_display_labels else f"Class {class_label}") + (" (vs. Rest)" if num_classes > 2 else "")
             
-            auc: float = roc_auc_score(y_true_binary, y_score) # type: ignore
-            ap_score: float = average_precision_score(y_true_binary, y_score) # type: ignore
+            auc: float = roc_auc_score(y_true_binary, y_score) if len(np.unique(y_true_binary)) > 1 else np.nan # type: ignore
+            ap_score: float = average_precision_score(y_true_binary, y_score) if np.any(y_true_binary == 1) else 0.0 # type: ignore
             
             roc_master_title = "Receiver Operating Characteristic" + (f"\n{plot_title}" if plot_title.strip() else "")
             pr_master_title = "Precision-Recall Curve" + (f"\n{plot_title}" if plot_title.strip() else "")
@@ -347,6 +401,10 @@ def multi_label_classification_metrics(
 ):
     """
     Calculates and saves classification metrics for each label individually in a multilabel binary setting.
+
+    ROC AUC and Youden's threshold are unavailable when a label has only one
+    observed class. Average precision is 1.0 for an all-positive label, and
+    follows scikit-learn's 0.0 convention when no positive samples exist.
     
     Args:
         y_true (np.ndarray): Ground truth binary labels (2D array).
@@ -403,11 +461,11 @@ def multi_label_classification_metrics(
         
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
-            auc_val: float = roc_auc_score(true_i, prob_i) if len(np.unique(true_i)) > 1 else 0.0 # type: ignore
+            auc_val: float = roc_auc_score(true_i, prob_i) if len(np.unique(true_i)) > 1 else np.nan # type: ignore
             f1_val: float = f1_score(true_i, pred_i, zero_division=0) # type: ignore
-            ap_val: float = average_precision_score(true_i, prob_i) if len(np.unique(true_i)) > 1 else 0.0 # type: ignore
+            ap_val: float = average_precision_score(true_i, prob_i) if np.any(true_i == 1) else 0.0 # type: ignore
         
-        auc_scores.append(0.0 if np.isnan(auc_val) else round(auc_val, 4))
+        auc_scores.append(round(auc_val, 4))
         f1_scores.append(0.0 if np.isnan(f1_val) else round(f1_val, 4))
         ap_scores.append(0.0 if np.isnan(ap_val) else round(ap_val, 4))
 
@@ -435,7 +493,8 @@ def multi_label_classification_metrics(
         smart_font_size = calculate_smart_font_size(len(target_names), format_config.font_size)
         dynamic_margin = calculate_smart_margin_left_right(max([len(str(name)) for name in target_names]))
         
-        save_radar_chart(auc_scores, target_names, line_hex, fill_rgba, "ROC AUC across Labels", radar_dir / "auc_radar", dynamic_margin, smart_font_size)
+        auc_names = [f"{name} (N/A)" if np.isnan(score) else name for name, score in zip(target_names, auc_scores)]
+        save_radar_chart(auc_scores, auc_names, line_hex, fill_rgba, "ROC AUC across Labels", radar_dir / "auc_radar", dynamic_margin, smart_font_size)
         save_radar_chart(ap_scores, target_names, line_hex, fill_rgba, "Average Precision across Labels", radar_dir / "ap_radar", dynamic_margin, smart_font_size)
         save_radar_chart(f1_scores, target_names, line_hex, fill_rgba, "F1-Score across Labels", radar_dir / "f1_radar", dynamic_margin, smart_font_size)
                         

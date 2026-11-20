@@ -1,5 +1,5 @@
 from pathlib import Path
-from typing import Union, Any
+from typing import Union, Any, Optional
 
 from ..IO import load_list_strings
 from ..path_manager import make_fullpath, list_subdirectories, list_files_by_extension
@@ -109,6 +109,34 @@ class DragonArtifactFinder:
         else:
             if verbose >= 2:
                 _LOGGER.info(f"All artifacts successfully loaded from '{dir_path.name}'.")
+
+    @staticmethod
+    def find_finalizedfile(directory: Union[str, Path], filename: Optional[str] = None) -> Path:
+        """
+        Locates one candidate finalized model file without requiring companion artifacts.
+
+        Args:
+            directory (str | Path): Directory containing a finalized model file.
+            filename (str | None): Explicit filename when the directory contains multiple .pth files.
+
+        Returns:
+            Path: The candidate path. from_finalizedfile() validates its contents when loading.
+        """
+        root = make_fullpath(directory, enforce="directory")
+        if filename is not None:
+            if Path(filename).name != filename:
+                _LOGGER.error("filename must be a filename within the supplied directory.")
+                raise ValueError()
+            return make_fullpath(root / filename, enforce="file")
+        candidates = sorted(p for p in root.glob("*.pth")
+                            if p.is_file() and not p.name.lower().startswith(DatasetKeys.SCALER_PREFIX.lower()))
+        if not candidates:
+            _LOGGER.error(f"No candidate finalized .pth files found in '{root}'.")
+            raise FileNotFoundError()
+        if len(candidates) != 1:
+            _LOGGER.error(f"Multiple .pth files found in '{root}'. Supply filename explicitly.")
+            raise ValueError()
+        return candidates[0]
 
     def _process_text(self, text_file_path: Path):
         list_strings = load_list_strings(text_file=text_file_path, verbose=False)

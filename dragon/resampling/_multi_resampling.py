@@ -1,6 +1,5 @@
 import polars as pl
 import pandas as pd
-import numpy as np
 from typing import Union, Optional
 
 from .._core import get_logger
@@ -107,13 +106,17 @@ class DragonMultiResampler(_DragonBaseResampler):
         df_pl = self._convert_to_polars(df)
 
         # 1. Create a hash/structural representation of the targets for grouping
+        # Use an unused name so no input column is overwritten or dropped.
+        powerset_key = "_powerset_key"
+        while powerset_key in df_pl.columns:
+            powerset_key += "_"
         df_lazy = df_pl.lazy().with_columns(
-            pl.concat_list(pl.col(self.targets)).alias("_powerset_key")
+            pl.concat_list(pl.col(self.targets)).alias(powerset_key)
         )
 
         # 2. Calculate frequencies
         # We need to collect partially to calculate the quantile cap
-        combo_counts = df_lazy.group_by("_powerset_key").len().collect()
+        combo_counts = df_lazy.group_by(powerset_key).len().collect()
         
         # Determine the Cap
         if max_samples_per_combination is None:
@@ -138,10 +141,10 @@ class DragonMultiResampler(_DragonBaseResampler):
             .filter(
                 pl.int_range(0, pl.len())
                 .shuffle(seed=self.seed)
-                .over("_powerset_key") 
+                .over(powerset_key) 
                 < cap_size
             )
-            .drop("_powerset_key")
+            .drop(powerset_key)
             .collect()
         )
         
