@@ -1,6 +1,6 @@
 import polars as pl
 from pathlib import Path
-from typing import Union
+from typing import NoReturn, Union
 
 from ..data_exploration import show_null_columns
 from ..data_exploration._cleaning import _validate_completeness_threshold
@@ -233,12 +233,13 @@ def basic_clean_drop(input_filepath: Union[str,Path],
                      threshold: float=0.6,
                      all_lowercase: bool=False):
     """
-    Performs standardized cleaning followed by iterative removal of rows and 
-    columns with excessive missing data.
+    Performs standardized cleaning followed by iterative column and row pruning.
 
     This function combines the functionality of `basic_clean` and `drop_macro_polars`. It first 
     applies a comprehensive normalization process to all columns in the input CSV file.
-    Then it applies iterative row and column dropping to remove redundant or incomplete data.
+    Each pass filters rows by target availability, removes constant and incomplete
+    columns, and checks each row against the retained features. Pruning continues
+    until both the row count and the column count are stable.
 
     Args:
         input_filepath (str | Path):
@@ -255,9 +256,11 @@ def basic_clean_drop(input_filepath: Union[str,Path],
             If True, the columns listed in `targets` will be exempt from being dropped, 
             even if they are constant or fall below the required completeness.
         threshold (float):
-            Minimum proportion of available values, from 0 to 1 inclusive.
-            For example, 0.6 keeps rows with at least 60% of their features present
-            and columns with values present in at least 60% of the remaining rows.
+            Minimum proportion of nonmissing values, from 0 to 1 inclusive.
+            For example, 0.6 first keeps columns populated in at least 60% of
+            the eligible rows, then keeps rows populated in at least 60% of
+            the remaining feature columns. Target columns are excluded from
+            the row completeness calculation.
         all_lowercase (bool):
             Whether to normalize all text to lowercase.
     """
@@ -309,6 +312,12 @@ def _generate_null_report(df: pl.DataFrame, save_dir: Path, filename: str):
     save_dataframe_filename(df=report, save_dir=save_dir, filename=filename, verbose=2)
 
 
+def _raise_empty(reason: str) -> NoReturn:
+    message = f"The cleaning process resulted in an empty DataFrame. {reason}"
+    _LOGGER.error(message)
+    raise ValueError(message)
+
+
 def drop_macro_polars(df: pl.DataFrame, 
                        log_directory: Path, 
                        targets: list[str], 
@@ -319,14 +328,18 @@ def drop_macro_polars(df: pl.DataFrame,
     Includes temporary Pandas conversion for visualization.
 
     Rows with all available targets missing are removed before column pruning.
-    The threshold is the minimum fraction of available feature values per row,
-    and of available values per column among the remaining rows. A fraction
-    equal to the threshold passes. Floating-point NaNs are normalized to null
-    in the returned data. When skip_targets is True, target columns are exempt
-    from both constant-column and completeness pruning.
+    Each pass removes columns below the completeness threshold, then checks row
+    completeness across the retained features, excluding targets. When only
+    target columns remain, there are no features to check for row completeness.
+    Passes repeat until both the row count and the column count are stable.
+    A fraction equal to the threshold passes. Floating-point NaNs are normalized
+    to null in the returned data. When skip_targets is True, target columns are
+    exempt from both constant-column and completeness pruning.
     """
     _validate_completeness_threshold(threshold)
     df_clean = df.fill_nan(None)
+    if df_clean.height == 0 or df_clean.width == 0:
+        _raise_empty(f"The input has {df_clean.height} rows and {df_clean.width} columns.")
     
     # --- Helper to generate plot safely ---
     def _plot_safe(df_pl: pl.DataFrame, filename: str):
@@ -342,66 +355,68 @@ def drop_macro_polars(df: pl.DataFrame,
     _generate_null_report(df_clean, log_directory, "Missing_Data_Original")
     _plot_safe(df_clean, "Original")
     
-    master = True
-    while master:
-        initial_rows, initial_cols = df_clean.shape
-        
+    while True:
+        initial_shape = df_clean.shape
+
         # --- A. Drop Rows (Targets) ---
-        # Identify targets before pruning so constant targets still participate
-        # in the row filter and can be protected by skip_targets.
         valid_targets = [t for t in targets if t in df_clean.columns]
         if valid_targets:
             df_clean = df_clean.filter(
                 ~pl.all_horizontal(pl.col(valid_targets).is_null())
             )
+            if df_clean.is_empty():
+                _raise_empty(f"All {initial_shape[0]} rows were missing every available target.")
 
         # --- B. Drop Constant Columns ---
         # Keep columns where n_unique > 1 (ignoring nulls). 
         # By dropping nulls first, an all-null column returns n_unique=0, 
         # and a [constant, null] column returns n_unique=1. Protected targets stay.
+        protected = valid_targets if skip_targets else []
         cols_to_keep = [
             col for col in df_clean.columns 
-            if (skip_targets and col in valid_targets) or df_clean[col].drop_nulls().n_unique() > 1
+            if col in protected or df_clean[col].drop_nulls().n_unique() > 1
         ]
+        if not cols_to_keep:
+            _raise_empty(
+                f"All {df_clean.width} columns were constant or entirely missing "
+                f"among the {df_clean.height} remaining rows."
+            )
         df_clean = df_clean.select(cols_to_keep)
-            
-        # --- C. Drop Rows (Features Threshold) ---
-        feature_cols = [c for c in df_clean.columns if c not in valid_targets]
+
+        # --- C. Drop Columns (Completeness Threshold) ---
+        available_counts = df_clean.select(pl.all().count()).row(0)
+        cols_to_drop = [
+            name for name, count in zip(df_clean.columns, available_counts)
+            if name not in protected and count / df_clean.height < threshold
+        ]
+        if len(cols_to_drop) == df_clean.width:
+            _raise_empty(
+                f"None of the {df_clean.width} columns met the completeness threshold of "
+                f"{threshold:g} across {df_clean.height} rows."
+            )
+        if cols_to_drop:
+            df_clean = df_clean.drop(cols_to_drop)
+
+        # --- D. Drop Rows (Completeness Across Retained Features) ---
+        feature_cols = [name for name in df_clean.columns if name not in valid_targets]
         if feature_cols:
-            # Compare counts: Polars can round division by a scalar down at equality.
+            # Compare integer counts to keep rows exactly at the cutoff.
             feature_count = len(feature_cols)
             minimum_present = int(threshold * feature_count)
             if minimum_present / feature_count < threshold:
                 minimum_present += 1
-            available_features = pl.sum_horizontal(pl.col(feature_cols).is_not_null())
+            available_features = df_clean.select(
+                pl.sum_horizontal(pl.col(feature_cols).is_not_null())
+            ).to_series()
             df_clean = df_clean.filter(available_features >= minimum_present)
-            
-        # --- D. Drop Columns (Threshold) ---
-        current_height = df_clean.height
-        if current_height > 0 and df_clean.width > 0:
-            available_counts = df_clean.select(pl.all().count()).row(0)
-            cols_to_drop = []
-            
-            for col_idx, col_name in enumerate(df_clean.columns):
-                # Check if we should skip this column (if it's a target and skip_targets=True)
-                if skip_targets and col_name in valid_targets:
-                    continue
-                
-                if available_counts[col_idx] / current_height < threshold:
-                    cols_to_drop.append(col_name)
-            
-            if cols_to_drop:
-                df_clean = df_clean.drop(cols_to_drop)
+            if df_clean.is_empty():
+                _raise_empty(
+                    f"Row completeness at threshold {threshold:g} required {minimum_present} "
+                    f"of {feature_count} retained features. The best row had {available_features.max()}."
+                )
 
-        # --- E. Check Convergence ---
-        remaining_rows, remaining_cols = df_clean.shape
-        if remaining_rows >= initial_rows and remaining_cols >= initial_cols:
-            master = False
-    
-    # check for empty dataframe
-    if df_clean.is_empty() or df_clean.width == 0:
-        _LOGGER.error("The cleaning process resulted in an empty DataFrame. Check input data and parameters.")
-        raise ValueError
+        if df_clean.shape == initial_shape:
+            break
 
     # 2. Log Final State
     _generate_null_report(df_clean, log_directory, "Missing_Data_Processed")

@@ -155,13 +155,12 @@ def drop_macro(df: pd.DataFrame,
                skip_targets: bool=False, 
                threshold: float=0.6) -> pd.DataFrame:
     """
-    Iteratively removes rows and columns with excessive missing data.
-
-    This function performs a comprehensive cleaning cycle on a DataFrame. It
-    repeatedly drops constant columns and rows and columns that fall below
-    the minimum fraction of nonmissing values. The process continues until the
-    DataFrame's dimensions stabilize, ensuring that the interdependency between
-    row and column deletions is handled. 
+    Alternates column and row pruning until the DataFrame dimensions stabilize.
+    Each pass starts with rows that have at least one available target value,
+    or all remaining rows when there are no targets. First, remove constant
+    columns and columns with too few nonmissing values across these rows.
+    Then remove rows with too few nonmissing values across the surviving
+    feature columns. Target columns are excluded from this row calculation.
     
     Initial and final missing data reports are saved to the specified log directory.
 
@@ -173,8 +172,9 @@ def drop_macro(df: pd.DataFrame,
             variables. This list guides the row-dropping logic.
         skip_targets (bool, optional): If True, the columns listed in `targets`
             will be exempt from constant-column and completeness checks.
-        threshold (float, optional): Minimum fraction of nonmissing values, from 0
-            to 1 inclusive. At 0.6, a row needs at least 60% of its features present.
+        threshold (float, optional): Minimum fraction of nonmissing values,
+            from 0 to 1 inclusive, for both the column and row checks. At
+            0.6, a column or row with exactly 60% available values passes.
 
     Returns:
         pd.DataFrame: A new, cleaned DataFrame with offending rows and columns removed.
@@ -204,22 +204,29 @@ def drop_macro(df: pd.DataFrame,
         # track rows and columns
         initial_rows, initial_columns = df_clean.shape
         
-        # Remember which rows have a target before constant targets can be pruned.
-        target_rows = _rows_with_targets(df_clean, active_targets) if active_targets else None
+        # Evaluate target eligibility before pruning targets from the column set.
+        if active_targets:
+            df_clean = df_clean.loc[_rows_with_targets(df_clean, active_targets)]
+
         protected = active_targets if skip_targets else []
         df_clean = _drop_constant_columns(df_clean, protected)
-        if target_rows is not None:
-            df_clean = df_clean.loc[target_rows]
-        df_clean = _drop_incomplete_rows(df_clean, active_targets, threshold)
         
-        # clean columns
+        # Evaluate rows on the features retained by this pass's column check.
         df_clean = drop_columns_with_missing_data(df_clean, threshold=threshold, show_nulls_after=False, skip_columns=protected)
         active_targets = [name for name in active_targets if name in df_clean.columns]
+        df_clean = _drop_incomplete_rows(df_clean, active_targets, threshold)
         
         # cleaned?
         remaining_rows, remaining_columns = df_clean.shape
         if remaining_rows >= initial_rows and remaining_columns >= initial_columns:
             master = False
+
+    if df_clean.empty:
+        _LOGGER.warning(
+            f"Cleaning returned an empty DataFrame with {remaining_rows} rows and "
+            f"{remaining_columns} columns (completeness threshold={threshold:g})."
+        )
+        # Code will log missing data and refuse to save an empty dataframe.
     
     # log final state + plot
     missing_data_final = show_null_columns(

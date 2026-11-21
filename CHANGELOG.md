@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 
+## [29.0.1] 2026-11-21
+
+### Fixed
+
+- ETL_cleaning, data_exploration
+    - Fixed the pruning order in `basic_clean_drop()`, `drop_macro_polars()`, and `drop_macro()`. Checking rows before removing sparse columns could discard every row in a dataset that still had usable features.
+    - Each pass now checks columns first, measuring each column’s completeness across eligible rows. It then checks each row across the retained feature columns, excluding targets. Both checks use the same `threshold` and repeat until the dataset dimensions stabilize.
+    - When pruning produces an empty DataFrame, the Polars cleaner now logs and raises a `ValueError` identifying the step that emptied it. The pandas cleaner logs the final dimensions and threshold when it returns an empty DataFrame.
+
+
 ## [29.0.0] 2026-11-20
 
 ### Added
