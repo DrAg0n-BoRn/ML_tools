@@ -4,6 +4,28 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
+## [29.1.0] 2026-11-28
+
+### Added
+
+- models_transformers
+    - Added `DragonDINOClassifier` for binary and multiclass RGB image classification with `DragonVisionTrainer`. It uses a pretrained DINOv3 ViT-S/16 backbone, frozen by default. Set `freeze_backbone=False` to fine-tune the encoder.
+    - Added `DragonTextClassifier` for binary and multiclass classification of labeled text with DistilBERT. `make_dataset()` tokenizes one text per example and pairs it with its class label for `DragonTrainer`. The encoder is trainable by default.
+    - Added `DragonTextClassificationInference` for offline prediction of the model `DragonTextClassifier`. `predict_text()` accepts one string or a batch and returns class IDs, probabilities, and class names using the tokenizer saved during training.
+    - Added the optional `transformers` extra. Install `dragon-ml-toolbox[ML,transformers]` to use the new classifiers.
+
+- models
+    - Added `DragonTabularTransformer.data_aware_initialization()` to fit piecewise-linear numerical embeddings from quantiles of the preprocessed training split. Call it before creating the optimizer. `n_bins` controls the maximum number of intervals per numerical feature and defaults to 16.
+    - Fitted bin boundaries are saved with the model architecture and restored for inference. Fourier embeddings remain the default when data-aware initialization is omitted.
+
+- ML_finalize_handler
+    - Added automatic reconstruction of `DragonDINOClassifier` and `DragonTextClassifier` from FinalizedFiles. Both restore offline, and existing model types can still be saved and loaded without installing Transformers.
+
+### Fixed
+
+- models
+    - Fixed a shape mismatch in `DragonTabularTransformer` when numerical features use Fourier embeddings with an odd embedding dimension that is divisible by the number of attention heads.
+
 
 ## [29.0.1] 2026-11-21
 

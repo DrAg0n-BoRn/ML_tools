@@ -1,6 +1,6 @@
 [project]
 name = "dragon-ml-toolbox"
-version = "29.0.1"
+version = "29.1.0"
 description = "Complete pipelines and helper tools for data science and machine learning projects."
 authors = [
     { name = "Karl Luigi Loza Vidaurre", email = "luigiloza@gmail.com" }
@@ -26,6 +26,11 @@ Homepage = "https://github.com/DrAg0n-BoRn/ML_tools"
 Changelog = "https://github.com/DrAg0n-BoRn/ML_tools/blob/master/CHANGELOG.md"
 
 [project.optional-dependencies]
+# Hugging Face backbones used by dragon.models_transformers.
+transformers = [
+    "transformers>=4.56.0"
+]
+
 # Machine Learning main toolbox. Additionally Requires PyTorch and torchvision with CUDA support
 ML = [
     # Core
@@ -105,7 +110,7 @@ mice = [
     "ipywidgets",
 ]
 
-# NLP
+# NLP - Installs transformers and sentence-transformers
 NLP = [
     "scikit-learn",
     "sentence-transformers",
@@ -188,6 +193,7 @@ dev = [
     "torchmetrics[detection]>=1.5.2",
     "torchvision>=0.24.1",
     "tqdm>=4.67.1",
+    "transformers>=4.56.0", # Hugging Face backbones used by dragon.models_transformers
     # "xgboost" #ensemble
     # "catboost" #ensemble
 ]

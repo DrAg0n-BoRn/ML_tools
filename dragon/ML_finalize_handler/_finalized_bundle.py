@@ -26,6 +26,7 @@ TABULAR_TASKS = (T.REGRESSION, T.MULTITARGET_REGRESSION, T.BINARY_CLASSIFICATION
 VISION_TASKS = (T.BINARY_IMAGE_CLASSIFICATION, T.MULTICLASS_IMAGE_CLASSIFICATION,
                 T.BINARY_SEGMENTATION, T.MULTICLASS_SEGMENTATION, T.OBJECT_DETECTION)
 SUPPORTED_TASKS = (*TABULAR_TASKS, *T.ALL_SEQUENCE_TASKS, *VISION_TASKS)
+_TRANSFORMER_MODELS = ("DragonDINOClassifier", "DragonTextClassifier")
 _MODEL_REGISTRY: dict[str, type[nn.Module]] = {}
 _MISSING = object()
 
@@ -115,11 +116,20 @@ def _resolve_metadata(name: str, supplied: Any, *sources: tuple[str, Any]) -> An
     return resolved
 
 
-def _builtin_models() -> dict[str, type[nn.Module]]:
+def _builtin_models(model_name: Optional[str] = None) -> dict[str, type[nn.Module]]:
     """Resolve only the package's explicit model exports; do not import file-supplied paths."""
     result: dict[str, type[nn.Module]] = {}
-    for module_name in ("models", "models_sequence", "models_vision"):
-        module = import_module(f"..{module_name}", package=__package__)
+    modules = [import_module(f"..{name}", package=__package__)
+               for name in ("models", "models_sequence", "models_vision")]
+    if model_name in _TRANSFORMER_MODELS:
+        try:
+            modules.append(import_module("..models_transformers", package=__package__))
+        except ImportError as exc:
+            message = (f"Could not load '{model_name}' from dragon.models_transformers. "
+                       "Its dependencies are provided by dragon-ml-toolbox[ML,transformers].")
+            _LOGGER.error(message)
+            raise ImportError(message) from exc
+    for module in modules:
         for name in module.__all__:
             cls = getattr(module, name)
             if isinstance(cls, type) and issubclass(cls, nn.Module):
@@ -138,7 +148,8 @@ def register_model(name: str, model_class: type[nn.Module], overwrite: bool = Fa
     """
     _require(isinstance(name, str) and bool(name.strip()), "The model registration name must be a non-empty string.")
     _require(isinstance(model_class, type) and issubclass(model_class, nn.Module), "model_class must be a torch.nn.Module subclass.")
-    _require(name not in _builtin_models(), f"'{name}' is reserved for a built-in model.")
+    _require(name not in _TRANSFORMER_MODELS and name not in _builtin_models(),
+             f"'{name}' is reserved for a built-in model.")
     _require(overwrite or name not in _MODEL_REGISTRY or _MODEL_REGISTRY[name] is model_class,
              f"Model '{name}' is already registered. Use overwrite=True to replace it.")
     _MODEL_REGISTRY[name] = model_class
@@ -147,9 +158,11 @@ def register_model(name: str, model_class: type[nn.Module], overwrite: bool = Fa
 def _architecture(model: nn.Module) -> dict[str, Any]:
     from torchvision.ops.misc import FrozenBatchNorm2d
 
-    registry = {**_builtin_models(), **_MODEL_REGISTRY}
-    name = next((key for key, cls in registry.items() if type(model) is cls),
-                f"{type(model).__module__}.{type(model).__qualname__}")
+    model_type = type(model)
+    lookup = model_type.__name__ if model_type.__module__.startswith("dragon.models_transformers.") else None
+    registry = {**_builtin_models(lookup), **_MODEL_REGISTRY}
+    name = next((key for key, cls in registry.items() if model_type is cls),
+                f"{model_type.__module__}.{model_type.__qualname__}")
     get_config = getattr(model, "get_architecture_config", None)
     config = get_config() if callable(get_config) else None
     if config is not None:
@@ -168,7 +181,7 @@ def build_model(data: dict[str, Any], model: Optional[nn.Module] = None) -> nn.M
         return model
     architecture = _dictionary(data.get(K.MODEL_ARCHITECTURE), "The model architecture must be a dictionary with string keys.")
     name, config = architecture["model"], architecture["config"]
-    builtins = _builtin_models()
+    builtins = _builtin_models(name)
     registry = {**builtins, **_MODEL_REGISTRY}
     _require(isinstance(name, str) and name in registry,
              f"Cannot reconstruct model '{name}'. Register its class or provide model= explicitly.")

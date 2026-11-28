@@ -170,6 +170,22 @@ utilities
 
 ---
 
+### 🤗 Transformers Backbones [transformers]
+
+Install to use Hugging Face Transformers backbones in `dragon.models_transformers`. (Requires the base [ML] installation.)
+
+```Bash
+pip install "dragon-ml-toolbox[ML,transformers]"
+```
+
+#### Modules:
+
+```Bash
+models_transformers
+```
+
+---
+
 ### 🔬 MICE Imputation and Variance Inflation Factor [mice]
 
 Utilities for advanced data cleaning and statistical checks. Features **Multiple Imputation by Chained Equations (MICE)** for handling missing data and **Variance Inflation Factor (VIF)** analysis to detect multicollinearity in features.

@@ -628,7 +628,7 @@ wheels = [
 
 [[package]]
 name = "dragon-ml-toolbox"
-version = "29.0.1"
+version = "29.1.0"
 source = { editable = "." }
 dependencies = [
     { name = "colorlog" },
@@ -729,6 +729,9 @@ nlp = [
     { name = "sentence-transformers" },
     { name = "socksio" },
 ]
+transformers = [
+    { name = "transformers" },
+]
 
 [package.dev-dependencies]
 dev = [
@@ -756,6 +759,7 @@ dev = [
     { name = "torchmetrics", extra = ["detection"] },
     { name = "torchvision" },
     { name = "tqdm" },
+    { name = "transformers" },
     { name = "xlsxwriter" },
 ]
 
@@ -837,11 +841,12 @@ requires-dist = [
     { name = "torchvision", marker = "extra == 'ml'" },
     { name = "tqdm", marker = "extra == 'ensemble'" },
     { name = "tqdm", marker = "extra == 'ml'" },
+    { name = "transformers", marker = "extra == 'transformers'", specifier = ">=4.56.0" },
     { name = "xgboost", marker = "extra == 'ensemble'" },
     { name = "xgboost", marker = "extra == 'gui-boost'" },
     { name = "xlsxwriter", marker = "extra == 'excel'", specifier = ">=3.2" },
 ]
-provides-extras = ["ml", "ensemble", "mice", "nlp", "excel", "gui-boost", "gui-torch"]
+provides-extras = ["transformers", "ml", "ensemble", "mice", "nlp", "excel", "gui-boost", "gui-torch"]
 
 [package.metadata.requires-dev]
 dev = [
@@ -869,6 +874,7 @@ dev = [
     { name = "torchmetrics", extras = ["detection"], specifier = ">=1.5.2" },
     { name = "torchvision", specifier = ">=0.24.1" },
     { name = "tqdm", specifier = ">=4.67.1" },
+    { name = "transformers", specifier = ">=4.56.0" },
     { name = "xlsxwriter", specifier = ">=3.2" },
 ]
 
