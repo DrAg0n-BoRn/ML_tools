@@ -13,6 +13,8 @@ from ..math_utilities import discretize_categorical_values
 from ..path_manager import make_fullpath, sanitize_filename
 from .._core import get_logger
 
+from ._kernel import _complete_datasets
+
 
 _LOGGER = get_logger("Dragon MICE")
 
@@ -144,55 +146,9 @@ class DragonMICE:
         resulting_datasets: int
     ) -> tuple[mf.ImputationKernel, list[pd.DataFrame], list[str]]:
         """Runs the MICE kernel and applies schema-based post-processing."""
-        kernel = mf.ImputationKernel(
-            data=df_input,
-            num_datasets=resulting_datasets,
-            random_state=self._random_state
-        )
-        
-        message = "➡️ Schema-based MICE imputation running"
-        if impute_targets:
-            message += " (Targets included)"
-        
-        _LOGGER.info(message)
-        
-        try:
-            kernel.mice(iterations)
-        except Exception as e:
-            _LOGGER.error(f"MICE imputation failed during execution: {e}")
-            raise
-        
-        imputed_datasets = []
-        for i in range(resulting_datasets):
-            completed_df = kernel.complete_data(dataset=i)
-            
-            if completed_df is None:
-                _LOGGER.error(f"Failed to retrieve completed dataset {i}.")
-                raise ValueError()
-            
-            processed_df = self._post_process(completed_df)
-            imputed_datasets.append(processed_df)
-
-        if not imputed_datasets:
-            _LOGGER.error("No imputed datasets were generated.")
-            raise ValueError()
-
-        if resulting_datasets == 1:
-            imputed_dataset_names = [f"{self._df_name}_MICE"]
-        else:
-            imputed_dataset_names = [f"{self._df_name}_MICE_{i+1}" for i in range(resulting_datasets)]
-        
-        for imputed_df, subname in zip(imputed_datasets, imputed_dataset_names):
-            if imputed_df.shape[0] != self._df.shape[0]:
-                _LOGGER.error(f"Row count mismatch in dataset {subname}")
-                raise ValueError()
-            if not all(imputed_df.index == self._df.index):
-                _LOGGER.error(f"Index mismatch in dataset {subname}")
-                raise ValueError()
-        
-        _LOGGER.info("⬅️ Schema-based MICE imputation complete.")
-        
-        return kernel, imputed_datasets, imputed_dataset_names
+        _LOGGER.info(f"Schema-based MICE imputation running. Include targets: {impute_targets}.")
+        return _complete_datasets(df_input, self._df_name, resulting_datasets, iterations,
+                                  self._random_state, self._post_process)
 
     def run_pipeline(
         self,

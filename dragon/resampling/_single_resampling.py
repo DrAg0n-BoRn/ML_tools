@@ -1,6 +1,7 @@
 import polars as pl
 import pandas as pd
-import numpy as np
+from math import isfinite
+from numbers import Real
 from typing import Union
 
 from .._core import get_logger
@@ -52,6 +53,10 @@ class DragonResampler(_DragonBaseResampler):
         """
         df_pl = self._convert_to_polars(df)
         
+        if isinstance(majority_ratio, bool) or not isinstance(majority_ratio, Real) or not isfinite(majority_ratio) or majority_ratio <= 0:
+            _LOGGER.error("majority_ratio must be a finite, positive number.")
+            raise ValueError()
+
         # 1. Calculate Class Counts
         counts = df_pl.group_by(self.target).len().sort("len")
         
@@ -72,6 +77,9 @@ class DragonResampler(_DragonBaseResampler):
         
         # Calculate the cap
         cap_size = int(minority_count * majority_ratio)
+        if cap_size < 1:
+            _LOGGER.error("majority_ratio must retain at least one row per class.")
+            raise ValueError()
         
         if verbose >= 3:
             _LOGGER.info(f"📊 Class Distribution:\n{counts}")

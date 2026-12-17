@@ -167,7 +167,8 @@ class DragonFaultyEntryManager:
             _LOGGER.error("No active faulty entries to fix. Call 'find()' first.")
             raise RuntimeError()
 
-        success_count = 0
+        updated = self._df.copy()
+        fixed_ids = set()
         for fid, replacement_val in fixes.items():
             if fid not in self._active_faulty_ids:
                 _LOGGER.warning(f"FaultyEntry ID {fid} is not active. Skipping.")
@@ -178,13 +179,20 @@ class DragonFaultyEntryManager:
             
             # Validate dtype compatibility and apply fix
             self._validate_dtypes(col, replacement_val)
-            self._df.at[orig_idx, col] = replacement_val
-            
-            # Deactivate ID so it cannot be fixed again
-            self._active_faulty_ids.remove(fid)
-            success_count += 1
-            
-        _LOGGER.info(f"🛠️ Successfully applied {success_count} fixes.")
+            if (pd.api.types.is_integer_dtype(updated[col])
+                    and isinstance(replacement_val, (float, np.floating))
+                    and not float(replacement_val).is_integer()):
+                updated[col] = updated[col].astype("Float64")
+            try:
+                updated.at[orig_idx, col] = replacement_val
+            except (TypeError, ValueError, OverflowError):
+                _LOGGER.error(f"Cannot apply fix {fid} to column '{col}'. No changes applied.")
+                raise
+            fixed_ids.add(fid)
+
+        self._df = updated
+        self._active_faulty_ids.difference_update(fixed_ids)
+        _LOGGER.info(f"🛠️ Successfully applied {len(fixed_ids)} fixes.")
         return self._get_current_ledger()
 
     def drop_rows(self, faulty_ids: list[int]) -> pd.DataFrame:

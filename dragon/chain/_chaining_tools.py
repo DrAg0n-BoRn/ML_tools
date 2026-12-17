@@ -19,6 +19,17 @@ __all__ = [
 ]
 
 
+def _validate_prediction_names(dataset: pd.DataFrame, names: list[str]) -> None:
+    """Prevent predictions from replacing input columns or other predictions."""
+    seen = set(dataset.columns)
+    for name in names:
+        if name in seen:
+            message = f"Prediction column '{name}' already exists. Use unique prefixes and target IDs."
+            _LOGGER.error(message)
+            raise ValueError(message)
+        seen.add(name)
+
+
 def augment_dataset_with_predictions(
     handler: DragonInferenceHandler,
     dataset: pd.DataFrame,
@@ -55,6 +66,9 @@ def augment_dataset_with_predictions(
     if missing_cols:
         _LOGGER.error(f"The following ground truth target columns were not found in the dataset: {missing_cols}")
         raise ValueError()
+
+    new_col_names = [f"{ChainKeys.CHAIN_PREDICTION_PREFIX}{tid}" for tid in handler.target_ids]
+    _validate_prediction_names(dataset, new_col_names)
 
     # --- 2. Preparation ---
     # Separate features (X) and ground truth targets (y)
@@ -102,9 +116,6 @@ def augment_dataset_with_predictions(
     # --- 4. Assembly ---
     # Concatenate all batches into one large array
     full_prediction_array = np.vstack(all_predictions)
-    
-    # Generate new column names
-    new_col_names = [f"{ChainKeys.CHAIN_PREDICTION_PREFIX}{tid}" for tid in handler.target_ids]
     
     # Verify dimensions match
     if full_prediction_array.shape[1] != len(new_col_names):
@@ -183,7 +194,12 @@ def augment_dataset_with_predictions_multi(
         raise ValueError()
 
     # --- 2. Preparation ---
-    # Separate features (X) and ground truth targets (y)
+    prediction_names = [
+        [f"{prefix}pred_{tid}" for tid in handler.target_ids]  # type: ignore
+        for handler, prefix in zip(handlers, model_prefixes)
+    ]
+    _validate_prediction_names(dataset, [name for names in prediction_names for name in names])
+    predictions: dict[str, np.ndarray] = {}
     X = dataset.drop(columns=ground_truth_targets).copy()
     y = dataset[ground_truth_targets].copy()
     
@@ -195,7 +211,7 @@ def augment_dataset_with_predictions_multi(
     # --- 3. Inference Loop (Model by Model) ---
     # We iterate models, then batches. This is safer for VRAM than loading all models and iterating batches once.
     
-    for handler, prefix in zip(handlers, model_prefixes):
+    for handler, col_names in zip(handlers, prediction_names):
         
         # Container for this specific model's predictions
         model_predictions: list[np.ndarray] = []
@@ -223,25 +239,18 @@ def augment_dataset_with_predictions_multi(
         # Stack batches for this model
         full_model_output = np.vstack(model_predictions)
         
-        # Generate Column Names: prefix + "pred_" + target_name
-        # e.g. "m0_pred_price"
-        # We explicitly add "pred_" to ensure clarity, unless the prefix already contains it.
-        base_prefix = f"{prefix}pred_"
-        col_names = [f"{base_prefix}{tid}" for tid in handler.target_ids] # type: ignore
-        
         # Check dimensions
         if full_model_output.shape[1] != len(col_names):
              # This error usually happens if target_ids is length 1 but model outputs 2 cols (unlikely with this logic)
              _LOGGER.error(f"Model output shape {full_model_output.shape} mismatch with generated columns {col_names}.")
              raise ValueError()
 
-        # Assign to X
         for idx, col_name in enumerate(col_names):
-            X[col_name] = full_model_output[:, idx]
+            predictions[col_name] = full_model_output[:, idx]
 
     # --- 4. Assembly ---
     # Join with original ground truth targets
-    unified_dataset = pd.concat([X, y], axis=1)
+    unified_dataset = pd.concat([X, pd.DataFrame(predictions, index=X.index), y], axis=1)
 
     _LOGGER.info(f"Multi-model augmentation complete. New shape: {unified_dataset.shape}")
     

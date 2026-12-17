@@ -1,3 +1,5 @@
+from decimal import Decimal, ROUND_CEILING
+from math import isfinite
 from typing import Union, Literal, Optional
 import torch
 import pandas as pd
@@ -137,30 +139,17 @@ class DragonDiTGuidedGenerator(_BaseDiffusionGenerator):
         """
         start, end, step = target_range
         
-        if step == 0:
-            _LOGGER.error("Step in target_range cannot be zero.")
+        if not all(isfinite(value) for value in target_range) or step == 0:
+            _LOGGER.error("target_range must contain finite values with a nonzero step.")
             raise ValueError()
-        elif (step > 0 and start >= end) or (step < 0 and start <= end):
-            _LOGGER.error("Invalid target_range: Ensure that the step direction aligns with the start and end values.")
+        if (step > 0 and start >= end) or (step < 0 and start <= end) or start + step == start:
+            _LOGGER.error("The step must advance from the start towards the exclusive end.")
             raise ValueError()
-            
-        # 1. Calculate float-compatible targets
-        targets = []
-        current = start
-        if step > 0:
-            while current < end:
-                targets.append(round(current, 6))  # Rounding helps avoid float arithmetic issues
-                current += step
-        else:
-            while current > end:
-                targets.append(round(current, 6))
-                current += step
-        
-        # 2. Calculate sample distribution per target
-        num_targets = len(targets)
-        if num_targets == 0:
-            _LOGGER.warning("No targets generated from the specified target_range. Returning an empty DataFrame.")
-            return pd.DataFrame()
+
+        # Use the supplied decimal values to avoid accumulating binary rounding errors.
+        first, stop, increment = (Decimal(str(value)) for value in target_range)
+        count = (stop - first) / increment
+        num_targets = int(count.to_integral_value(rounding=ROUND_CEILING))
 
         base_count = batch_size // num_targets
         remainder = batch_size % num_targets
@@ -168,11 +157,14 @@ class DragonDiTGuidedGenerator(_BaseDiffusionGenerator):
         # 3. Generate samples for each target
         generated_dfs: list[pd.DataFrame] = []
         
-        for i, target in enumerate(targets):
+        previous = None
+        for i in range(min(batch_size, num_targets)):
             current_batch_size = base_count + (1 if i < remainder else 0)
-            
-            if current_batch_size == 0:
-                continue
+            target = float(first + i * increment)
+            if target == previous or target == end:
+                _LOGGER.error("target_range cannot produce distinct floating-point values before the endpoint.")
+                raise ValueError()
+            previous = target
 
             df_generated = self.generate(
                 batch_size=current_batch_size,

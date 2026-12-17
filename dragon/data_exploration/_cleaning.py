@@ -1,6 +1,5 @@
 import pandas as pd
 from pandas.api.types import is_numeric_dtype
-from numbers import Real
 from typing import Optional, Union
 from pathlib import Path
 
@@ -8,8 +7,7 @@ from ..utilities import save_dataframe_filename
 
 from ..path_manager import make_fullpath
 from .._core import get_logger
-
-from ._analysis import show_null_columns
+from .._data_helpers import _validate_completeness_threshold, show_null_columns
 
 
 _LOGGER = get_logger("Data Exploration: Cleaning")
@@ -23,16 +21,6 @@ __all__ = [
     "clean_column_names",
     "standardize_percentages",
 ]
-
-
-def _validate_completeness_threshold(threshold: float) -> None:
-    """Checks that the minimum fraction of nonmissing values is in [0, 1]."""
-    if isinstance(threshold, bool) or not isinstance(threshold, Real):
-        _LOGGER.error("threshold must be a numeric proportion between 0 and 1.")
-        raise TypeError()
-    if not 0 <= float(threshold) <= 1:
-        _LOGGER.error("threshold must be between 0 and 1, inclusive.")
-        raise ValueError()
 
 
 def drop_constant_columns(df: pd.DataFrame, verbose: bool = True) -> pd.DataFrame:

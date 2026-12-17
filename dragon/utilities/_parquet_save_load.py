@@ -5,8 +5,10 @@ from pathlib import Path
 from typing import Literal, Union, Optional, overload
 
 from ..schema import FeatureSchema
+
 from ..path_manager import make_fullpath, sanitize_filename
 from .._core import get_logger
+from .._helpers import atomic_output
 
 from ._utility_save_load import _validate_and_reorder_schema
 
@@ -112,16 +114,18 @@ def load_parquet_dataframe(
             df = df_polars
             
         else:
-            _LOGGER.error(f"Invalid kind '{kind}'. Must be one of 'pandas' or 'polars'.")
-            raise ValueError()
+            message = f"Invalid kind '{kind}'. Must be one of 'pandas' or 'polars'."
+            _LOGGER.error(message)
+            raise ValueError(message)
             
     except Exception as e:
         _LOGGER.error(f"Failed to load '{df_name}': {e}")
         raise
 
     if df.shape[0] == 0:
-        _LOGGER.error(f"DataFrame '{df_name}' loaded from '{path}' is empty.")
-        raise ValueError()
+        message = f"DataFrame '{df_name}' loaded from '{path}' is empty."
+        _LOGGER.error(message)
+        raise ValueError(message)
 
     if verbose:
         _LOGGER.info(f"💾 Loaded {kind.upper()} parquet dataset: '{df_name}' with shape: {df.shape}")
@@ -273,7 +277,8 @@ def save_parquet_dataframe_filename(
         else:
             df_to_save = df
             
-        df_to_save.to_parquet(output_path, engine='pyarrow', index=False)
+        with atomic_output(output_path, overwrite=True) as temporary:
+            df_to_save.to_parquet(temporary, engine='pyarrow', index=False)
         
     elif isinstance(df, pl.DataFrame):
         if empty_as_nan:
@@ -286,7 +291,8 @@ def save_parquet_dataframe_filename(
         else:
             df_to_save = df
             
-        df_to_save.write_parquet(output_path)
+        with atomic_output(output_path, overwrite=True) as temporary:
+            df_to_save.write_parquet(temporary)
         
     else:
         _LOGGER.error(f"Unsupported DataFrame type: {type(df)}. Must be pandas or polars.")
@@ -319,8 +325,9 @@ def save_parquet_dataframe(
             - 3: Detailed process info
     """
     if not isinstance(full_path, Path) or not full_path.suffix.endswith(".parquet"):
-        _LOGGER.error('A path object pointing to a .parquet file must be provided.')
-        raise ValueError()
+        message = 'A path object pointing to a .parquet file must be provided.'
+        _LOGGER.error(message)
+        raise ValueError(message)
 
     save_parquet_dataframe_filename(
         df=df, 
@@ -370,8 +377,9 @@ def save_parquet_with_schema(
                 - 3: Detailed process info
     """
     if not isinstance(full_path, Path) or not full_path.suffix.endswith(".parquet"):
-        _LOGGER.error('A path object pointing to a .parquet file must be provided.')
-        raise ValueError()
+        message = 'A path object pointing to a .parquet file must be provided.'
+        _LOGGER.error(message)
+        raise ValueError(message)
     
     df_to_save = _validate_and_reorder_schema(df=df, schema=schema, verbose=verbose)
     

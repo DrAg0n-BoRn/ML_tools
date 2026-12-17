@@ -21,6 +21,18 @@ class _Callback(ClassNameMixin):
     """
     def __init__(self):
         self.trainer = None
+        self.monitor: str
+
+    def _get_metric_value(self, logs):
+        """Look up the monitored metric, including combined training and validation loss."""
+        if self.monitor != "both":
+            return logs.get(self.monitor)
+
+        train_loss = logs.get(PyTorchLogKeys.TRAIN_LOSS)
+        val_loss = logs.get(PyTorchLogKeys.VAL_LOSS)
+        if train_loss is None or val_loss is None:
+            return None
+        return train_loss + val_loss
 
     def set_trainer(self, trainer):
         """This is called by the Trainer to associate itself with the callback."""

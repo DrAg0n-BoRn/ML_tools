@@ -39,6 +39,7 @@ ML = [
     "tqdm",
     
     # Math / ML
+    "scipy",
     "scikit-learn",
     "shap>=0.46",          # Uses KernelExplainer/DeepExplainer
     "captum",
@@ -69,6 +70,7 @@ ensemble = [
     "tqdm",
 
     # Math / ML
+    "scipy",
     "scikit-learn>=1.5.0,<1.6.0; python_version < '3.14'", # lightgbm compatibility
     "scikit-learn>=1.8.0; python_version >= '3.14'",
     "imbalanced-learn",
@@ -98,6 +100,7 @@ mice = [
     "seaborn",
     "lightgbm<4.5.0; python_version < '3.14'",
     "lightgbm>=4.6.0,<4.7.0; python_version >= '3.14'",
+    "scipy",
     "scikit-learn>=1.5.0,<1.6.0; python_version < '3.14'",
     "scikit-learn>=1.8.0; python_version >= '3.14'",
     "shap",

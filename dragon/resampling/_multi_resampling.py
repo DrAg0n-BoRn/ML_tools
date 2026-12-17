@@ -1,3 +1,5 @@
+from math import isfinite
+from numbers import Integral, Real
 import polars as pl
 import pandas as pd
 from typing import Union, Optional
@@ -53,6 +55,10 @@ class DragonMultiResampler(_DragonBaseResampler):
         df_pl = self._convert_to_polars(df)
         
         # 1. Identify "All Negative" vs "Has Signal"
+        if isinstance(negative_ratio, bool) or not isinstance(negative_ratio, Real) or not isfinite(negative_ratio) or negative_ratio < 0:
+            _LOGGER.error("negative_ratio must be a finite, nonnegative number.")
+            raise ValueError()
+
         fold_expr = pl.sum_horizontal(pl.col(self.targets)).cast(pl.UInt32)
         
         df_pos = df_pl.filter(fold_expr > 0)
@@ -107,6 +113,15 @@ class DragonMultiResampler(_DragonBaseResampler):
 
         # 1. Create a hash/structural representation of the targets for grouping
         # Use an unused name so no input column is overwritten or dropped.
+        if max_samples_per_combination is not None:
+            if (isinstance(max_samples_per_combination, bool) or not isinstance(max_samples_per_combination, Integral)
+                    or max_samples_per_combination < 1):
+                _LOGGER.error("max_samples_per_combination must be a positive integer.")
+                raise ValueError()
+        elif isinstance(quantile_limit, bool) or not isinstance(quantile_limit, Real) or not 0 <= quantile_limit <= 1:
+            _LOGGER.error("quantile_limit must be between 0 and 1, inclusive.")
+            raise ValueError()
+
         powerset_key = "_powerset_key"
         while powerset_key in df_pl.columns:
             powerset_key += "_"

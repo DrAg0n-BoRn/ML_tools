@@ -93,16 +93,6 @@ class DragonPatienceEarlyStopping(_DragonEarlyStopping):
         self.wait = 0
         self.best = np.inf if self.monitor_op == np.less else -np.inf
     
-    def _get_metric_value(self, logs):
-        if self.monitor == "both":
-            t_loss = logs.get(PyTorchLogKeys.TRAIN_LOSS)
-            v_loss = logs.get(PyTorchLogKeys.VAL_LOSS)
-            if t_loss is None or v_loss is None:
-                return None
-            return t_loss + v_loss
-        else:
-            return logs.get(self.monitor)
-
     def on_epoch_end(self, epoch, logs=None):
         logs = logs or {}
         current = self._get_metric_value(logs)

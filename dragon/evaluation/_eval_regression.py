@@ -368,8 +368,8 @@ def multi_target_regression_metrics(
         mae_scores.append(max(0.0, round(metrics['MAE'], 4)))
         medae_scores.append(max(0.0, round(metrics['MedAE'], 4)))
         mape_scores.append(max(0.0, round(metrics['MAPE'], 4)))
-        r2_scores.append(max(0.0, round(metrics['R2-score'], 4)))
-        ev_scores.append(max(0.0, round(metrics['Explained Variance'], 4)))
+        r2_scores.append(metrics["R2-score"])
+        ev_scores.append(metrics["Explained Variance"])
 
         # Generate Plots
         residuals = true_i - pred_i
@@ -421,8 +421,20 @@ def multi_target_regression_metrics(
                 tick_range=[0, max_score], tick_vals=[round(val, 2) for val in np.linspace(0, max_score, 6).tolist()]
             )
             
-        # R2 and Explained Variance (default 0 to 1 scaling)
-        save_radar_chart(r2_scores, target_names, line_hex, fill_rgba, "R² Score across Targets", radar_dir / "r2_radar", dynamic_margin, smart_font_size)
-        save_radar_chart(ev_scores, target_names, line_hex, fill_rgba, "Explained Variance across Targets", radar_dir / "ev_radar", dynamic_margin, smart_font_size)
-                         
+        # Keep signed scores on the same scale and mark undefined values explicitly.
+        signed_metrics = [
+            (r2_scores, "R² Score", "r2_radar"),
+            (ev_scores, "Explained Variance", "ev_radar"),
+        ]
+        finite = [value for value in r2_scores + ev_scores if np.isfinite(value)]
+        lower = min([0.0, *finite])
+        ticks = sorted(set(np.linspace(lower, 1.0, 6).tolist() + [0.0]))
+        for scores, title, filename in signed_metrics:
+            labels = [name if np.isfinite(score) else f"{name} (undefined)"
+                      for name, score in zip(target_names, scores)]
+            values = [value if np.isfinite(value) else np.nan for value in scores]
+            save_radar_chart(values, labels, line_hex, fill_rgba, f"{title} across Targets",
+                             radar_dir / filename, dynamic_margin, smart_font_size,
+                             tick_range=[lower, 1.0], tick_vals=ticks)
+
         _LOGGER.info(f"🕸️ Radar charts saved to '{radar_dir.name}'")

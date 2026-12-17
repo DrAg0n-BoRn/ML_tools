@@ -132,7 +132,9 @@ def find_duplicate_files(directory: Union[str, Path], verbose: bool=True) -> dic
             hash_map = defaultdict(list)
             for path in paths:
                 try:
-                    file_hash = get_file_hash(path)
+                    file_hash = get_file_hash(path, print_result=False)
+                    if file_hash is None:
+                        continue
                     hash_map[file_hash].append(path)
                 except OSError:
                     continue
@@ -144,7 +146,12 @@ def find_duplicate_files(directory: Union[str, Path], verbose: bool=True) -> dic
                     
                     # Prevent key collisions if multiple distinct duplicate groups share the same initial filename
                     if shared_name in duplicates:
-                        shared_name = f"{shared_name}_{file_hash[:8]}"
+                        base_name = f"{shared_name}_{file_hash[:8]}"
+                        shared_name = base_name
+                        counter = 1
+                        while shared_name in duplicates:
+                            shared_name = f"{base_name}_{counter}"
+                            counter += 1
                         
                     duplicates[shared_name] = tuple(identical_paths)
     

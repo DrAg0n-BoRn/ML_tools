@@ -282,7 +282,11 @@ def replace_outliers_mask(
             
         # Replace the outliers column by column with the calculated safe statistics
         for col in columns:
-            df_replaced.loc[outlier_mask, col] = replacement_values[col]
+            replacement = replacement_values[col]
+            if (pd.api.types.is_integer_dtype(df_replaced[col]) and pd.notna(replacement)
+                    and not float(replacement).is_integer() and outlier_mask.any()):
+                df_replaced[col] = df_replaced[col].astype("Float64")
+            df_replaced.loc[outlier_mask, col] = replacement
             
         _LOGGER.info(f"Replaced outlier values with {strategy} in {len(columns)} columns for {outlier_mask.sum()} rows.")
         

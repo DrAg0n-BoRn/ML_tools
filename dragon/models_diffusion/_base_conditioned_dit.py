@@ -2,6 +2,7 @@ from typing import Any, Optional
 import torch
 from torch import nn
 from abc import ABC
+from numbers import Integral
 
 from ..models._base_save_load import _ArchitectureHandlerMixin
 from ..scaler._ML_scaler import DragonScaler
@@ -138,6 +139,10 @@ class _BaseDragonDiTGuided(_ArchitectureHandlerMixin, ABC):
         Returns:
             torch.Tensor: The generated token sequences in the embedding space, of shape [batch_size, seq_len, embed_dim].
         """
+        if isinstance(num_steps, bool) or not isinstance(num_steps, Integral) or num_steps <= 0:
+            _LOGGER.error("num_steps must be a positive integer.")
+            raise ValueError()
+
         self.eval()
         validated_device = next(self.parameters()).device
         

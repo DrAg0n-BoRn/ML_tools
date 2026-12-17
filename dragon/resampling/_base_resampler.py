@@ -35,7 +35,7 @@ class _DragonBaseResampler(ABC):
         """
         if shuffle:
             # Random shuffle of the final dataset
-            df = df.sample(fraction=1.0, seed=self.seed, with_replacement=False)
+            df = df.sample(fraction=1.0, shuffle=True, seed=self.seed, with_replacement=False)
         
         if self.return_pandas:
             return self._convert_to_pandas(df)

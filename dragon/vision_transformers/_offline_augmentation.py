@@ -1,4 +1,4 @@
-from typing import Union, Callable, Optional, Any, Literal
+from typing import Union, Optional, Any, Literal
 from PIL import Image
 from torchvision import transforms
 from pathlib import Path
@@ -6,8 +6,9 @@ from pathlib import Path
 from .._core import get_logger
 from ..keys._keys import VisionTransformRecipeKeys
 from ..path_manager import make_fullpath
+from .._helpers._image_paths import _check_unique_stems
 
-from ._core_transforms import TRANSFORM_REGISTRY
+from ._core_transforms import _build_transform_from_recipe
 
 
 _LOGGER = get_logger("Offline Augmentation")
@@ -57,22 +58,28 @@ def create_offline_augmentations(
         if f.is_file() and f.suffix.lower() in VALID_IMG_EXTENSIONS
     ]
     
-    if not image_files:
-        _LOGGER.warning(f"No valid image files found in {in_path}.")
-        return
-
-    _LOGGER.info(f"Found {len(image_files)} images to process.")
+    _check_unique_stems(image_files)
+    format_upper = save_format.upper()
+    encoder = "TIFF" if format_upper == "TIF" else format_upper
+    Image.init()
+    if encoder not in Image.SAVE:
+        message = f"Unsupported image encoder: '{save_format}'."
+        _LOGGER.error(message)
+        raise ValueError(message)
 
     # --- 3. Define Transform Pipeline ---
     transform_pipeline: transforms.Compose
     
-    if recipe:
+    if recipe is not None:
         _LOGGER.info("Building transformations from provided recipe.")
-        try:
-            transform_pipeline = _build_transform_from_recipe(recipe)
-        except Exception as e:
-            _LOGGER.error(f"Failed to build transform from recipe: {e}")
-            return
+        # Older offline recipes could omit kwargs when all defaults were used.
+        if isinstance(recipe, dict) and isinstance(recipe.get(VisionTransformRecipeKeys.PIPELINE), list):
+            steps = recipe[VisionTransformRecipeKeys.PIPELINE]
+            recipe = {**recipe, VisionTransformRecipeKeys.PIPELINE: [
+                {VisionTransformRecipeKeys.KWARGS: {}, **step} if isinstance(step, dict) else step
+                for step in steps
+            ]}
+        transform_pipeline = _build_transform_from_recipe(recipe)
     else:
         _LOGGER.info("No recipe provided. Using default random augmentation pipeline.")
         # Default "random" pipeline
@@ -89,13 +96,22 @@ def create_offline_augmentations(
         ])
 
     # --- 4. Process Images ---
+    if not image_files:
+        _LOGGER.warning(f"No valid image files found in {in_path}.")
+        return
+
+    _LOGGER.info(f"Found {len(image_files)} images to process.")
+
+    save_options: dict[str, Any] = {"optimize": True}
+    if encoder in ("WEBP", "JPEG"):
+        save_options["quality"] = save_quality
     total_saved = 0
-    format_upper = save_format.upper()
     
     for img_path in image_files:
         _LOGGER.debug(f"Processing {img_path.name}...")
         try:
-            original_image = Image.open(img_path).convert("RGB")
+            with Image.open(img_path) as image:
+                original_image = image.convert("RGB")
             
             for i in range(results_per_image):
                 new_stem = f"{img_path.stem}_aug_{i+1:03d}"
@@ -105,55 +121,10 @@ def create_offline_augmentations(
                 transformed_image = transform_pipeline(original_image)
                 
                 # Save
-                transformed_image.save(
-                    output_path, 
-                    format=format_upper, 
-                    quality=save_quality,
-                    optimize=True # Add optimize flag
-                )
+                transformed_image.save(output_path, format=encoder, **save_options)
                 total_saved += 1
                 
         except Exception as e:
             _LOGGER.warning(f"Failed to process or save augmentations for {img_path.name}: {e}")
 
     _LOGGER.info(f"Offline augmentation complete. Saved {total_saved} new images.")
-
-
-def _build_transform_from_recipe(recipe: dict[str, Any]) -> transforms.Compose:
-    """Internal helper to build a transform pipeline from a recipe dict."""
-    pipeline_steps: list[Callable] = []
-    
-    if VisionTransformRecipeKeys.PIPELINE not in recipe:
-        _LOGGER.error("Recipe dict is invalid: missing 'pipeline' key.")
-        raise ValueError("Invalid recipe format.")
-
-    for step in recipe[VisionTransformRecipeKeys.PIPELINE]:
-        t_name = step.get(VisionTransformRecipeKeys.NAME)
-        t_kwargs = step.get(VisionTransformRecipeKeys.KWARGS, {})
-        
-        if not t_name:
-            _LOGGER.error(f"Invalid transform step, missing 'name': {step}")
-            continue
-        
-        transform_class: Any = None
-
-        # 1. Check standard torchvision transforms
-        if hasattr(transforms, t_name):
-            transform_class = getattr(transforms, t_name)
-        # 2. Check custom transforms
-        elif t_name in TRANSFORM_REGISTRY:
-            transform_class = TRANSFORM_REGISTRY[t_name]
-        # 3. Not found
-        else:
-            _LOGGER.error(f"Unknown transform '{t_name}' in recipe. Not found in torchvision.transforms or TRANSFORM_REGISTRY.")
-            raise ValueError(f"Unknown transform name: {t_name}")
-            
-        # Instantiate the transform
-        try:
-            pipeline_steps.append(transform_class(**t_kwargs))
-        except Exception as e:
-            _LOGGER.error(f"Failed to instantiate transform '{t_name}' with kwargs {t_kwargs}: {e}")
-            raise
-            
-    return transforms.Compose(pipeline_steps)
-

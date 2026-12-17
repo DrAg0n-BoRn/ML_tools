@@ -8,9 +8,7 @@ from .._core import get_logger
 from ..keys._keys import SchemaKeys
 
 from ._base_save_load import _ArchitectureBuilder
-from ._models_advanced_helpers import (
-    Embedding2dLayer,
-)
+from ._embedding_layers import _categorical_codes, Embedding2dLayer
 
 
 _LOGGER = get_logger("Dragon AutoInt")
@@ -185,7 +183,7 @@ class DragonAutoInt(_ArchitectureBuilder):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         x_cont = x[:, self.numerical_indices].float()
-        x_cat = x[:, self.categorical_indices].long()
+        x_cat = _categorical_codes(x, self.categorical_indices, self.cardinalities, self.schema.feature_names)
         x_nlp = x[:, self.nlp_indices].float() if self.nlp_indices else None
         
         x = self.embedding_layer(x_cont, x_cat, x_nlp)

@@ -4,6 +4,82 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
+## [Unreleased]
+
+### Changed
+
+- ETL_engineering, models
+    - Split ETL transformers by input type and tabular model layers by function and model family. Public imports from `dragon.ETL_engineering` and `dragon.models` remain unchanged.
+    - Removed the private modules `dragon.ETL_engineering._transforms` and `dragon.models._models_advanced_helpers`. Older pickled recipes and full models that reference these paths may fail to load. For affected models, save the architecture and weights separately using the original package version before upgrading.
+
+- ETL_cleaning, data_exploration
+    - Basic cleaning now shares completeness checks and missing-value summaries with data exploration. 
+
+- GUI_tabular, GUI_ensemble
+    - The tabular and ensemble GUIs now share the prediction form and event handling.
+
+- callbacks
+    - Regular and distributed callbacks now use the same logic to look up monitored metrics, including combined training and validation loss.
+
+- NLP
+    - Moved validation of saved `DragonNLP` configurations, feature schemas, and fitted components into a separate module.
+
+- Packaging, documentation
+    - Declared SciPy directly in the `ML`, `ensemble`, and `mice` extras. The README now lists `inference_diffusion` under the `ML` extra.
+
+### Fixed
+
+- path_manager, utilities, serde
+    - `safe_move()` rejects identical paths and overlapping directory trees. When overwriting, it stages the replacement before removing the previous copy.
+    - `find_duplicate_files()` compares file contents by hash and keeps separate duplicate groups even when filenames match. `make_fullpath()` respects `enforce` when creating dotted directories and files without extensions.
+    - CSV, Parquet, and joblib writers now publish completed files atomically, preserving the previous file if writing fails.
+
+- utilities
+    - `merge_dataframes_horizontal()` handles unequal lengths when the longest DataFrame comes after the first. `train_dataset_orchestrator()` checks for filename collisions across directories before writing and skips empty target subsets.
+    - Blank translations leave column names unchanged. Duplicate output names and ambiguous reverse mappings now raise an error.
+
+- ETL_cleaning, outlier_detection
+    - `DragonFaultyEntryManager.apply_fix()` updates the DataFrame and active entry IDs together. A failed assignment leaves both unchanged. Entry fixes and outlier replacement preserve fractional values in integer columns.
+
+- ETL_engineering
+    - `MolecularFormulaTransformer` sums repeated symbols, so `CH3COOH` yields two carbon, four hydrogen, and two oxygen atoms. With `drop_empty_columns=False`, blank and empty batches retain their input row count.
+    - `AutoDummifier` distinguishes missing values from the literal category `"null"` in both `drop_first` modes.
+    - Wildcard imports now include `binarize_single_text_column()`, `binarize_text_columns()`, and `binarize_merge_text_columns()`.
+
+- data_exploration, schema
+    - Categorical encoding reserves a unique label for missing values. Feature and target encoders reject distinct values that produce the same string label. Explicit class orders must list each class exactly once.
+    - `finalize_feature_schema()` requires unique, nonempty feature names and retains only mappings for selected features. Schema errors identify missing or overlapping columns. `extract_embedding_features()` preserves the row index when no embeddings are defined.
+
+- chain, models
+    - Every model in `augment_dataset_with_predictions_multi()` now receives the original features. Both augmentation functions reject prediction names that would overwrite features, targets, or other predictions.
+    - Tabular embedding layers report the feature name for invalid category codes. `DragonNodeModel` checks tree thresholds before prediction. Call `data_aware_initialization()` on the training split or load initialized weights.
+
+- trainer, trainer_parallel, callbacks, ML_utilities
+    - Both sequence trainers check for missing output heads and mismatched label widths before computing losses.
+    - `DragonScheduler` now directs users of `ReduceLROnPlateau` to `DragonPlateauScheduler`. `validate_torch_device()` accepts uppercase device names such as `"CPU"`.
+
+- scaler, resampling
+    - `DragonScaler.fit()` and `fit_tensor()` use a scale of one for constant features and preserve small positive standard deviations.
+    - Resampling now honors the shuffle flag and seed. Invalid sampling ratios, quantiles, and class or label-combination limits raise an error before filtering.
+
+- MICE, imputation, VIF
+    - Both MICE workflows verify the row count and index of each completed dataset. `DragonImputationEvaluator` logs skipped features and returns an empty report with the expected columns when no comparisons are possible.
+    - `DragonVIF.compute_vif()` flags linearly dependent predictors, scores requested embeddings, and returns an empty result with the expected columns when no predictors qualify.
+
+- evaluation, evaluation_captum
+    - Regression radar charts retain negative R² and explained variance scores and label undefined values. Distribution metrics require matching array shapes and finite, strictly positive variances.
+    - Captum restores the model's original device and each submodule's training mode after attribution, including when attribution fails.
+
+- models_diffusion, inference_diffusion
+    - Guided and unguided generation require a positive integer step count. `DragonDiTGuidedGenerator.generate_multi()` excludes the endpoint for ascending and descending decimal ranges and rejects steps that cannot advance toward it.
+
+- optimization, optimization_tools
+    - Continuous bounds must be finite and ordered. Equal endpoints are allowed. Appending optimization results to CSV now matches columns by name, rejects incompatible headers, and writes a header for an empty file.
+
+- vision_transformers, vision_utilities
+    - Offline augmentation validates recipes and image encoders before processing and uses the TIFF encoder for `save_format="TIF"`. Augmentation and mask counting reject duplicate filename stems to prevent results from overwriting one another.
+
+
 ## [29.1.0] 2026-11-28
 
 ### Added

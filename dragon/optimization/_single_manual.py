@@ -20,6 +20,8 @@ from ..path_manager import make_fullpath, sanitize_filename
 from .._core import get_logger
 from ..keys._keys import PyTorchInferenceKeys
 
+from ._csv_output import _append_results
+
 
 _LOGGER = get_logger("Optimization")
 
@@ -465,8 +467,7 @@ def _save_result(
     # Save to CSV
     if save_format in ['csv', 'both']:
         df_row = pd.DataFrame([save_dict])
-        file_exists = csv_path.exists()
-        df_row.to_csv(csv_path, mode='a', index=False, header=not file_exists)
+        _append_results(df_row, csv_path)
 
     # Save to SQLite
     if save_format in ['sqlite', 'both']:
@@ -474,5 +475,3 @@ def _save_result(
             db_manager.insert_row(db_table_name, save_dict)
         else:
             _LOGGER.warning("SQLite saving requested but db_manager or table_name not provided.")
-
-

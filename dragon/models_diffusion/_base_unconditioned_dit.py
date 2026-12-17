@@ -2,6 +2,7 @@ from typing import Any
 import torch
 from torch import nn
 from abc import ABC
+from numbers import Integral
 
 from ..models._base_save_load import _ArchitectureHandlerMixin
 from ..ML_utilities._artifact_finder import DragonArtifactFinder
@@ -76,6 +77,10 @@ class _BaseDragonDiT(_ArchitectureHandlerMixin, ABC):
         Returns:
             torch.Tensor: The generated token sequences in the embedding space, of shape [batch_size, seq_len, embed_dim]. Must be decoded back to the original feature space using the tokenizer's decoder
         """
+        if isinstance(num_steps, bool) or not isinstance(num_steps, Integral) or num_steps <= 0:
+            _LOGGER.error("num_steps must be a positive integer.")
+            raise ValueError()
+
         self.eval()
         _LOGGER.info(f"Generating a batch of {batch_size} samples with {self.seq_len} features using Flow Matching with {num_steps} steps.")
         

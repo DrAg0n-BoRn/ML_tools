@@ -26,6 +26,7 @@ from ..configuration import (FormatAutoregressiveSequenceValueMetrics,
                             FinalizeExogenousSequenceValue,
                             
                             DragonCheckpointConfig)
+from .._torch_helpers import _validate_sequence_targets
 
 from ..keys._keys import PyTorchLogKeys, DatasetKeys, MLTaskKeys, DragonTrainerKeys, ScalerKeys
 from .._core import get_logger
@@ -196,29 +197,32 @@ class DragonSequenceTrainer(_BaseDragonTrainer):
         Handles dictionary outputs seamlessly.
         """
         target_names = self._get_target_names()
+        if not target_names and isinstance(outputs, dict):
+            target_names = list(outputs)
+        _validate_sequence_targets(outputs, targets, target_names, self._is_seq_to_seq)
 
         # --- Case A: Multi-Head Output (Dictionary) ---
         if isinstance(outputs, dict):
             total_loss = torch.tensor(0.0, device=self.device)
             
-            for i, target_name in enumerate(target_names if target_names else list(outputs.keys())):
-                if target_name not in outputs:
-                    continue
-                
+            for i, target_name in enumerate(target_names):
                 pred_t = outputs[target_name]
                 
                 # Extract ground truth target for this head
                 if isinstance(targets, dict):
                     target_t = targets[target_name]
+                    if pred_t.ndim < target_t.ndim and target_t.shape[-1] == 1:
+                        target_t = target_t.squeeze(-1)
                 elif isinstance(targets, torch.Tensor):
                     if targets.ndim == 1:
                         target_t = targets
                     elif self._is_seq_to_val:
-                        target_t = targets[:, i] if targets.ndim == 2 and targets.shape[1] > i else targets
+                        target_t = targets[:, i]
                     elif self._is_seq_to_seq:
-                        target_t = targets[:, :, i] if targets.ndim == 3 and targets.shape[2] > i else targets
+                        target_t = targets[:, :, i] if targets.ndim == 3 else targets
                 else:
-                    raise TypeError(f"Unsupported target type: {type(targets)}")
+                    _LOGGER.error(f"Unsupported target type: {type(targets)}")
+                    raise TypeError()
 
                 # Determine if target is categorical based on target_types
                 is_categorical = False

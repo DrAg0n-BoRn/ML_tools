@@ -87,6 +87,7 @@ evaluation_captum
 ML_finalize_handler
 finetune
 inference
+inference_diffusion
 inference_sequence
 inference_vision
 loss

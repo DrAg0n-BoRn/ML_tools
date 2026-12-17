@@ -18,6 +18,19 @@ __all__ = [
 ]
 
 
+def _create_path(path: Path, is_file: bool) -> None:
+    """Creates a missing file or directory, including its parents."""
+    try:
+        if is_file:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch(exist_ok=False)
+        else:
+            path.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        _LOGGER.exception(f"Failed to create {'file' if is_file else 'directory'} '{path}'.")
+        raise
+
+
 def make_fullpath(
         input_path: Union[str, Path],
         make: bool = False,
@@ -29,8 +42,8 @@ def make_fullpath(
 
     - If the path exists, it is returned.
     - If the path does not exist and `make=True`, it will:
-        - Create the file if the path has a suffix
-        - Create the directory if it has no suffix
+        - Create the requested type when enforce is provided.
+        - Otherwise infer the type from the suffix.
     - If `make=False` and the path does not exist, an error is raised.
     - If `enforce`, raises an error if the resolved path is not what was enforced.
     - Optionally prints whether the resolved path is a file or directory.
@@ -54,13 +67,9 @@ def make_fullpath(
         
     ## 🗒️ Note:
     
-    Directories with dots will be treated as files.
-    
-    Files without extension will be treated as directories.
+    Specify enforce for dotted directories and files without extensions.
     """
     path = Path(input_path).expanduser()
-
-    is_file = path.suffix != ""
 
     try:
         resolved = path.resolve(strict=True)
@@ -69,18 +78,10 @@ def make_fullpath(
             _LOGGER.error(f"Path does not exist: '{path}'.")
             raise FileNotFoundError()
 
-        try:
-            if is_file:
-                # Create parent directories first
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.touch(exist_ok=False)
-            else:
-                path.mkdir(parents=True, exist_ok=True)
-            resolved = path.resolve(strict=True)
-        except Exception:
-            _LOGGER.exception(f"Failed to create {'file' if is_file else 'directory'} '{path}'.")
-            raise IOError()
-    
+        is_file = enforce == "file" if enforce is not None else bool(path.suffix)
+        _create_path(path, is_file)
+        resolved = path.resolve(strict=True)
+
     if enforce == "file" and not resolved.is_file():
         _LOGGER.error(f"Path was enforced as a file, but it is not: '{resolved}'")
         raise TypeError()

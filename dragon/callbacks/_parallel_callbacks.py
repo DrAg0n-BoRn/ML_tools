@@ -124,17 +124,6 @@ class DDPModelCheckpoint(_Callback):
             self.monitor_op = np.greater
             self.best = -np.inf
     
-    def _get_metric_value(self, logs):
-        """Extracts or calculates the metric value based on configuration."""
-        if self.monitor == "both":
-            t_loss = logs.get(PyTorchLogKeys.TRAIN_LOSS)
-            v_loss = logs.get(PyTorchLogKeys.VAL_LOSS)
-            if t_loss is None or v_loss is None:
-                return None
-            return t_loss + v_loss
-        else:
-            return logs.get(self.monitor)
-
     def on_epoch_end(self, epoch, logs=None):
         # Strictly restrict execution to the main process
         if not self.trainer.is_main_process(): # type: ignore
@@ -261,17 +250,6 @@ class DDPPatienceEarlyStopping(_DragonEarlyStopping):
         if self.trainer.start_epoch <= 1: # type: ignore
             self.wait = 0
             self.best = np.inf if self.monitor_op == np.less else -np.inf
-        
-    def _get_metric_value(self, logs):
-        """Extracts or calculates the metric value based on configuration."""
-        if self.monitor == "both":
-            t_loss = logs.get(PyTorchLogKeys.TRAIN_LOSS)
-            v_loss = logs.get(PyTorchLogKeys.VAL_LOSS)
-            if t_loss is None or v_loss is None:
-                return None
-            return t_loss + v_loss
-        else:
-            return logs.get(self.monitor)
 
     def on_epoch_end(self, epoch, logs=None):
         logs = logs or {}
@@ -350,17 +328,6 @@ class DDPPlateauScheduler(_DragonLRScheduler):
             **self.config
         )
         self.trainer.scheduler = self.scheduler # type: ignore
-
-    def _get_metric_value(self, logs):
-        """Extracts or calculates the metric value based on configuration."""
-        if self.monitor == "both":
-            t_loss = logs.get(PyTorchLogKeys.TRAIN_LOSS)
-            v_loss = logs.get(PyTorchLogKeys.VAL_LOSS)
-            if t_loss is None or v_loss is None:
-                return None
-            return t_loss + v_loss
-        else:
-            return logs.get(self.monitor)
 
     def on_epoch_end(self, epoch, logs=None):
         logs = logs or {}

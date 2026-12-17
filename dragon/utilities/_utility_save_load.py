@@ -8,6 +8,7 @@ from ..schema import FeatureSchema
 
 from ..path_manager import make_fullpath, list_csv_paths, sanitize_filename
 from .._core import get_logger
+from .._helpers import atomic_output
 
 
 _LOGGER = get_logger("Dataframe Save/Load")
@@ -34,8 +35,9 @@ def _validate_csv_columns(path: Path, use_columns: list[str]) -> list[str]:
     missing_cols = [col for col in use_columns if col not in header_columns]
     
     if not valid_cols:
-        _LOGGER.error(f"None of the requested columns {use_columns} are present in the CSV file '{path}'.")
-        raise ValueError()
+        message = f"None of the requested columns {use_columns} are present in the CSV file '{path}'."
+        _LOGGER.error(message)
+        raise ValueError(message)
     
     if missing_cols:
         missing_str = '\n\t'.join(missing_cols)
@@ -160,8 +162,9 @@ def load_dataframe(
                 )
             df = df_polars
         else:
-            _LOGGER.error(f"Invalid kind '{kind}'. Must be one of 'pandas' or 'polars'.")
-            raise ValueError()
+            message = f"Invalid kind '{kind}'. Must be one of 'pandas' or 'polars'."
+            _LOGGER.error(message)
+            raise ValueError(message)
             
     except Exception as e:
         _LOGGER.error(f"Failed to load '{df_name}': {e}")
@@ -169,8 +172,9 @@ def load_dataframe(
 
     # This check works for both pandas and polars DataFrames
     if df.shape[0] == 0:
-        _LOGGER.error(f"DataFrame '{df_name}' loaded from '{path}' is empty.")
-        raise ValueError()
+        message = f"DataFrame '{df_name}' loaded from '{path}' is empty."
+        _LOGGER.error(message)
+        raise ValueError(message)
 
     if verbose:
         _LOGGER.info(f"💾 Loaded {kind.upper()} dataset: '{df_name}' with shape: {df.shape}")
@@ -478,7 +482,8 @@ def save_dataframe_filename(df: Union[pd.DataFrame, pl.DataFrame],
         else:
             df_to_save = df
         # Save
-        df_to_save.to_csv(output_path, index=False, encoding='utf-8')
+        with atomic_output(output_path, overwrite=True) as temporary:
+            df_to_save.to_csv(temporary, index=False, encoding='utf-8')
     elif isinstance(df, pl.DataFrame):
         if empty_as_nan:
             # Transform empty strings to Null
@@ -491,7 +496,8 @@ def save_dataframe_filename(df: Union[pd.DataFrame, pl.DataFrame],
         else:
             df_to_save = df
         # Save
-        df_to_save.write_csv(output_path)
+        with atomic_output(output_path, overwrite=True) as temporary:
+            df_to_save.write_csv(temporary)
     else:
         # This error handles cases where an unsupported type is passed
         _LOGGER.error(f"Unsupported DataFrame type: {type(df)}. Must be pandas or polars.")
@@ -522,8 +528,9 @@ def save_dataframe(df: Union[pd.DataFrame, pl.DataFrame],
             - 3: Detailed process info
     """
     if not isinstance(full_path, Path) or not full_path.suffix.endswith(".csv"):
-        _LOGGER.error('A path object pointing to a .csv file must be provided.')
-        raise ValueError()
+        message = 'A path object pointing to a .csv file must be provided.'
+        _LOGGER.error(message)
+        raise ValueError(message)
 
     save_dataframe_filename(df=df, 
                             save_dir=full_path.parent,
@@ -571,8 +578,9 @@ def save_dataframe_with_schema(
                 - 3: Detailed process info
     """
     if not isinstance(full_path, Path) or not full_path.suffix.endswith(".csv"):
-        _LOGGER.error('A path object pointing to a .csv file must be provided.')
-        raise ValueError()
+        message = 'A path object pointing to a .csv file must be provided.'
+        _LOGGER.error(message)
+        raise ValueError(message)
     
     # Call the helper to validate and reorder
     df_to_save = _validate_and_reorder_schema(df=df, schema=schema, verbose=verbose)
@@ -611,8 +619,9 @@ def _validate_and_reorder_schema(
 
     # 0. Check if DataFrame is long enough
     if len(all_df_columns) < n_features:
-        _LOGGER.error(f"DataFrame has only {len(all_df_columns)} columns, but schema requires {n_features} features.")
-        raise ValueError()
+        message = f"DataFrame has only {len(all_df_columns)} columns, but schema requires {n_features} features."
+        _LOGGER.error(message)
+        raise ValueError(message)
     
     df_feature_cols = all_df_columns[:n_features]
     df_feature_set = set(df_feature_cols)
@@ -621,14 +630,16 @@ def _validate_and_reorder_schema(
     # 1. Check for missing features
     missing_from_df = expected_set - df_feature_set
     if missing_from_df:
-        _LOGGER.error(f"DataFrame's first {n_features} columns are missing required schema features: {missing_from_df}")
-        raise ValueError()
+        message = f"DataFrame's first {n_features} columns are missing required schema features: {missing_from_df}"
+        _LOGGER.error(message)
+        raise ValueError(message)
 
     # 2. Check for extra (unexpected) features
     extra_in_df = df_feature_set - expected_set
     if extra_in_df:
-        _LOGGER.error(f"DataFrame's first {n_features} columns contain unexpected columns: {extra_in_df}")
-        raise ValueError()
+        message = f"DataFrame's first {n_features} columns contain unexpected columns: {extra_in_df}"
+        _LOGGER.error(message)
+        raise ValueError(message)
 
     # --- Reordering ---
     

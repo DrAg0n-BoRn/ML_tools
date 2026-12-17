@@ -295,19 +295,22 @@ class DragonImputationEvaluator:
         metrics = []
         target_cols = [c for c in self.imputed_cols if c in self.continuous_cols]
         
+        columns = [
+            "Feature", "Observed Mean", "Imputed Mean", "Mean Shift",
+            "Observed Std", "Imputed Std", "Std Shift",
+            "Wasserstein Distance", "KS Statistic", "KS p-value"
+        ]
         if not target_cols:
             _LOGGER.warning("No continuous columns with missing values found for metric calculation. Returning empty DataFrame.")
-            return pd.DataFrame(columns=[
-                "Feature", "Observed Mean", "Imputed Mean", "Mean Shift", 
-                "Observed Std", "Imputed Std", "Std Shift", 
-                "Wasserstein Distance", "KS Statistic", "KS p-value"
-            ]).set_index("Feature")
+            return pd.DataFrame(columns=columns).set_index("Feature")
         
         for col in target_cols:
             obs_vals = self.df_original[col].dropna()
-            imp_vals = self.df_imputed.loc[self.missing_mask[col], col]
-            
+            imp_vals = self.df_imputed.loc[self.missing_mask[col], col].dropna()
+
             if obs_vals.empty or imp_vals.empty:
+                missing = "observed" if obs_vals.empty else "imputed"
+                _LOGGER.warning(f"Skipping '{col}': no {missing} values available for comparison.")
                 continue
                 
             obs_mean, imp_mean = obs_vals.mean(), imp_vals.mean()
@@ -332,7 +335,9 @@ class DragonImputationEvaluator:
                 "KS p-value": p_value
             })
         
-        df_metrics = pd.DataFrame(metrics)
+        df_metrics = pd.DataFrame(metrics, columns=columns)
+        if df_metrics.empty:
+            return df_metrics.set_index("Feature")
         
         try:
             save_dataframe_filename(
@@ -362,17 +367,20 @@ class DragonImputationEvaluator:
         metrics = []
         target_cols = [c for c in self.imputed_cols if c in self.categorical_cols]
         
+        columns = [
+            "Feature", "Total Categories", "Total Variation Distance"
+        ]
         if not target_cols:
             _LOGGER.warning("No categorical columns with missing values found for metric calculation. Returning empty DataFrame.")
-            return pd.DataFrame(columns=[
-                "Feature", "Total Categories", "Total Variation Distance"
-            ]).set_index("Feature")
+            return pd.DataFrame(columns=columns).set_index("Feature")
         
         for col in target_cols:
             obs_vals = self.df_original[col].dropna()
-            imp_vals = self.df_imputed.loc[self.missing_mask[col], col]
-            
+            imp_vals = self.df_imputed.loc[self.missing_mask[col], col].dropna()
+
             if obs_vals.empty or imp_vals.empty:
+                missing = "observed" if obs_vals.empty else "imputed"
+                _LOGGER.warning(f"Skipping '{col}': no {missing} values available for comparison.")
                 continue
                 
             obs_freq = obs_vals.value_counts(normalize=True)
@@ -390,7 +398,9 @@ class DragonImputationEvaluator:
                 "Total Variation Distance": tvd
             })
         
-        df_metrics = pd.DataFrame(metrics)
+        df_metrics = pd.DataFrame(metrics, columns=columns)
+        if df_metrics.empty:
+            return df_metrics.set_index("Feature")
         
         try:
             save_dataframe_filename(

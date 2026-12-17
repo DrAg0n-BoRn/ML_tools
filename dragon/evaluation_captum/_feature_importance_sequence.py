@@ -15,6 +15,8 @@ from .._helpers import wrap_text
 from ..keys._keys import CaptumKeys
 from ..keys._config import _EvaluationConfig
 
+from ._model_context import _evaluation_model
+
 
 _LOGGER = get_logger("Captum Sequence")
 
@@ -47,6 +49,8 @@ def captum_sequence_feature_importance(model: nn.Module,
         Defaults to 20; None plots all features. Must be a positive integer or
         None. CSV reports, percentage denominators, and the temporal lag plot
         always use all features. max_sequence_bins controls the time axis only.
+    The caller retains ownership of the single-device model. Attribution restores
+    the original device and each module's training mode, including after errors.
     """
     if plot_n_best is not None:
         if isinstance(plot_n_best, bool) or not isinstance(plot_n_best, Integral):
@@ -57,73 +61,71 @@ def captum_sequence_feature_importance(model: nn.Module,
     save_dir_path = make_fullpath(save_dir, make=True, enforce="directory")
     device_obj = torch.device(device) if isinstance(device, str) else device
     
-    model.eval()
-    model.to(device_obj)
-    
-    inputs = input_data.clone().detach().to(device_obj)
-    inputs.requires_grad = True
-    
-    if inputs.ndim != 3:
-        _LOGGER.error(f"Sequence Captum requires 3D inputs (Batch, Seq_Len, Features). Got {inputs.ndim}D.")
-        raise ValueError()
-        
-    ig = IntegratedGradients(model)
-    baseline = torch.zeros_like(inputs).to(device_obj)
+    with _evaluation_model(model, device_obj):
+        inputs = input_data.clone().detach().to(device_obj)
+        inputs.requires_grad = True
 
-    # --- 1. Infer Targets ---
-    with torch.no_grad():
-        dummy_out = model(inputs[0:1])
-    
-    num_outputs = 1
-    output_is_1d = False
-    
-    if dummy_out.ndim == 1:
+        if inputs.ndim != 3:
+            _LOGGER.error(f"Sequence Captum requires 3D inputs (Batch, Seq_Len, Features). Got {inputs.ndim}D.")
+            raise ValueError()
+
+        ig = IntegratedGradients(model)
+        baseline = torch.zeros_like(inputs).to(device_obj)
+
+        # --- 1. Infer Targets ---
+        with torch.no_grad():
+            dummy_out = model(inputs[0:1])
+
         num_outputs = 1
-        output_is_1d = True
-    elif dummy_out.ndim == 2:
-        num_outputs = dummy_out.shape[1]
-    else:
-        # Note: If output is 3D (Batch, Seq_Len, Targets), it is expected that the wrapper 
-        # (e.g., _CaptumDictWrapper) has already averaged the output sequence dimension.
-        _LOGGER.warning(f"Model output has shape {dummy_out.shape}. Captum wrapper defaults to single-target interpretation.")
-        num_outputs = 1
+        output_is_1d = False
 
-    if target_names is None:
-        target_names = ["Output"] if num_outputs == 1 else [f"Output_{i}" for i in range(num_outputs)]
-    
-    if len(target_names) != num_outputs:
-        _LOGGER.error(f"Provided {len(target_names)} target names, but model has {num_outputs} outputs.")
-        raise ValueError()
+        if dummy_out.ndim == 1:
+            num_outputs = 1
+            output_is_1d = True
+        elif dummy_out.ndim == 2:
+            num_outputs = dummy_out.shape[1]
+        else:
+            # Note: If output is 3D (Batch, Seq_Len, Targets), it is expected that the wrapper
+            # (e.g., _CaptumDictWrapper) has already averaged the output sequence dimension.
+            _LOGGER.warning(f"Model output has shape {dummy_out.shape}. Captum wrapper defaults to single-target interpretation.")
+            num_outputs = 1
 
-    # --- 2. Iterate and Explain ---
-    _LOGGER.info(f"⏳ Calculating Sequence Captum importance for {len(target_names)} target(s)...")
-    
-    # max sequence bins should be positive and less than or equal to 50
-    if max_sequence_bins <= 0 or max_sequence_bins > 50:
-        if verbose > 0:
-            _LOGGER.warning(f"max_sequence_bins should be between 1 and 50. Received {max_sequence_bins}. Defaulting to 40.")
-        max_sequence_bins = 40
-    
-    
-    for i, name in enumerate(target_names):
-        clean_name = sanitize_filename(name)
-        idx_to_explain = None if output_is_1d else i
-        
-        _process_single_sequence_target(
-            ig=ig,
-            inputs=inputs,
-            baseline=baseline,
-            target_index=idx_to_explain,
-            feature_names=feature_names,
-            save_dir=save_dir_path,
-            n_steps=n_steps,
-            file_suffix=f"_{clean_name}",
-            target_name=name,
-            max_sequence_bins=max_sequence_bins,
-            wrap_text_width=wrap_text_width,
-            verbose=verbose,
-            plot_n_best=plot_n_best
-        )
+        if target_names is None:
+            target_names = ["Output"] if num_outputs == 1 else [f"Output_{i}" for i in range(num_outputs)]
+
+        if len(target_names) != num_outputs:
+            _LOGGER.error(f"Provided {len(target_names)} target names, but model has {num_outputs} outputs.")
+            raise ValueError()
+
+        # --- 2. Iterate and Explain ---
+        _LOGGER.info(f"⏳ Calculating Sequence Captum importance for {len(target_names)} target(s)...")
+
+        # max sequence bins should be positive and less than or equal to 50
+        if max_sequence_bins <= 0 or max_sequence_bins > 50:
+            if verbose > 0:
+                _LOGGER.warning(f"max_sequence_bins should be between 1 and 50. Received {max_sequence_bins}. Defaulting to 40.")
+            max_sequence_bins = 40
+
+
+        for i, name in enumerate(target_names):
+            clean_name = sanitize_filename(name)
+            idx_to_explain = None if output_is_1d else i
+
+            _process_single_sequence_target(
+                ig=ig,
+                inputs=inputs,
+                baseline=baseline,
+                target_index=idx_to_explain,
+                feature_names=feature_names,
+                save_dir=save_dir_path,
+                n_steps=n_steps,
+                file_suffix=f"_{clean_name}",
+                target_name=name,
+                max_sequence_bins=max_sequence_bins,
+                wrap_text_width=wrap_text_width,
+                verbose=verbose,
+                plot_n_best=plot_n_best
+            )
 
 
 def _downsample_sequence(heatmap_attr: np.ndarray, max_steps: int = 40) -> tuple[np.ndarray, list[str]]:

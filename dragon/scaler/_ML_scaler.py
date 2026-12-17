@@ -34,6 +34,11 @@ class DragonScaler:
         self.std_ = std
         self.continuous_feature_indices = continuous_feature_indices
 
+    @staticmethod
+    def _handle_constant_features(std: torch.Tensor) -> torch.Tensor:
+        """Use unit scale for constants without changing small positive scales."""
+        return torch.where(std == 0, torch.ones_like(std), std)
+
     @classmethod
     def fit(cls, dataset: Dataset, continuous_feature_indices: list[int], batch_size: int = 64, verbose: int = 3) -> 'DragonScaler':
         """
@@ -98,7 +103,7 @@ class DragonScaler:
             std = torch.ones_like(mean_global) # type: ignore
         else:
             variance = m2_global / (n_total - 1)
-            std = torch.sqrt(torch.clamp(variance, min=1e-8))
+            std = cls._handle_constant_features(torch.sqrt(variance.clamp_min(0)))
         
         if verbose >= 2:
             _LOGGER.info(f"Scaler fitted on {n_total} samples for {num_continuous_features} columns.")
@@ -135,7 +140,7 @@ class DragonScaler:
             std = torch.std(data, dim=0)
         
         # Handle constant values (std=0) to prevent division by zero
-        std = torch.where(std == 0, torch.ones_like(std), std)
+        std = cls._handle_constant_features(std)
         
         if verbose >= 2:
             _LOGGER.info(f"Scaler fitted on {data.shape[0]} samples for {num_features} columns.")

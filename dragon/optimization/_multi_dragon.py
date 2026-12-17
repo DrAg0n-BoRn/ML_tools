@@ -29,6 +29,8 @@ from ..path_manager import make_fullpath, sanitize_filename
 from .._core import get_logger
 from ..keys._keys import PyTorchInferenceKeys, MLTaskKeys, ParetoOptimizationKeys
 
+from ._csv_output import _append_results
+
 
 _LOGGER = get_logger("Pareto Optimizer")
 
@@ -391,12 +393,11 @@ class DragonParetoOptimizer:
         # Logic to handle Append/Fail/Replace for CSV
         if csv_if_exists == 'append' and full_csv_path.exists():
             try:
-                # Append mode: write without header, index=False to match standard data exports
-                df_to_save.to_csv(full_csv_path, mode='a', header=False, index=False)
+                _append_results(df_to_save, full_csv_path)
                 _LOGGER.info(f"💾 Pareto solutions APPENDED to CSV: '{save_path.name}/{csv_filename}'. Added {len(df_to_save)} rows.")
             except Exception as e:
                 _LOGGER.error(f"Failed to append CSV: {e}")
-                raise e
+                raise
         elif csv_if_exists == 'fail' and full_csv_path.exists():
             _LOGGER.error(f"File '{full_csv_path}' already exists and csv_if_exists='fail'.")
             raise FileExistsError()

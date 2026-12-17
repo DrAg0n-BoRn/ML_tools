@@ -1,6 +1,9 @@
+from .._data_helpers import (
+    show_null_columns
+)
+
 from ._analysis import (
     summarize_dataframe,
-    show_null_columns,
     match_and_filter_columns_by_regex,
     check_class_balance,
 )

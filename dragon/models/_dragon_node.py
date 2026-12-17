@@ -8,14 +8,14 @@ from .._core import get_logger
 from ..keys._keys import SchemaKeys
 
 from ._base_save_load import _ArchitectureBuilder
-from ._models_advanced_helpers import (
-    Embedding1dLayer,
+from ._embedding_layers import _categorical_codes, Embedding1dLayer
+from ._activations import (
     entmax15,
     entmoid15,
     sparsemax,
     sparsemoid,
-    DenseODSTBlock,
 )
+from ._node_layers import DenseODSTBlock
 
 
 _LOGGER = get_logger("Dragon NODE")
@@ -108,6 +108,13 @@ class DragonNodeModel(_ArchitectureBuilder):
                 Options: 'entmoid', 'sparsemoid', 'sigmoid'.
             batch_norm_continuous (bool, optional): 
                 If True, applies Batch Normalization to continuous features.
+
+        Example:
+            model = DragonNodeModel(schema=schema, out_targets=1)
+            model.data_aware_initialization(dataset.train_dataset)
+            predictions = model(features)
+
+        Loading initialized weights also supplies the tree thresholds.
         """
         super().__init__()
         self.schema = schema
@@ -178,12 +185,24 @@ class DragonNodeModel(_ArchitectureBuilder):
             initialize_selection_logits_=nn.init.uniform_,
         )
         
-        # Note: NODE has a fixed Head (averaging) which is defined in forward()
+        self.register_load_state_dict_post_hook(self._reset_threshold_check)
+
+    def _reset_threshold_check(self, module: nn.Module, incompatible_keys) -> None:
+        """Check the newly loaded thresholds on the next forward pass."""
+        self._thresholds_checked = False
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if not getattr(self, "_thresholds_checked", False):
+            for layer in self.backbone:
+                if not torch.isfinite(layer.feature_thresholds).all() or not torch.isfinite(layer.log_temperatures).all():
+                    message = "Initialize NODE with data_aware_initialization(train_dataset) or load initialized weights before prediction."
+                    _LOGGER.error(message)
+                    raise RuntimeError(message)
+            self._thresholds_checked = True
+
         # Split inputs
         x_cont = x[:, self.numerical_indices].float()
-        x_cat = x[:, self.categorical_indices].long()
+        x_cat = _categorical_codes(x, self.categorical_indices, self.cardinalities, self.schema.feature_names)
         x_nlp = x[:, self.nlp_indices].float() if self.nlp_indices else None
         
         x = self.embedding_layer(x_cont, x_cat, x_nlp)
@@ -235,7 +254,7 @@ class DragonNodeModel(_ArchitectureBuilder):
         
         # 3. Process features (Split -> Embed)
         x_cont = x_input[:, self.numerical_indices].float()
-        x_cat = x_input[:, self.categorical_indices].long()
+        x_cat = _categorical_codes(x_input, self.categorical_indices, self.cardinalities, self.schema.feature_names)
         x_nlp = x_input[:, self.nlp_indices].float() if self.nlp_indices else None
         
         with torch.no_grad():

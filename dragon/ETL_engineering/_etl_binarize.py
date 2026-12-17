@@ -8,7 +8,7 @@ from ..utilities import load_dataframe
 from ..path_manager import make_fullpath
 from .._core import get_logger
 
-from ._transforms import BinaryTransformer
+from ._categorical_transforms import BinaryTransformer
 
 
 _LOGGER = get_logger("ETL Binarize")

@@ -6,6 +6,7 @@ from torch import nn
 from torch.utils.data import Dataset
 
 from ..configuration import DragonDDPConfig
+from .._torch_helpers import _validate_sequence_targets
 
 from ..keys._keys import PyTorchLogKeys, MLTaskKeys, DatasetKeys, DDPKeys
 from .._core import get_logger
@@ -150,26 +151,28 @@ class DragonSequenceTrainerDDP(_BaseParallelTrainer):
 
     def _compute_loss(self, outputs: Union[dict[str, torch.Tensor], torch.Tensor], targets: Union[dict[str, torch.Tensor], torch.Tensor]) -> torch.Tensor:
         target_names = self._get_target_names()
+        if not target_names and isinstance(outputs, dict):
+            target_names = list(outputs)
+        _validate_sequence_targets(outputs, targets, target_names, self._is_seq_to_seq)
 
         if isinstance(outputs, dict):
             # Anchor all outputs to the graph to satisfy DDP's find_unused_parameters=False
             total_loss = sum(out.sum() for out in outputs.values()) * 0.0
             
-            for i, target_name in enumerate(target_names if target_names else list(outputs.keys())):
-                if target_name not in outputs:
-                    continue
-                
+            for i, target_name in enumerate(target_names):
                 pred_t = outputs[target_name]
                 
                 if isinstance(targets, dict):
                     target_t = targets[target_name]
+                    if pred_t.ndim < target_t.ndim and target_t.shape[-1] == 1:
+                        target_t = target_t.squeeze(-1)
                 elif isinstance(targets, torch.Tensor):
                     if targets.ndim == 1:
                         target_t = targets
                     elif self._is_seq_to_val:
-                        target_t = targets[:, i] if targets.ndim == 2 and targets.shape[1] > i else targets
+                        target_t = targets[:, i]
                     elif self._is_seq_to_seq:
-                        target_t = targets[:, :, i] if targets.ndim == 3 and targets.shape[2] > i else targets
+                        target_t = targets[:, :, i] if targets.ndim == 3 else targets
                 else:
                     if self.is_main_process():
                         _LOGGER.error(f"Unsupported target type: {type(targets)}")

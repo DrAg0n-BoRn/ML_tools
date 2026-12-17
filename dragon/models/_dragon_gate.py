@@ -7,18 +7,20 @@ from .._core import get_logger
 from ..keys._keys import SchemaKeys
 
 from ._base_save_load import _ArchitectureBuilder
-from ._models_advanced_helpers import (
-    Embedding1dLayer,
-    GatedFeatureLearningUnit,
-    NeuralDecisionTree,
+from ._embedding_layers import _categorical_codes, Embedding1dLayer
+from ._activations import (
     entmax15,
     entmoid15,
     sparsemax,
     sparsemoid,
     t_softmax,
-    SimpleLinearHead,
-    _GateHead
 )
+from ._gate_layers import (
+    GatedFeatureLearningUnit,
+    NeuralDecisionTree,
+    _GateHead,
+)
+from ._node_layers import SimpleLinearHead
 
 
 _LOGGER = get_logger("Dragon GATE")
@@ -234,7 +236,7 @@ class DragonGateModel(_ArchitectureBuilder):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         # Split inputs
         x_cont = x[:, self.numerical_indices].float()
-        x_cat = x[:, self.categorical_indices].long()
+        x_cat = _categorical_codes(x, self.categorical_indices, self.cardinalities, self.schema.feature_names)
         x_nlp = x[:, self.nlp_indices].float() if self.nlp_indices else None
         
         # 1. Embeddings

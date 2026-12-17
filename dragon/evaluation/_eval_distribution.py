@@ -28,8 +28,18 @@ DPI_value = _EvaluationConfig.DPI
 REGRESSION_PLOT_SIZE = _EvaluationConfig.REGRESSION_PLOT_SIZE
 
 
+def _validate_distribution(y_true: np.ndarray, mean_pred: np.ndarray, var_pred: np.ndarray) -> None:
+    if y_true.shape != mean_pred.shape or y_true.shape != var_pred.shape or not y_true.size:
+        _LOGGER.error("Observed values, means and variances must have matching, nonempty shapes.")
+        raise ValueError()
+    if not np.isfinite(var_pred).all() or (var_pred <= 0).any():
+        _LOGGER.error("Predicted variances must be finite and strictly positive.")
+        raise ValueError()
+
+
 def _compute_distribution_stats(y_true: np.ndarray, mean_pred: np.ndarray, var_pred: np.ndarray) -> dict:
     """Computes distribution-specific metrics."""
+    _validate_distribution(y_true, mean_pred, var_pred)
     std_pred = np.sqrt(var_pred)
     
     # Gaussian Negative Log-Likelihood
@@ -205,8 +215,12 @@ def multi_target_distribution_metrics(
         - **PICP (Coverage):** Percentage of targets falling in the 95% prediction interval.
         - **MPIW (Width):** Average width of those intervals. Sharpness/certainty measure.
     """
+    _validate_distribution(y_true, mean_pred, var_pred)
     if y_true.ndim != 2 or mean_pred.ndim != 2 or var_pred.ndim != 2:
         _LOGGER.error("Arrays must be 2D for multi-target distribution metrics.")
+        raise ValueError()
+    if len(target_names) != y_true.shape[1]:
+        _LOGGER.error("Provide one target name per prediction column.")
         raise ValueError()
     
     format_config = config if config is not None else _BaseRegressionFormat()

@@ -89,17 +89,6 @@ class DragonModelCheckpoint(_Callback):
         if not (is_default_min or is_default_max):
             _LOGGER.debug(f"Resuming with best score: {self.best:.4f}")
 
-    def _get_metric_value(self, logs):
-        """Extracts or calculates the metric value based on configuration."""
-        if self.monitor == "both":
-            t_loss = logs.get(PyTorchLogKeys.TRAIN_LOSS)
-            v_loss = logs.get(PyTorchLogKeys.VAL_LOSS)
-            if t_loss is None or v_loss is None:
-                return None
-            return t_loss + v_loss
-        else:
-            return logs.get(self.monitor)
-
     def on_epoch_end(self, epoch, logs=None):
         logs = logs or {}
         current_score = self._get_metric_value(logs)

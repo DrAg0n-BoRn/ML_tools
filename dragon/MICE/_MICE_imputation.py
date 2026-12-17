@@ -1,5 +1,4 @@
 import pandas as pd
-import miceforest as mf
 from pathlib import Path
 from typing import Optional, Union
 
@@ -9,6 +8,7 @@ from ..math_utilities import threshold_binary_values
 from ..path_manager import make_fullpath, list_csv_paths
 from .._core import get_logger
 
+from ._kernel import _complete_datasets
 from ._dragon_mice import (
     _save_imputed_datasets,
     get_convergence_diagnostic,
@@ -26,54 +26,22 @@ __all__ = [
 
 def apply_mice(df: pd.DataFrame, df_name: str, binary_columns: Optional[list[str]]=None, resulting_datasets: int=1, iterations: int=20, random_state: int=101):
     
-    # Initialize kernel with number of imputed datasets to generate
-    kernel = mf.ImputationKernel(
-        data=df,
-        num_datasets=resulting_datasets,
-        random_state=random_state
-    )
-    
-    _LOGGER.info("➡️ MICE imputation running...")
-    
-    # Perform MICE with n iterations per dataset
-    kernel.mice(iterations)
-    
-    # Retrieve the imputed datasets 
-    imputed_datasets = [kernel.complete_data(dataset=i) for i in range(resulting_datasets)]
-    
-    if imputed_datasets is None or len(imputed_datasets) == 0:
-        _LOGGER.error("No imputed datasets were generated. Check the MICE process.")
-        raise ValueError()
-    
-    # threshold binary columns
-    if binary_columns is not None:
-        invalid_binary_columns = set(binary_columns) - set(df.columns)
-        if invalid_binary_columns:
-            _LOGGER.warning(f"These 'binary columns' are not in the dataset:")
-            for invalid_binary_col in invalid_binary_columns:
-                print(f"  - {invalid_binary_col}")
-        valid_binary_columns = [col for col in binary_columns if col not in invalid_binary_columns]
-        for imputed_df in imputed_datasets:
-            for binary_column_name in valid_binary_columns:
-                imputed_df[binary_column_name] = threshold_binary_values(imputed_df[binary_column_name]) # type: ignore
-            
-    if resulting_datasets == 1:
-        imputed_dataset_names = [f"{df_name}_MICE"]
-    else:
-        imputed_dataset_names = [f"{df_name}_MICE_{i+1}" for i in range(resulting_datasets)]
-    
-    # Ensure indexes match
-    for imputed_df, subname in zip(imputed_datasets, imputed_dataset_names):
-        assert imputed_df.shape[0] == df.shape[0], f"❌ Row count mismatch in dataset {subname}" # type: ignore
-        assert all(imputed_df.index == df.index), f"❌ Index mismatch in dataset {subname}" # type: ignore
-    # print("✅ All imputed datasets match the original DataFrame indexes.")
-    
-    _LOGGER.info("MICE imputation complete.")
-    
-    return kernel, imputed_datasets, imputed_dataset_names
+    valid_columns = []
+    for name in binary_columns or []:
+        if name in df.columns:
+            valid_columns.append(name)
+        else:
+            _LOGGER.warning(f"Binary column '{name}' is missing from the dataset.")
+
+    def _threshold_columns(imputed_df: pd.DataFrame) -> pd.DataFrame:
+        for name in valid_columns:
+            imputed_df[name] = threshold_binary_values(imputed_df[name])
+        return imputed_df
+
+    _LOGGER.info("MICE imputation running...")
+    return _complete_datasets(df, df_name, resulting_datasets, iterations, random_state, _threshold_columns)
 
 
-#Get names of features that had missing values before imputation
 def _get_na_column_names(df: pd.DataFrame):
     return [col for col in df.columns if df[col].isna().any()]
 
@@ -128,5 +96,4 @@ def _skip_targets(df: pd.DataFrame, target_cols: list[str]):
     df_targets = df[valid_targets]
     df_feats = df.drop(columns=valid_targets)
     return df_feats, df_targets
-
 

@@ -98,7 +98,7 @@ def extract_embedding_features(df: pd.DataFrame, schema: FeatureSchema) -> pd.Da
     """
     if not schema.embedding_feature_names:
         _LOGGER.info("No embedding features defined in the schema. returning an empty DataFrame.")
-        return pd.DataFrame()  # Return an empty DataFrame if no embedding features are defined
+        return df.iloc[:, :0].copy()
     
     available_cols = [col for col in schema.embedding_feature_names if col in df.columns]
     return df[available_cols].copy()

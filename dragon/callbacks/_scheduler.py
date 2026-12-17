@@ -64,7 +64,7 @@ class DragonScheduler(_DragonLRScheduler):
     
     Compatible with: StepLR, MultiStepLR, ExponentialLR, CosineAnnealingLR, etc.
     
-    NOT Compatible with: ReduceLROnPlateau (Use `DragonReduceLROnPlateau` instead).
+    NOT Compatible with: ReduceLROnPlateau (Use `DragonPlateauScheduler` instead).
     """
     def __init__(self, scheduler, verbose: int = 1):
         """
@@ -74,10 +74,9 @@ class DragonScheduler(_DragonLRScheduler):
         """
         super().__init__()
         if isinstance(scheduler, torch.optim.lr_scheduler.ReduceLROnPlateau):
-            raise ValueError(
-                "DragonLRScheduler does not support 'ReduceLROnPlateau'. "
-                "Please use the `DragonReduceLROnPlateau` callback instead."
-            )
+            message = "DragonScheduler does not support 'ReduceLROnPlateau'. Use DragonPlateauScheduler."
+            _LOGGER.error(message)
+            raise ValueError(message)
         self.scheduler = scheduler
         self.verbose = verbose
         
@@ -179,17 +178,6 @@ class DragonPlateauScheduler(_DragonLRScheduler):
         # Register with trainer for checkpointing
         self.trainer.scheduler = self.scheduler # type: ignore
     
-    def _get_metric_value(self, logs):
-        """Extracts or calculates the metric value based on configuration."""
-        if self.monitor == "both":
-            t_loss = logs.get(PyTorchLogKeys.TRAIN_LOSS)
-            v_loss = logs.get(PyTorchLogKeys.VAL_LOSS)
-            if t_loss is None or v_loss is None:
-                return None
-            return t_loss + v_loss
-        else:
-            return logs.get(self.monitor)
-    
     def on_epoch_end(self, epoch, logs=None):
         logs = logs or {}
         
@@ -198,7 +186,7 @@ class DragonPlateauScheduler(_DragonLRScheduler):
         inner_verbose = True if self.verbose >= 1 else False
         
         if metric_val is None:
-            _LOGGER.warning(f"DragonReduceLROnPlateau could not find metric '{self.monitor}' in logs. Scheduler step skipped.")
+            _LOGGER.warning(f"DragonPlateauScheduler could not find metric '{self.monitor}' in logs. Scheduler step skipped.")
             # Still log LR to keep history consistent
             self._check_and_log_lr(epoch, logs, inner_verbose)
             return

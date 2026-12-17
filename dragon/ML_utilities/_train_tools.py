@@ -18,14 +18,14 @@ def validate_torch_device(device: str):
     Args:
         device (str): The device string to validate (e.g., "cuda:0", "mps", "cpu").
     """
-    device_lower = device.lower()
-    if "cuda" in device_lower and not torch.cuda.is_available():
+    device = device.lower()
+    if "cuda" in device and not torch.cuda.is_available():
         _LOGGER.warning("CUDA not available, switching to CPU.")
         device = "cpu"
-    elif device_lower == "mps" and not torch.backends.mps.is_available():
+    elif device == "mps" and not torch.backends.mps.is_available():
         _LOGGER.warning("Apple Metal Performance Shaders (MPS) not available, switching to CPU.")
         device = "cpu"
-    elif device_lower == "cpu":
+    elif device == "cpu":
         pass  # CPU is always available
     else:
         # For any other device string, we will attempt to create a torch.device and catch errors

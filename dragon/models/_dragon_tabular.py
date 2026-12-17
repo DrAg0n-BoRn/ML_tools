@@ -13,6 +13,7 @@ from .._core import get_logger
 from ..keys._keys import SchemaKeys
 
 from ._base_save_load import _ArchitectureBuilder
+from ._embedding_layers import _categorical_codes
 
 
 _LOGGER = get_logger("Dragon TabularTransformer")
@@ -368,6 +369,7 @@ class _FeatureTokenizer(nn.Module):
         
         if categorical_map:
             self.categorical_indices = list(categorical_map.keys())
+            self.feature_names = schema.feature_names
             cardinalities = list(categorical_map.values())
         else:
             self.categorical_indices = []
@@ -434,7 +436,8 @@ class _FeatureTokenizer(nn.Module):
             tokens_list.append(numerical_tokens)
         
         if self.categorical_indices:
-            x_categorical = x[:, self.categorical_indices].long()
+            cardinalities: list[int] = [layer.num_embeddings for layer in self.categorical_embeddings] # type: ignore
+            x_categorical = _categorical_codes(x, self.categorical_indices, cardinalities, getattr(self, "feature_names", ()))
             categorical_tokens = []
             for i, embed_layer in enumerate(self.categorical_embeddings):
                 token = embed_layer(x_categorical[:, i]).unsqueeze(1)

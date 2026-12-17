@@ -4,8 +4,8 @@ from pathlib import Path
 from typing import Union
 
 from ..path_manager import make_fullpath
-
 from .._core import get_logger
+from .._helpers._image_paths import _check_unique_stems
 
 
 _LOGGER = get_logger("Mask Ops")
@@ -50,10 +50,12 @@ def count_mask_pixels_by_class(
     pixel_counts = {}
     invalid_files = []
 
-    for file_path in dir_path.iterdir():
-        if not file_path.is_file() or file_path.suffix.lower() not in {'.png', '.tif', '.tiff', '.bmp'}:
-            continue
-        
+    image_files = [path for path in dir_path.iterdir()
+                   if path.is_file() and path.suffix.lower() in {'.png', '.tif', '.tiff', '.bmp'}]
+    
+    _check_unique_stems(image_files)
+    
+    for file_path in image_files:
         try:
             with Image.open(file_path) as img:
                 # Explicitly enforce L (Grayscale) or P (Palette) modes

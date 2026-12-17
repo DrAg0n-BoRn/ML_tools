@@ -1,6 +1,7 @@
 from typing import Optional, Union
 from pathlib import Path
 import shutil
+from tempfile import TemporaryDirectory
 
 from .._core import get_logger
 
@@ -78,8 +79,10 @@ def safe_move(
     # 1. Validation and Setup
     src_path = make_fullpath(source, make=False)
 
-    # Ensure destination directory exists
-    dest_dir_path = make_fullpath(destination_directory, make=True, enforce="directory")
+    dest_dir_path = Path(destination_directory).expanduser().resolve()
+    if src_path.is_dir() and dest_dir_path.is_relative_to(src_path):
+        _LOGGER.error(f"Cannot move '{src_path}' into itself or its subdirectories.")
+        raise ValueError()
 
     # 2. Determine Target Name
     if rename:
@@ -96,33 +99,63 @@ def safe_move(
     else:
         final_name = src_path.name
 
-    final_path = dest_dir_path / final_name
+    if final_name in (".", ".."):
+        _LOGGER.error(f"Invalid destination name: '{final_name}'.")
+        raise ValueError()
 
-    # 3. Safety Checks (Collision Detection)
+    final_path = dest_dir_path / final_name
+    resolved = final_path.resolve()
+    if (resolved == src_path or src_path.is_relative_to(resolved)
+            or resolved.is_relative_to(src_path)
+            or (final_path.exists() and src_path.samefile(final_path))):
+        _LOGGER.error(f"Source and destination overlap: '{src_path}' and '{final_path}'.")
+        raise ValueError()
+
+    make_fullpath(dest_dir_path, make=True, enforce="directory")
+    if final_path.is_symlink():
+        _LOGGER.error(f"Cannot replace a symbolic link: '{final_path}'.")
+        raise FileExistsError()
+
     if final_path.exists():
         if not overwrite:
             _LOGGER.error(f"Destination already exists: '{final_path}'. Use overwrite=True to force.")
             raise FileExistsError()
-        
-        # Smart Overwrite Handling
-        if final_path.is_dir():
-            if src_path.is_file():
-                _LOGGER.error(f"Cannot overwrite directory '{final_path}' with file '{src_path}'")
-                raise IsADirectoryError()
-            # If overwriting a directory, we must remove the old one first to avoid nesting/errors
-            shutil.rmtree(final_path)
-        else:
-            # Destination is a file
-            if src_path.is_dir():
-                _LOGGER.error(f"Cannot overwrite file '{final_path}' with directory '{src_path}'")
-                raise FileExistsError()
-            final_path.unlink()
+        if final_path.is_dir() and src_path.is_file():
+            _LOGGER.error(f"Cannot overwrite directory '{final_path}' with a file.")
+            raise IsADirectoryError()
+        if final_path.is_file() and src_path.is_dir():
+            _LOGGER.error(f"Cannot overwrite file '{final_path}' with a directory.")
+            raise FileExistsError()
 
-    # 4. Perform Move
     try:
-        shutil.move(str(src_path), str(final_path))
+        if final_path.exists():
+            _replace_destination(src_path, final_path)
+        else:
+            shutil.move(str(src_path), str(final_path))
         return final_path
-    except Exception as e:
+    except Exception:
         _LOGGER.exception(f"Failed to move '{src_path}' to '{final_path}'")
-        raise e
+        raise
 
+
+def _replace_destination(source: Path, destination: Path) -> None:
+    """Stage on the destination filesystem before replacing an existing item."""
+    with TemporaryDirectory(dir=destination.parent, prefix=".dragon_move_") as directory:
+        staged = Path(directory) / "replacement"
+        if source.is_file():
+            shutil.copy2(source, staged)
+            staged.replace(destination)
+            source.unlink()
+            return
+
+        shutil.copytree(source, staged, symlinks=True)
+        # Keep the backup outside the temporary directory until rollback is possible.
+        backup = Path(directory).with_suffix(".previous")
+        destination.rename(backup)
+        try:
+            staged.rename(destination)
+        except Exception:
+            backup.rename(destination)
+            raise
+        shutil.rmtree(backup)
+        shutil.rmtree(source)

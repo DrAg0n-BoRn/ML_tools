@@ -2,10 +2,10 @@ import pandas as pd
 from pathlib import Path
 from typing import Union, Iterator
 
-from ..path_manager import make_fullpath, list_csv_paths
+from ..path_manager import make_fullpath, list_csv_paths, sanitize_filename
 from .._core import get_logger
 
-from ._utility_save_load import load_dataframe, save_dataframe_filename
+from ._utility_save_load import load_dataframe, load_dataframe_header, save_dataframe_filename
 
 
 _LOGGER = get_logger("Dataframe Tools")
@@ -46,8 +46,9 @@ def merge_dataframes_horizontal(
         pd.DataFrame: A single horizontally merged DataFrame.
     """
     if len(dfs) < 2:
-        _LOGGER.error("At least 2 DataFrames must be provided for horizontal merge.")
-        raise ValueError()
+        message = "At least 2 DataFrames must be provided for horizontal merge."
+        _LOGGER.error(message)
+        raise ValueError(message)
     
     if verbose:
         extra_info = ""
@@ -57,16 +58,16 @@ def merge_dataframes_horizontal(
     
     # 1. Length/Sentinel Logic
     if allow_varying_lengths:
-        sentinel_df = max(dfs, key=len)
-        sentinel_index = dfs.index(sentinel_df) + 1  # +1 for human-readable index
+        sentinel_index, sentinel_df = max(enumerate(dfs, start=1), key=lambda item: len(item[1]))
     else:
         sentinel_df = dfs[0]
         sentinel_index = 1  # First dataset is the sentinel
         # check that all DataFrames have the same length
         for i, df in enumerate(dfs, start=1):
             if len(df) != len(sentinel_df):
-                _LOGGER.error(f"Length mismatch: Sentinel-Dataset ({sentinel_index}) has length {len(sentinel_df)}, Dataset {i} has length {len(df)}.")
-                raise ValueError()
+                message = f"Length mismatch: Sentinel-Dataset ({sentinel_index}) has length {len(sentinel_df)}, Dataset {i} has length {len(df)}."
+                _LOGGER.error(message)
+                raise ValueError(message)
     
     reference_index = sentinel_df.index
     
@@ -82,8 +83,9 @@ def merge_dataframes_horizontal(
             # If not forcing index, and not allowing varying lengths, ensure 
             # exact index equality so Pandas doesn't silently generate NaN rows.
             if not allow_varying_lengths and not df.index.equals(reference_index):
-                _LOGGER.error(f"Index mismatch: Sentinel-Dataset ({sentinel_index}) index does not match Dataset {i} index.")
-                raise ValueError()
+                message = f"Index mismatch: Sentinel-Dataset ({sentinel_index}) index does not match Dataset {i} index."
+                _LOGGER.error(message)
+                raise ValueError(message)
             
             processed_dfs.append(df)
 
@@ -120,8 +122,9 @@ def merge_dataframes_vertical(
         pd.DataFrame: A single vertically merged DataFrame.
     """
     if len(dfs) < 2:
-        _LOGGER.error("At least 2 DataFrames must be provided for vertical merge.")
-        raise ValueError()
+        message = "At least 2 DataFrames must be provided for vertical merge."
+        _LOGGER.error(message)
+        raise ValueError(message)
     
     if verbose:
         extra_info = ""
@@ -133,8 +136,9 @@ def merge_dataframes_vertical(
         reference_columns = set(dfs[0].columns)
         for i, df in enumerate(dfs[1:], start=2):
             if set(df.columns) != reference_columns:
-                _LOGGER.error(f"Column mismatch: Dataset 1 columns {reference_columns} do not match Dataset {i} columns {set(df.columns)}.")
-                raise ValueError()
+                message = f"Column mismatch: Dataset 1 columns {reference_columns} do not match Dataset {i} columns {set(df.columns)}."
+                _LOGGER.error(message)
+                raise ValueError(message)
     
     merged_df = pd.concat(dfs, axis=0)
 
@@ -218,21 +222,44 @@ def train_dataset_orchestrator(list_of_dirs: list[Union[str,Path]],
             raise IOError()
         all_dir_paths.append(dir_path)
     
-    # main loop
-    total_saved = 0
+    # Validate output names across all input directories before writing any files.
+    jobs: list[tuple[Path, dict[str, str]]] = []
+    destinations: dict[str, Path] = {}
     for df_dir in all_dir_paths:
         for df_name, df_path in list_csv_paths(df_dir).items():
             try:
-                for target_name, df in distribute_dataset_by_target(df_or_path=df_path, target_columns=target_columns, verbose=False):
-                    if safe_mode:
-                        filename = df_dir.name + '_' + target_name + '_' + df_name
-                    else:
-                        filename = target_name + '_' + df_name
-                    save_dataframe_filename(df=df, save_dir=save_dir, filename=filename)
-                    total_saved += 1
+                header = load_dataframe_header(df_path, verbose=0)
             except Exception as e:
-                _LOGGER.error(f"Failed to process file '{df_path}'. Reason: {e}")
-                continue 
+                _LOGGER.error(f"Failed to read the header of '{df_path}': {e}")
+                continue
+
+            filenames = {}
+            prefix = f"{df_dir.name}_" if safe_mode else ""
+            for target in header:
+                if target not in target_columns:
+                    continue
+                filename = sanitize_filename(f"{prefix}{target}_{df_name}")
+                if not filename.lower().endswith(".csv"):
+                    filename += ".csv"
+                key = filename.casefold()
+                if key in destinations:
+                    message = f"Duplicate output '{filename}' for '{destinations[key]}' and '{df_path}'."
+                    _LOGGER.error(message)
+                    raise ValueError(message)
+                destinations[key] = df_path
+                filenames[target] = filename
+            jobs.append((df_path, filenames))
+
+    total_saved = 0
+    for df_path, filenames in jobs:
+        try:
+            for target, df in distribute_dataset_by_target(df_path, target_columns, verbose=False):
+                if df.empty:
+                    continue
+                save_dataframe_filename(df=df, save_dir=save_dir, filename=filenames[target])
+                total_saved += 1
+        except Exception as e:
+            _LOGGER.error(f"Failed to process file '{df_path}'. Reason: {e}")
 
     _LOGGER.info(f"{total_saved} single-target datasets were created.")
 

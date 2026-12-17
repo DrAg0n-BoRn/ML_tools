@@ -14,6 +14,8 @@ from .._helpers import wrap_text
 from ..keys._keys import CaptumKeys
 from ..keys._config import _EvaluationConfig
 
+from ._model_context import _evaluation_model
+
 
 _LOGGER = get_logger("Captum")
 
@@ -60,6 +62,8 @@ def captum_feature_importance(model: nn.Module,
         
     ### NOTE: 
     The internal batch size used by Captum will be set to the number of samples. If you run into OOM errors, consider reducing `n_samples`.
+    The caller retains ownership of the single-device model. Attribution restores
+    the original device and each module's training mode, including after errors.
     """
     if plot_n_best is not None:
         if isinstance(plot_n_best, bool) or not isinstance(plot_n_best, Integral):
@@ -72,78 +76,85 @@ def captum_feature_importance(model: nn.Module,
     
     # Move model and data to device
     device_obj = torch.device(device) if isinstance(device, str) else device
-    model.eval()
-    model.to(device_obj)
-    
-    # Create a clone to avoid modifying the original tensor in-place
-    inputs = input_data.clone().detach().to(device_obj)
-    inputs.requires_grad = True
-    
-    # Initialize Integrated Gradients
-    ig = IntegratedGradients(model)
-    baseline = torch.zeros_like(inputs).to(device_obj)
+    with _evaluation_model(model, device_obj):
+        # Create a clone to avoid modifying the original tensor in-place
+        inputs = input_data.clone().detach().to(device_obj)
+        inputs.requires_grad = True
 
-    # --- 1. Infer Targets if not provided ---
-    # We perform a dummy forward pass to check the output dimension/shape
-    with torch.no_grad():
-        dummy_out = model(inputs[0:1])
-    
-    num_outputs = 1
-    output_is_1d = False
-    
-    if dummy_out.ndim == 1:
-        # Output is shape (Batch,), implied single target
-        num_outputs = 1
-        output_is_1d = True
-    elif dummy_out.ndim == 2:
-        # Output is shape (Batch, Num_Targets)
-        num_outputs = dummy_out.shape[1]
-    else:
-        # Fallback for complex shapes (e.g. sequence outputs), default to treating as 1 block for safety
-        _LOGGER.warning(f"Model output has shape {dummy_out.shape}. Captum wrapper defaults to single-target interpretation for dimensions > 2.")
-        num_outputs = 1
+        # Integrated Gradients interpolates between integer category IDs. Keep the
+        # embedding lookup consistent with the models' original conversion to long.
+        schema = getattr(model, "schema", None)
+        indices = list(getattr(schema, "categorical_index_map", None) or {})
 
-    # Generate names if missing
-    if target_names is None:
-        if num_outputs == 1:
-            target_names = ["Output"]
+        def _forward_interpolated(batch: torch.Tensor) -> torch.Tensor:
+            interpolated = batch.clone()
+            interpolated[:, indices] = batch[:, indices].trunc()
+            return model(interpolated)
+
+        ig = IntegratedGradients(_forward_interpolated if indices and inputs.ndim == 2 else model)
+        baseline = torch.zeros_like(inputs).to(device_obj)
+
+        # --- 1. Infer Targets if not provided ---
+        # We perform a dummy forward pass to check the output dimension/shape
+        with torch.no_grad():
+            dummy_out = model(inputs[0:1])
+
+        num_outputs = 1
+        output_is_1d = False
+
+        if dummy_out.ndim == 1:
+            # Output is shape (Batch,), implied single target
+            num_outputs = 1
+            output_is_1d = True
+        elif dummy_out.ndim == 2:
+            # Output is shape (Batch, Num_Targets)
+            num_outputs = dummy_out.shape[1]
         else:
-            target_names = [f"Output_{i}" for i in range(num_outputs)]
-        _LOGGER.info(f"No 'target_names' provided. Generated generic names: {target_names}")
-    
-    # Validate names
-    if len(target_names) != num_outputs:
-        _LOGGER.error(f"Name mismatch: Provided {len(target_names)} target names, but model appears to have {num_outputs} outputs.")
-        raise ValueError()
+            # Fallback for complex shapes (e.g. sequence outputs), default to treating as 1 block for safety
+            _LOGGER.warning(f"Model output has shape {dummy_out.shape}. Captum wrapper defaults to single-target interpretation for dimensions > 2.")
+            num_outputs = 1
 
-    # --- 2. Iterate and Explain ---
-    _LOGGER.info(f"⏳ Calculating Captum importance for {len(target_names)} target(s)")
-    
-    for i, name in enumerate(target_names):
-        # Sanitize name for file saving
-        clean_name = sanitize_filename(name)
-        
-        # Determine correct index for Captum
-        # If model output is 1D (N,), target must be None.
-        # If model output is 2D (N, C), target is the index i.
-        idx_to_explain = None if output_is_1d else i
-        
-        # _LOGGER.info(f"   > Processing target: '{name}'")
-        
-        _process_single_target(
-            ig=ig,
-            inputs=inputs,
-            baseline=baseline,
-            target_index=idx_to_explain,
-            feature_names=feature_names,
-            save_dir=save_dir_path,
-            n_steps=n_steps,
-            file_suffix=f"_{clean_name}",
-            wrap_text_width=wrap_text_width,
-            target_name=name,  # Pass original name for plotting
-            verbose=verbose,
-            plot_n_best=plot_n_best
-        )
+        # Generate names if missing
+        if target_names is None:
+            if num_outputs == 1:
+                target_names = ["Output"]
+            else:
+                target_names = [f"Output_{i}" for i in range(num_outputs)]
+            _LOGGER.info(f"No 'target_names' provided. Generated generic names: {target_names}")
+
+        # Validate names
+        if len(target_names) != num_outputs:
+            _LOGGER.error(f"Name mismatch: Provided {len(target_names)} target names, but model appears to have {num_outputs} outputs.")
+            raise ValueError()
+
+        # --- 2. Iterate and Explain ---
+        _LOGGER.info(f"⏳ Calculating Captum importance for {len(target_names)} target(s)")
+
+        for i, name in enumerate(target_names):
+            # Sanitize name for file saving
+            clean_name = sanitize_filename(name)
+
+            # Determine correct index for Captum
+            # If model output is 1D (N,), target must be None.
+            # If model output is 2D (N, C), target is the index i.
+            idx_to_explain = None if output_is_1d else i
+
+            # _LOGGER.info(f"   > Processing target: '{name}'")
+
+            _process_single_target(
+                ig=ig,
+                inputs=inputs,
+                baseline=baseline,
+                target_index=idx_to_explain,
+                feature_names=feature_names,
+                save_dir=save_dir_path,
+                n_steps=n_steps,
+                file_suffix=f"_{clean_name}",
+                wrap_text_width=wrap_text_width,
+                target_name=name,  # Pass original name for plotting
+                verbose=verbose,
+                plot_n_best=plot_n_best
+            )
 
 
 def _process_single_target(ig: 'IntegratedGradients', # type: ignore

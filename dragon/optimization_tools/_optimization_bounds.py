@@ -1,5 +1,7 @@
 from typing import Union, Any, Optional
 from pathlib import Path
+from math import isfinite
+from numbers import Real
 
 from ..schema import FeatureSchema
 from ..IO import save_json, load_json
@@ -203,8 +205,15 @@ def create_optimization_bounds(
             _LOGGER.error(f"Schema conflict: Feature '{name}' (at index {index}) is defined as both continuous and categorical.")
             raise ValueError()
 
-        lower_bounds[index] = float(low)
-        upper_bounds[index] = float(high)
+        if any(isinstance(value, bool) or not isinstance(value, Real) for value in (low, high)):
+            _LOGGER.error(f"Bounds for '{name}' must be numeric.")
+            raise ValueError()
+        low, high = float(low), float(high)
+        if not isfinite(low) or not isfinite(high) or low > high:
+            _LOGGER.error(f"Bounds for '{name}' must be finite and ordered. Received: {low}, {high}.")
+            raise ValueError()
+        lower_bounds[index] = low
+        upper_bounds[index] = high
         count_continuous += 1
         
     _LOGGER.info(f"Manually set bounds for {count_continuous} continuous features.")

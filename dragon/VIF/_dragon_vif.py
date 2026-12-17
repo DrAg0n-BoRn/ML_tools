@@ -76,7 +76,7 @@ class DragonVIF:
 
         Returns:
             pd.DataFrame: A DataFrame containing 'feature', 'VIF' (numeric score), and 'type' 
-                ('Continuous' or 'Categorical'), sorted by descending VIF values.
+                ('Continuous', 'Embedding' or 'Categorical'), sorted by descending VIF values.
         """
         base_cols = list(self.schema.feature_names)
         
@@ -94,7 +94,16 @@ class DragonVIF:
         if missing:
             _LOGGER.warning(f"Missing specified columns in dataframe: {missing}")
 
+        if not available_cols:
+            self.vif_results = pd.DataFrame({
+                "feature": pd.Series(dtype="str"),
+                "VIF": pd.Series(dtype=float),
+                "type": pd.Series(dtype="str"),
+            })
+            return self.vif_results
+
         X = self.df[available_cols].copy()
+        embeddings = set(self.schema.embedding_feature_names or ())
         
         cat_cols = [c for c in self.schema.categorical_feature_names if c in available_cols]
         cont_cols = [c for c in self.schema.continuous_feature_names if c in available_cols]
@@ -115,26 +124,35 @@ class DragonVIF:
         # Compute the correlation matrix
         R = X_std.corr().values
         # Compute the inverse of the correlation matrix
-        try:
-            C = np.linalg.inv(R)
-        except np.linalg.LinAlgError:
-            _LOGGER.warning("Correlation matrix is singular. Using pseudo-inverse.")
-            C = np.linalg.pinv(R)
-            
+        # A variable is exactly dependent if it participates in a null-space relation.
+        # Independent columns can still be assessed in the remaining column space.
+        dependent = set()
+        if R.size:
+            _, singular_values, vectors = np.linalg.svd(R, hermitian=True)
+            tolerance = singular_values[0] * len(R) * np.finfo(float).eps
+            null_space = vectors[singular_values <= tolerance]
+            if len(null_space):
+                _LOGGER.warning("Correlation matrix is singular. Flagging linearly dependent predictors.")
+                dependent = set(np.flatnonzero(np.linalg.norm(null_space, axis=0) > np.sqrt(np.finfo(float).eps)))
+                C = np.linalg.pinv(R, rcond=len(R) * np.finfo(float).eps, hermitian=True)
+            else:
+                C = np.linalg.inv(R)
+        else:
+            C = R
+
         design_cols = X_design.columns.tolist()
         results = []
         
         for feature in available_cols:
-            if feature in cont_cols:
-                if feature in constant_cols:
-                    results.append({"feature": feature, "VIF": np.inf, "type": "Continuous"})
-                    continue
-                idx = design_cols.index(feature)
-                
-                # Safeguard continuous VIF against floating-point edge cases
-                vif = max(1.0, C[idx, idx])
-                results.append({"feature": feature, "VIF": vif, "type": "Continuous"})
-                
+            if feature in cont_cols or feature in embeddings:
+                feature_type = "Embedding" if feature in embeddings else "Continuous"
+                vif = np.inf
+                if feature not in constant_cols:
+                    idx = design_cols.index(feature)
+                    if idx not in dependent:
+                        vif = max(1.0, C[idx, idx])
+                results.append({"feature": feature, "VIF": vif, "type": feature_type})
+
             elif feature in cat_cols:
                 dummy_cols = [c for c in design_cols if str(c).startswith(f"{feature}_")]
                 
@@ -149,6 +167,10 @@ class DragonVIF:
                      
                 idx_list = [design_cols.index(c) for c in dummy_cols]
                 
+                if dependent.intersection(idx_list):
+                    results.append({"feature": feature, "VIF": np.inf, "type": "Categorical"})
+                    continue
+
                 C_sub = C[np.ix_(idx_list, idx_list)]
                 R_sub = R[np.ix_(idx_list, idx_list)]
                 

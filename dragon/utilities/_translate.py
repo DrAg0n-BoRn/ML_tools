@@ -89,6 +89,12 @@ def translate_dataframe_columns(
     if verbose >= 3:
         _LOGGER.info(f"Translating {len(common_cols)} columns...")
 
+    final_columns = [translation_map.get(name, name) for name in df.columns]
+    if len(set(final_columns)) != len(final_columns):
+        message = "Column translation would produce duplicate names. Check the mapping and unchanged columns."
+        _LOGGER.error(message)
+        raise ValueError(message)
+
     # 3. Apply Translation
     try:
         if isinstance(df, pd.DataFrame):
@@ -279,20 +285,17 @@ def _load_translation_mapping(
 
     # --- Handle Direction ---
     # Case: The mapper is A->B, and DF is A. (Keys match DF). Return as is.
+    # Empty template entries leave the original column unchanged.
+    raw_map = {key: value for key, value in raw_map.items() if isinstance(value, str) and value.strip()}
     if direction == "A_to_B":
         return raw_map
-    
-    # Case: The mapper is B->A, but DF is A. (Values match DF).
-    # swap the mapper to A->B so the Keys match the DF.
     elif direction == "B_to_A":
-        # Inversion requires unique values to be lossless
-        reversed_map = {v: k for k, v in raw_map.items()}
-        
-        if len(reversed_map) < len(raw_map):
-            _LOGGER.warning("Direction 'B_to_A' resulted in fewer keys than original. Duplicate target values existed in the source map; some collisions were overwritten.")
-            
+        reversed_map = {value: key for key, value in raw_map.items()}
+        if len(reversed_map) != len(raw_map):
+            message = "Cannot reverse a translation mapping with duplicate destination names."
+            _LOGGER.error(message)
+            raise ValueError(message)
         return reversed_map
-    
     else:
         _LOGGER.error("Direction must be 'A_to_B' or 'B_to_A'.")
         raise ValueError()

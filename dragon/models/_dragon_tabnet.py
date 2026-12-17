@@ -7,9 +7,10 @@ from .._core import get_logger
 from ..keys._keys import SchemaKeys
 
 from ._base_save_load import _ArchitectureBuilder
-from ._models_advanced_helpers import (
-    FeatTransformer, 
-    AttentiveTransformer, 
+from ._embedding_layers import _categorical_codes
+from ._tabnet_layers import (
+    FeatTransformer,
+    AttentiveTransformer,
     initialize_non_glu,
 )
 
@@ -197,7 +198,7 @@ class DragonTabNet(_ArchitectureBuilder):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         # -- Preprocessing --
         x_cont = x[:, self.numerical_indices].float()
-        x_cat = x[:, self.categorical_indices].long()
+        x_cat = _categorical_codes(x, self.categorical_indices, self.cardinalities, self.schema.feature_names)
         
         cat_list = []
         for i, embed in enumerate(self.cat_embeddings):

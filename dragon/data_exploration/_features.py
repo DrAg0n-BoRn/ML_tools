@@ -185,6 +185,16 @@ def split_continuous_categorical_targets(
     return df_continuous, df_categorical, df_targets
 
 
+def _unique_labels(column: pd.Series) -> list[str]:
+    """Check for distinct input values that would share a string label."""
+    labels = column.dropna().drop_duplicates().astype(str).tolist()
+    if len(labels) != len(set(labels)):
+        message = f"Distinct values in '{column.name}' share a string label. Normalize the column before encoding."
+        _LOGGER.error(message)
+        raise ValueError(message)
+    return sorted(labels)
+
+
 def encode_categorical_features(
     df_categorical: pd.DataFrame,
     encode_nulls: bool,
@@ -226,11 +236,8 @@ def encode_categorical_features(
         
         # Get unique values (excluding nulls) to determine categories
         # Sorting ensures deterministic integer assignment
-        raw_unique_values = df_encoded[col_name].dropna().unique()
-        categories = sorted([str(cat) for cat in raw_unique_values])
-        
-        # --- Check for constant columns ---
-        # Note: If encode_nulls=True and we have nulls, it's effectively binary (Null vs Value), so we keep it.
+        categories = _unique_labels(df_encoded[col_name])
+
         is_effectively_binary = encode_nulls and has_nulls
         if len(categories) <= 1 and not is_effectively_binary:
             if verbose >= 1:
@@ -254,6 +261,10 @@ def encode_categorical_features(
             current_null_label = null_label
             if current_null_label in mapping:
                 current_null_label = "__NULL__"
+                suffix = 1
+                while current_null_label in mapping:
+                    current_null_label = f"__NULL__{suffix}"
+                    suffix += 1
                 if verbose >= 1:
                     _LOGGER.warning(f"Collision in '{col_name}': '{null_label}' is a real category. Using '{current_null_label}' for nulls.")
 
@@ -318,19 +329,16 @@ def encode_classification_target(
         _LOGGER.error(f"Target column '{target_col}' contains {n_missing} missing values. Please handle them before encoding.")
         raise ValueError()
 
+    labels = _unique_labels(df[target_col])
     if explicit_order is not None:
-        # User provided an explicit ordinal structure
         unique_labels = [str(x) for x in explicit_order]
-        actual_uniques = set(df[target_col].astype(str).unique())
-        
-        # Validate that the provided order matches the data
-        if set(unique_labels) != actual_uniques:
-            _LOGGER.error(f"The 'explicit_order' elements do not match the unique values in the target column.")
-            raise ValueError()
+        if len(unique_labels) != len(set(unique_labels)) or set(unique_labels) != set(labels):
+            message = f"Provide exactly one entry per class in 'explicit_order' for '{target_col}'."
+            _LOGGER.error(message)
+            raise ValueError(message)
     else:
-        # Default behavior: Get unique values and sort them lexicographically
-        unique_labels = sorted(df[target_col].astype(str).unique())
-    
+        unique_labels = labels
+
     # Create mapping: { Label -> Integer }
     class_map = {label: idx for idx, label in enumerate(unique_labels)}
     

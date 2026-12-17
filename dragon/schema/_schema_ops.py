@@ -40,9 +40,9 @@ def finalize_feature_schema(
             `encode_categorical_features`. Can be None if no
             categorical features exist.
         embedding_feature_names (list[str] | None):
-            Optional list of feature names that are intended to be used as
-            embedding features. These should be a subset of the categorical
-            features not to be scaled or one-hot encoded, but rather passed directly to the model.
+            Numeric features passed directly to the model without scaling.
+            These form a separate group. If a name also has a categorical
+            mapping, the categorical mapping takes precedence.
 
     Returns:
         FeatureSchema: A NamedTuple containing all necessary metadata for the pipeline.
@@ -53,6 +53,15 @@ def finalize_feature_schema(
         feature_names: list[str] = list(features)
     
     # Intermediate lists for building
+    if (not feature_names or any(not isinstance(name, str) or not name for name in feature_names)
+            or len(set(feature_names)) != len(feature_names)):
+        message = "Feature names must be nonempty, unique strings."
+        _LOGGER.error(message)
+        raise ValueError(message)
+
+    if categorical_mappings is not None:
+        categorical_mappings = {name: categorical_mappings[name] for name in feature_names if name in categorical_mappings} or None
+
     continuous_feature_names_list: list[str] = []
     categorical_feature_names_list: list[str] = []
     embedding_feature_names_list: list[str] = []
@@ -130,28 +139,32 @@ def apply_feature_schema(
     # 2. Validation: Strict Column Presence
     missing_features = [col for col in schema.feature_names if col not in df_processed.columns]
     if missing_features:
-        _LOGGER.error(f"Schema Mismatch: Missing required features: {missing_features}")
-        raise ValueError()
+        message = f"Schema Mismatch: Missing required features: {missing_features}"
+        _LOGGER.error(message)
+        raise ValueError(message)
     
     # target columns should not be part of feature columns
     if targets:
         overlapping_columns = set(schema.feature_names).intersection(set(targets))
         if overlapping_columns:
-            _LOGGER.error(f"Schema Mismatch: Target columns overlap with feature columns: {overlapping_columns}")
-            raise ValueError()
+            message = f"Schema Mismatch: Target columns overlap with feature columns: {overlapping_columns}"
+            _LOGGER.error(message)
+            raise ValueError(message)
         
         # targets were provided, check their presence
         missing_targets = [col for col in targets if col not in df_processed.columns]
         if missing_targets:
-            _LOGGER.error(f"Target Mismatch: Missing target columns: {missing_targets}")
-            raise ValueError()
+            message = f"Target Mismatch: Missing target columns: {missing_targets}"
+            _LOGGER.error(message)
+            raise ValueError(message)
 
     # 3. Apply Categorical Encoding
     if schema.categorical_feature_names and schema.categorical_mappings:
         for col_name in schema.categorical_feature_names:
             if col_name not in schema.categorical_mappings:
-                _LOGGER.error(f"Schema Inconsistency: No mapping found for categorical feature '{col_name}'.")
-                raise ValueError()
+                message = f"Schema Inconsistency: No mapping found for categorical feature '{col_name}'."
+                _LOGGER.error(message)
+                raise ValueError(message)
 
             mapping = schema.categorical_mappings[col_name]
             
@@ -243,20 +256,23 @@ def reconstruct_from_schema(
     # Check Features
     missing_features = [col for col in schema.feature_names if col not in df_decoded.columns]
     if missing_features:
-        _LOGGER.error(f"Schema Reconstruction Mismatch: Missing required features: {missing_features}")
-        raise ValueError()
+        message = f"Schema Reconstruction Mismatch: Missing required features: {missing_features}"
+        _LOGGER.error(message)
+        raise ValueError(message)
     
     # Check Targets & Overlap
     if targets:
         overlapping_columns = set(schema.feature_names).intersection(set(targets))
         if overlapping_columns:
-            _LOGGER.error(f"Schema Reconstruction Mismatch: Target columns overlap with feature columns: {overlapping_columns}")
-            raise ValueError()
+            message = f"Schema Reconstruction Mismatch: Target columns overlap with feature columns: {overlapping_columns}"
+            _LOGGER.error(message)
+            raise ValueError(message)
             
         missing_targets = [col for col in targets if col not in df_decoded.columns]
         if missing_targets:
-            _LOGGER.error(f"Schema Reconstruction Mismatch: Missing required targets: {missing_targets}")
-            raise ValueError()
+            message = f"Schema Reconstruction Mismatch: Missing required targets: {missing_targets}"
+            _LOGGER.error(message)
+            raise ValueError(message)
 
     # 3. Reorder and Filter (Drop extra columns early)
     # The valid columns are Features + Targets
@@ -337,8 +353,9 @@ def reorganize_columns_to_schema(
     """
     missing_cols = [col for col in schema.feature_names if col not in df.columns]
     if missing_cols:
-        _LOGGER.error(f"Schema Mismatch: Missing required features: {missing_cols}")
-        raise ValueError()
+        message = f"Schema Mismatch: Missing required features: {missing_cols}"
+        _LOGGER.error(message)
+        raise ValueError(message)
         
     extra_cols = [col for col in df.columns if col not in schema.feature_names]
     if extra_cols:

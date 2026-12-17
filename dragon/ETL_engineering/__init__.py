@@ -3,22 +3,31 @@ from ._dragon_engineering import (
     DragonTransformRecipe,
 )
 
-from ._transforms import (
+from ._categorical_transforms import (
     BinaryTransformer,
-    MultiBinaryDummifier,
     AutoDummifier,
+    MultiBinaryDummifier,
     KeywordDummifier,
+    CategoryMapper,
+    RegexMapper,
+)
+
+from ._numeric_transforms import (
     NumberExtractor,
     MultiNumberExtractor,
     TemperatureExtractor,
     MultiTemperatureExtractor,
     RatioCalculator,
     TriRatioCalculator,
-    CategoryMapper,
-    RegexMapper,
     ValueBinner,
+)
+
+from ._date_transforms import (
     DateFeatureExtractor,
-    MolecularFormulaTransformer
+)
+
+from ._formula_transforms import (
+    MolecularFormulaTransformer,
 )
 
 from ._etl_binarize import (
@@ -36,6 +45,7 @@ from .._core import _imprimir_disponibles
 __all__ = [
     "DragonTransformRecipe",
     "DragonProcessor",
+    # transformers
     "BinaryTransformer",
     "MultiBinaryDummifier",
     "AutoDummifier",
@@ -54,7 +64,10 @@ __all__ = [
     # tools
     "binarize_single_column",
     "binarize_columns",
-    "binarize_merge_columns"
+    "binarize_merge_columns",
+    "binarize_single_text_column",
+    "binarize_text_columns",
+    "binarize_merge_text_columns"
 ]
 
 

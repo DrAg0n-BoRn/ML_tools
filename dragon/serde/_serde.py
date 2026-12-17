@@ -5,6 +5,7 @@ from pathlib import Path
 
 from ..path_manager import make_fullpath, sanitize_filename
 from .._core import get_logger
+from .._helpers import atomic_output
 
 
 _LOGGER = get_logger("SERDE")
@@ -75,7 +76,8 @@ def serialize_object(obj: Any, file_path: Path, verbose: bool = True, raise_on_e
         _save_dir = make_fullpath(file_path.parent, make=True, enforce="directory")
 
         # Dump the object
-        joblib.dump(obj, file_path)
+        with atomic_output(file_path, overwrite=True) as temporary:
+            joblib.dump(obj, temporary)
 
     except (IOError, OSError, TypeError, TerminatedWorkerError) as e:
         _LOGGER.error(f"Failed to serialize object of type '{type(obj)}' to '{file_path}'. Error: {e}")
