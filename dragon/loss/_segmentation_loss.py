@@ -5,7 +5,7 @@ from typing import Optional, Union, Literal
 
 from .._core import get_logger, ClassNameMixin
 
-from ._z_helpers import _apply_reduction
+from ._z_helpers import _apply_reduction, _validate_ignore_pixel_value
 from ._base_dice_loss import _BaseDiceLoss
 
 
@@ -33,19 +33,20 @@ class DiceLoss(_BaseDiceLoss):
     """
     def __init__(
         self,
-        include_background: bool = True,
-        ignore_index: Optional[int] = None,
+        score_classes: Optional[list[int]] = None,
+        ignore_pixel_value: Optional[int] = None,
     ):
         """
         Args:
-            include_background (bool): If False, the loss is computed only for the 
-                foreground classes (assumes background is at channel index 0).
-            ignore_index (int | None): Specifies a target value that is ignored and does 
-                not contribute to the input gradient.
+            score_classes (list[int] | None): Unique class IDs to score. None scores all
+                output channels. Predictions on other classes' pixels can still count
+                as false positives for a selected class.
+            ignore_pixel_value (int | None): Ground-truth value to exclude from every
+                class, e.g. 255 for unlabeled pixels. None keeps all pixels.
         """
         super().__init__(
-            include_background=include_background, 
-            ignore_index=ignore_index
+            score_classes=score_classes,
+            ignore_pixel_value=ignore_pixel_value
         )
 
     def forward(self, logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
@@ -74,19 +75,19 @@ class GeneralizedDiceLoss(_BaseDiceLoss):
     """
     def __init__(
         self,
-        include_background: bool = True,
-        ignore_index: Optional[int] = None,
+        score_classes: Optional[list[int]] = None,
+        ignore_pixel_value: Optional[int] = None,
     ):
         """
         Args:
-            include_background (bool): If False, the loss is computed only for the 
-                foreground classes (assumes background is at channel index 0).
-            ignore_index (int | None): Specifies a target value that is ignored and does 
-                not contribute to the input gradient.
+            score_classes (list[int] | None): Unique class IDs to include in the
+                weighted Dice score. None scores all output channels.
+            ignore_pixel_value (int | None): Ground-truth value to exclude from every
+                class, e.g. 255 for unlabeled pixels. None keeps all pixels.
         """
         super().__init__(
-            include_background=include_background, 
-            ignore_index=ignore_index
+            score_classes=score_classes,
+            ignore_pixel_value=ignore_pixel_value
         )
 
     def forward(self, logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
@@ -124,7 +125,7 @@ class SegmentationFocalLoss(nn.Module, ClassNameMixin):
         self,
         alpha: Optional[Union[float, torch.Tensor]] = None,
         gamma: float = 2.0,
-        ignore_index: Optional[int] = None,
+        ignore_pixel_value: Optional[int] = None,
     ):
         """
         Args:
@@ -134,12 +135,12 @@ class SegmentationFocalLoss(nn.Module, ClassNameMixin):
                 class weights.
             gamma (float): The focusing parameter that dictates the rate at which 
                 easy examples are down-weighted. A value of 0 removes focal modulation.
-            ignore_index (int | None): Specifies a target value that is ignored and does 
-                not contribute to the input gradient.
+            ignore_pixel_value (int | None): Ground-truth value to exclude from the
+                focal loss, e.g. 255 for unlabeled pixels. None keeps all pixels.
         """
         super().__init__()
         self.gamma = gamma
-        self.ignore_index = ignore_index
+        self.ignore_pixel_value = _validate_ignore_pixel_value(ignore_pixel_value)
         self.reduction = "mean"
 
         if isinstance(alpha, (float, int)):
@@ -154,7 +155,7 @@ class SegmentationFocalLoss(nn.Module, ClassNameMixin):
         if targets.ndim == logits.ndim and targets.shape[1] == 1:
             targets = targets.squeeze(1)
             
-        ce_ignore_index = self.ignore_index if self.ignore_index is not None else -100
+        ce_ignore_index = self.ignore_pixel_value if self.ignore_pixel_value is not None else -100
 
         # 1. Compute raw cross entropy without weights to extract true p_t
         raw_ce_loss = F.cross_entropy(
@@ -212,8 +213,8 @@ class DiceFocalLoss(nn.Module, ClassNameMixin):
         dice_type: Literal["standard", "generalized"] = "generalized",
         focal_alpha: Optional[Union[float, torch.Tensor]] = None,
         focal_gamma: float = 2.0,
-        include_background: bool = True,
-        ignore_index: Optional[int] = None,
+        score_classes: Optional[list[int]] = None,
+        ignore_pixel_value: Optional[int] = None,
     ):
         """
         Args:
@@ -229,10 +230,10 @@ class DiceFocalLoss(nn.Module, ClassNameMixin):
             focal_gamma (float): The focusing parameter that dictates the rate at which 
                 easy examples are down-weighted. A value of 0 is equivalent to 
                 standard Cross-Entropy.
-            include_background (bool): Whether to include the background class in 
-                the Dice Loss computation.
-            ignore_index (int | None): A target index to ignore for the Focal Loss gradient 
-                computation.
+            score_classes (list[int] | None): Unique class IDs for the Dice component.
+                None scores all output channels. The focal component uses all classes.
+            ignore_pixel_value (int | None): Ground-truth value to exclude from both
+                components, e.g. 255 for unlabeled pixels. None keeps all pixels.
         """
         super().__init__()
         
@@ -251,13 +252,13 @@ class DiceFocalLoss(nn.Module, ClassNameMixin):
 
         if dice_type == "standard":
             self.dice = DiceLoss(
-                include_background=include_background,
-                ignore_index=ignore_index
+                score_classes=score_classes,
+                ignore_pixel_value=ignore_pixel_value
             )
         elif dice_type == "generalized":
             self.dice = GeneralizedDiceLoss(
-                include_background=include_background,
-                ignore_index=ignore_index
+                score_classes=score_classes,
+                ignore_pixel_value=ignore_pixel_value
             )
         else:
             _LOGGER.error(f"Unsupported dice_type: {dice_type}.")
@@ -266,7 +267,7 @@ class DiceFocalLoss(nn.Module, ClassNameMixin):
         self.focal = SegmentationFocalLoss(
             alpha=focal_alpha,
             gamma=focal_gamma,
-            ignore_index=ignore_index
+            ignore_pixel_value=ignore_pixel_value
         )
 
     def forward(self, logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:

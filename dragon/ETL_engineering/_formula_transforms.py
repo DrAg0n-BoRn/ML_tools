@@ -28,8 +28,8 @@ class MolecularFormulaTransformer:
         Initializes the transformer and pre-compiles the regex pattern.
 
         Args:
-            drop_empty_columns (bool): If True, prevents the creation of element
-                                       columns that would only contain 0.0 values.
+            drop_empty_columns (bool): If True, omit elements with no positive
+                                       quantity anywhere in the input column.
         """
         self.drop_empty_columns = drop_empty_columns
 
@@ -47,7 +47,7 @@ class MolecularFormulaTransformer:
             column: A Polars Series containing strings of molecular formulas.
 
         Returns:
-            A Polars DataFrame with columns for every chemical element.
+            A Polars DataFrame of Float64 quantities in periodic table order.
         """
         column_base_name = column.name
 
@@ -66,30 +66,17 @@ class MolecularFormulaTransformer:
         str_list = column.cast(pl.String, strict=False).to_list()
         parsed_dicts = [parse_formula(val) for val in str_list]
 
-        # Convert directly to DataFrame
-        df = pl.DataFrame(parsed_dicts)
+        # Declare every symbol so elements first encountered in later rows are retained.
+        schema = {symbol: pl.Float64 for symbol in CHEMICAL_ELEMENT_SYMBOLS}
+        df = pl.DataFrame(parsed_dicts, schema=schema)
+        final_df = df.select(pl.all().fill_null(0.0).name.prefix(f"{column_base_name}_"))
 
-        # Ensure necessary element columns are created, filling nulls with 0.0 floats
-        select_expressions = []
-        for symbol in CHEMICAL_ELEMENT_SYMBOLS:
-            col_name = f"{column_base_name}_{symbol}"
-            if symbol in df.columns:
-                # Element exists in the dataset
-                expr = pl.col(symbol).fill_null(0.0).cast(pl.Float64).alias(col_name)
-                select_expressions.append(expr)
-            elif not self.drop_empty_columns:
-                # Element does not exist, but we are enforcing wide format
-                expr = pl.repeat(0.0, column.len(), dtype=pl.Float64).alias(col_name)
-                select_expressions.append(expr)
-
-        final_df = df.select(select_expressions)
-
-        # Final pass to handle edge cases like explicit zeros (e.g., 'He0')
-        if self.drop_empty_columns and final_df.height > 0 and final_df.width > 0:
+        # Drop unused elements, including explicit zeros (e.g., 'He0') and empty inputs.
+        if self.drop_empty_columns:
             max_vals = final_df.max().row(0)
             cols_to_drop = [
                 col for col, max_val in zip(final_df.columns, max_vals)
-                if max_val == 0.0
+                if max_val is None or max_val == 0.0
             ]
             if cols_to_drop:
                 final_df = final_df.drop(cols_to_drop)

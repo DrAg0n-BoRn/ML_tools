@@ -21,16 +21,16 @@ from ._parquet_save_load import (
 
 from ._utility_tools import (
     merge_dataframes_horizontal,
-    merge_dataframes_vertical,
-    distribute_dataset_by_target,
-    train_dataset_orchestrator,
-    train_dataset_yielder
+    merge_dataframes_vertical
 )
 
-from ._translate import (
-    translate_dataframe_columns,
-    create_translation_template,
-    audit_column_translation
+from ._dataset_io import (
+    distribute_dataset_by_target,
+    train_dataset_orchestrator
+)
+
+from .._dataset_preparation import (
+    train_dataset_yielder
 )
 
 from ._compare_lists import (
@@ -53,10 +53,6 @@ __all__ = [
     "save_dataframe_with_schema",
     "merge_dataframes_horizontal",
     "merge_dataframes_vertical",
-    # translation functions
-    "translate_dataframe_columns",
-    "create_translation_template",
-    "audit_column_translation",
     # dataset distribution
     "distribute_dataset_by_target",
     "train_dataset_orchestrator",

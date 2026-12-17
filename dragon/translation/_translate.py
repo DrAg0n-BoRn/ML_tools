@@ -6,8 +6,7 @@ from typing import Union, Literal
 
 from ..path_manager import make_fullpath
 from .._core import get_logger
-
-from ._utility_save_load import load_dataframe_header
+from ..utilities import load_dataframe_header
 
 
 _LOGGER = get_logger("Translation Tools")

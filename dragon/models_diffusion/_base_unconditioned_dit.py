@@ -120,11 +120,11 @@ class _BaseDragonDiT(_ArchitectureHandlerMixin, ABC):
             - Model architecture JSON
             - Model weights .pth
         """
-        if not artifact_finder.model_architecture_path:
-            _LOGGER.error(f"Model architecture file not found at expected path.")
+        if artifact_finder._model_architecture_path is None:
+            _LOGGER.error("Model architecture file not found.")
             raise FileNotFoundError()
-        if not artifact_finder.weights_path:
-            _LOGGER.error(f"Model weights file not found at expected path.")
+        if artifact_finder._weights_path is None:
+            _LOGGER.error("Expected exactly one model weights file.")
             raise FileNotFoundError()
         
         model: '_BaseDragonDiT' = cls.load_architecture(artifact_finder.model_architecture_path, verbose=False) # type: ignore

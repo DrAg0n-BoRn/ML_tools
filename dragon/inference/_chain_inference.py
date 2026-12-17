@@ -137,20 +137,21 @@ class DragonChainInference:
         Runs the chain on a single sample, returning PyTorch Tensors.
         
         Args:
-            features: 1D array/tensor.
+            features: A 1D feature vector or a 2D array or tensor with one row.
+                Use predict_batch() for multiple samples.
             
         Returns:
             Dict containing 0-dim tensors (scalars) for the predictions.
         """
-        # Ensure input is 2D batch of 1
-        if isinstance(features, np.ndarray):
-            if features.ndim == 1:
-                features = features.reshape(1, -1)
-        elif isinstance(features, torch.Tensor):
-            if features.ndim == 1:
-                features = features.unsqueeze(0)
-        
-        # Call batch prediction (returns Tensors)
+        if features.ndim == 1:
+            features = features.reshape(1, -1)
+
+        if features.ndim != 2 or features.shape[0] != 1:
+            message = ("Chain prediction requires exactly one sample. "
+                       "Use predict_batch() or predict_batch_numpy() for multiple samples.")
+            _LOGGER.error(message)
+            raise ValueError(message)
+
         batch_results = self.predict_batch(features)
 
         # Extract single sample (0-dim tensors)
@@ -170,7 +171,8 @@ class DragonChainInference:
         Runs the chain on a single sample, returning Python scalars or NumPy arrays.
         
         Args:
-            features: 1D array/tensor.
+            features: A 1D feature vector or a 2D array or tensor with one row.
+                Use predict_batch_numpy() for multiple samples.
             
         Returns:
             Dict containing standard Python types (float, int) or NumPy arrays.

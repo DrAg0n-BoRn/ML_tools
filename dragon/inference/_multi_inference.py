@@ -11,6 +11,8 @@ from ._dragon_inference import DragonInferenceHandler
 _LOGGER = get_logger("Multi Inference")
 
 
+# DEPRECATED: This module is deprecated and will be removed in future versions.
+
 __all__ = [
     "multi_inference_regression",
     "multi_inference_classification"
@@ -21,6 +23,8 @@ def multi_inference_regression(handlers: list[DragonInferenceHandler],
                                feature_vector: Union[np.ndarray, torch.Tensor], 
                                output: Literal["numpy","torch"]="numpy") -> dict[str,Any]:
     """
+    DEPRECATED: This function is deprecated and will be removed in future versions.
+    
     Performs regression inference using multiple models on a single feature vector.
 
     This function iterates through a list of DragonInferenceHandler objects,
@@ -100,6 +104,8 @@ def multi_inference_classification(
     output: Literal["numpy","torch"]="numpy"
     ) -> tuple[dict[str, Any], dict[str, Any]]:
     """
+    DEPRECATED: This function is deprecated and will be removed in future versions.
+    
     Performs classification inference on a single sample or a batch.
 
     This function iterates through a list of DragonInferenceHandler objects,

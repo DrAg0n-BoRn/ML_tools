@@ -40,7 +40,7 @@ def validate_schema_match(df: pd.DataFrame,
         _LOGGER.error(f"Validation failed. Missing required features: {missing_features}")
         return False
         
-    if allow_extra_cols:
+    if not allow_extra_cols:
         extra_features = [col for col in df.columns if col not in schema.feature_names]
         if extra_features:
             _LOGGER.error(f"Validation failed. Extra columns found: {extra_features}")

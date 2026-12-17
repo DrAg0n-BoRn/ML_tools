@@ -8,6 +8,21 @@ from .._core import get_logger
 _LOGGER = get_logger("Sequence Validation")
 
 
+def _validate_sequence_target_names(targets: list[str]) -> None:
+    """Validate target names before building the sequence model's output heads."""
+    if not targets:
+        message = "The 'targets' list cannot be empty."
+        _LOGGER.error(message)
+        raise ValueError(message)
+
+    for target in targets:
+        if "." in target:
+            suggestion = target.replace(".", "_")
+            message = f"Target '{target}' contains a dot. Use '{suggestion}' instead."
+            _LOGGER.error(message)
+            raise ValueError(message)
+
+
 def _validate_sequence_targets(outputs: Union[dict[str, torch.Tensor], torch.Tensor],
                                targets: Union[dict[str, torch.Tensor], torch.Tensor],
                                target_names: list[str], 

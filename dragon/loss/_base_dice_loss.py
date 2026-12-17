@@ -1,11 +1,14 @@
 from typing import Optional
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 
 from .._core import ClassNameMixin
 
-from ._z_helpers import _handle_ignore_index
+from ._z_helpers import (
+    _prepare_segmentation_inputs,
+    _validate_score_classes,
+    _validate_ignore_pixel_value
+)
 
 
 __all__ = [
@@ -16,34 +19,19 @@ __all__ = [
 class _BaseDiceLoss(nn.Module, ClassNameMixin):
     def __init__(
         self,
-        include_background: bool,
-        ignore_index: Optional[int] = None,
+        score_classes: Optional[list[int]] = None,
+        ignore_pixel_value: Optional[int] = None,
     ):
         super().__init__()
         self.smooth = 1e-6
-        self.include_background = include_background
-        self.ignore_index = ignore_index
+        self.score_classes = _validate_score_classes(score_classes)
+        self.ignore_pixel_value = _validate_ignore_pixel_value(ignore_pixel_value)
         self.reduction = "mean"
 
     def _prepare_inputs(self, logits: torch.Tensor, targets: torch.Tensor):
-        num_classes = logits.shape[1]
-        
-        if num_classes == 1:
-            probs = torch.sigmoid(logits)
-        else:
-            probs = F.softmax(logits, dim=1)
-
-        if targets.ndim == logits.ndim and targets.shape[1] == 1:
-            targets = targets.squeeze(1)
-
-        # Streamlined execution via private helper
-        probs, targets_one_hot = _handle_ignore_index(
-            probs, targets, self.ignore_index, num_classes
+        probs, targets_one_hot = _prepare_segmentation_inputs(
+            logits, targets, self.score_classes, self.ignore_pixel_value
         )
-        
-        if not self.include_background and num_classes > 1:
-            probs = probs[:, 1:]
-            targets_one_hot = targets_one_hot[:, 1:]
 
         spatial_dims = tuple(range(2, logits.ndim))
 

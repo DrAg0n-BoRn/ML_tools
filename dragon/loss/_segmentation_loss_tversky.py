@@ -1,11 +1,15 @@
 from typing import Optional
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 
 from .._core import get_logger, ClassNameMixin
 
-from ._z_helpers import _apply_reduction, _handle_ignore_index
+from ._z_helpers import (
+    _apply_reduction,
+    _prepare_segmentation_inputs,
+    _validate_score_classes,
+    _validate_ignore_pixel_value
+)
 
 
 _LOGGER = get_logger("Segmentation Loss")
@@ -32,17 +36,18 @@ class TverskyLoss(nn.Module, ClassNameMixin):
         self,
         alpha: float = 0.3,
         beta: float = 0.7,
-        include_background: bool = True,
-        ignore_index: Optional[int] = None,
+        score_classes: Optional[list[int]] = None,
+        ignore_pixel_value: Optional[int] = None,
     ):
         """
         Args:
             alpha (float): Weight of false positives. 
             beta (float): Weight of false negatives.
-            include_background (bool): If False, the loss is computed only for the 
-                foreground classes (assumes background is at channel index 0).
-            ignore_index (int | None): Specifies a target value that is ignored and does 
-                not contribute to the input gradient.
+            score_classes (list[int] | None): Unique class IDs to score. None scores all
+                output channels. Predictions on other classes' pixels can still count
+                as false positives for a selected class.
+            ignore_pixel_value (int | None): Ground-truth value to exclude from every
+                class, e.g. 255 for unlabeled pixels. None keeps all pixels.
         """
         super().__init__()
         
@@ -57,30 +62,14 @@ class TverskyLoss(nn.Module, ClassNameMixin):
         self.alpha = alpha
         self.beta = beta
         self.smooth = 1e-6
-        self.include_background = include_background
+        self.score_classes = _validate_score_classes(score_classes)
         self.reduction = "mean"
-        self.ignore_index = ignore_index
+        self.ignore_pixel_value = _validate_ignore_pixel_value(ignore_pixel_value)
 
     def forward(self, logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
-        num_classes = logits.shape[1]
-        
-        if num_classes == 1:
-            probs = torch.sigmoid(logits)
-        else:
-            probs = F.softmax(logits, dim=1)
-
-        # Squeeze channel dim if present, e.g., (B, 1, H, W) -> (B, H, W)
-        if targets.ndim == logits.ndim and targets.shape[1] == 1:
-            targets = targets.squeeze(1)
-
-        # Streamlined execution via private helper
-        probs, targets_one_hot = _handle_ignore_index(
-            probs, targets, self.ignore_index, num_classes
+        probs, targets_one_hot = _prepare_segmentation_inputs(
+            logits, targets, self.score_classes, self.ignore_pixel_value
         )
-
-        if not self.include_background and num_classes > 1:
-            probs = probs[:, 1:]
-            targets_one_hot = targets_one_hot[:, 1:]
 
         spatial_dims = tuple(range(2, logits.ndim))
         
@@ -112,18 +101,18 @@ class FocalTverskyLoss(nn.Module, ClassNameMixin):
         alpha: float = 0.3,
         beta: float = 0.7,
         gamma: float = 4.0 / 3.0,
-        include_background: bool = True,
-        ignore_index: Optional[int] = None,
+        score_classes: Optional[list[int]] = None,
+        ignore_pixel_value: Optional[int] = None,
     ):
         """
         Args:
             alpha (float): Weight of false positives.
             beta (float): Weight of false negatives.
             gamma (float): Focal parameter to down-weight easy examples. Rule of thumb: gamma > 1 focuses more on hard examples.
-            include_background (bool): If False, the loss is computed only for the 
-                foreground classes (assumes background is at channel index 0).
-            ignore_index (int | None): A target index to ignore for the loss gradient 
-                computation.
+            score_classes (list[int] | None): Unique class IDs to score before the
+                focal transformation. None scores all output channels.
+            ignore_pixel_value (int | None): Ground-truth value to exclude from every
+                class, e.g. 255 for unlabeled pixels. None keeps all pixels.
         """
         super().__init__()
         self.gamma = gamma
@@ -131,8 +120,8 @@ class FocalTverskyLoss(nn.Module, ClassNameMixin):
         self.tversky = TverskyLoss(
             alpha=alpha,
             beta=beta,
-            include_background=include_background,
-            ignore_index=ignore_index
+            score_classes=score_classes,
+            ignore_pixel_value=ignore_pixel_value
         )
         self.tversky.reduction = "none"  # Apply reduction after the focal transformation
 

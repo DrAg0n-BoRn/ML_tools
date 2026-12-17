@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Union, Any, Optional, Literal
 
 from .._core import get_logger
+from .._helpers._filenames import _validate_filename
 from ..path_manager import make_fullpath, sanitize_filename
 
 
@@ -73,8 +74,8 @@ class DragonSQL:
     Parameters
     ----------
     db_path : Union[str, Path]
-        The file path to the SQLite database. If the file does not exist,
-        it will be created upon connection.
+        The file path to the SQLite database. Only the optional .db extension
+        may contain a dot in the filename. Parent directories may contain dots.
 
     Example
     -------
@@ -93,14 +94,9 @@ class DragonSQL:
     """
     def __init__(self, db_path: Union[str, Path]):
         """Initializes the DragonSQL with the path to the database file."""
-        if isinstance(db_path, str):
-            if not db_path.endswith(".db"):
-                db_path = db_path + ".db"
-        elif isinstance(db_path, Path):
-            if db_path.suffix != ".db":
-                db_path = db_path.with_suffix(".db")
-        
-        self.db_path = make_fullpath(db_path, make=True, enforce="file")
+        path = Path(db_path)
+        _validate_filename(path.name, ".db")
+        self.db_path = make_fullpath(path.with_suffix(".db"), make=True, enforce="file")
         self.conn: Optional[_DragonSQLConnection] = None
         self.cursor: Optional[sqlite3.Cursor] = None
 

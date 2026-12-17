@@ -107,11 +107,11 @@ class _BaseAutoencoder(_ArchitectureBuilder, ABC):
             - Model weights .pth (Finalized-file)
             - (Optional but recommended) Scaler .pth with feature scaler.
         """
-        if not artifact_finder.model_architecture_path:
-            _LOGGER.error(f"Model architecture file not found at expected path.")
+        if artifact_finder._model_architecture_path is None:
+            _LOGGER.error("Model architecture file not found.")
             raise FileNotFoundError()
-        if not artifact_finder.weights_path:
-            _LOGGER.error(f"Model weights file not found at expected path.")
+        if artifact_finder._weights_path is None:
+            _LOGGER.error("Expected exactly one model weights file.")
             raise FileNotFoundError()
         
         model = cls.load_architecture(artifact_finder.model_architecture_path, verbose=False)
@@ -120,16 +120,13 @@ class _BaseAutoencoder(_ArchitectureBuilder, ABC):
         model.load_state_dict(finalized_file.model_state_dict)
         model.eval()
         
-        if artifact_finder.scaler_path is not None:
+        if artifact_finder._scaler_path is not None:
             scaler_dict = torch.load(artifact_finder.scaler_path, weights_only=False, map_location="cpu")
             if ScalerKeys.FEATURE_SCALER in scaler_dict:
                 model.scaler = DragonScaler.load(scaler_dict[ScalerKeys.FEATURE_SCALER], verbose=False) # type: ignore
             else:
                 if verbose >= 1:
                     _LOGGER.warning(f"'{ScalerKeys.FEATURE_SCALER}' key not found in the loaded scaler dictionary.")
-        else:
-            if verbose >= 1:
-                _LOGGER.warning(f"No scaler artifact found.")
         
         if verbose >= 2:
             base_msg = f"Model architecture and weights successfully loaded."

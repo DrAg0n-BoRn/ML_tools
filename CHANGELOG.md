@@ -8,6 +8,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Changed
 
+- utilities
+    - Separated per-target dataset preparation from CSV processing and DataFrame merges. Keep importing `distribute_dataset_by_target()`, `train_dataset_orchestrator()` and `train_dataset_yielder()` from `dragon.utilities`. The private `dragon.utilities._utility_tools` module now contains only the merge functions.
+    - Documented how the dataset helpers handle missing values. `distribute_dataset_by_target()` drops rows missing the current target, `train_dataset_orchestrator()` skips empty subsets, and `train_dataset_yielder()` retains every row.
+
+- translation, utilities
+    - Moved `translate_dataframe_columns()`, `create_translation_template()` and `audit_column_translation()` from `dragon.utilities` to `dragon.translation`. Update imports to the new module. Function signatures and mapping formats are unchanged.
+    - Pickled objects that reference functions in `dragon.utilities._translate` may fail to load. Recreate those references using `dragon.translation` before saving the objects again.
+
 - ETL_engineering, models
     - Split ETL transformers by input type and tabular model layers by function and model family. Public imports from `dragon.ETL_engineering` and `dragon.models` remain unchanged.
     - Removed the private modules `dragon.ETL_engineering._transforms` and `dragon.models._models_advanced_helpers`. Older pickled recipes and full models that reference these paths may fail to load. For affected models, save the architecture and weights separately using the original package version before upgrading.
@@ -24,6 +32,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 - NLP
     - Moved validation of saved `DragonNLP` configurations, feature schemas, and fitted components into a separate module.
 
+- SQL, serde, NLP, ensemble_training
+    - `DragonSQL` and the joblib writers, including `DragonNLP.save()` and ensemble `finalize()`, now reject dots in base names before creating files or directories. The optional `.db` and `.joblib` extensions and dots in parent directories remain valid. Errors suggest a valid name such as `sales_v2.db` or `run_v2.joblib`.
+
+- models_sequence
+    - `DragonSequenceLSTM` and `DragonSequenceTransformer` now reject dotted target names before building any layers. The error identifies the target and suggests a valid name, such as `a_b` for `a.b`.
+
+- vision_utilities
+    - `merge_masks_with_inferred_class()` now accepts tasks without a Background mask. All unannotated pixels retain the inferred class ID.
+    - `merge_masks()` and `merge_masks_with_inferred_class()` now raise `ValueError` before writing any masks if a label is missing from `class_map`. Labels must match keys exactly, including capitalization. A Background mask requires its own entry.
+
+- loss
+    - `DiceLoss`, `GeneralizedDiceLoss`, `DiceFocalLoss`, `TverskyLoss` and `FocalTverskyLoss` now accept `score_classes` in place of `include_background`. The default `None` scores all output channels. To reproduce `include_background=False` for a three-class model, use `score_classes=[1, 2]`.
+    - Renamed `ignore_index` to `ignore_pixel_value` in all six segmentation losses, including `SegmentationFocalLoss`. The default is `None`. Use `ignore_pixel_value=255` to exclude pixels labeled 255 from the loss and gradients.
+    - In `DiceFocalLoss`, `score_classes` selects the classes for Dice only. `ignore_pixel_value` applies to both components.
+
 - Packaging, documentation
     - Declared SciPy directly in the `ML`, `ensemble`, and `mice` extras. The README now lists `inference_diffusion` under the `ML` extra.
 
@@ -36,6 +59,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 - utilities
     - `merge_dataframes_horizontal()` handles unequal lengths when the longest DataFrame comes after the first. `train_dataset_orchestrator()` checks for filename collisions across directories before writing and skips empty target subsets.
+
+- translation
     - Blank translations leave column names unchanged. Duplicate output names and ambiguous reverse mappings now raise an error.
 
 - ETL_cleaning, outlier_detection
@@ -43,16 +68,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 - ETL_engineering
     - `MolecularFormulaTransformer` sums repeated symbols, so `CH3COOH` yields two carbon, four hydrogen, and two oxygen atoms. With `drop_empty_columns=False`, blank and empty batches retain their input row count.
+    - `MolecularFormulaTransformer` now uses an explicit `Float64` schema for all 118 elements. Elements first appearing after the first 100 rows previously disappeared or received a quantity of zero. With `drop_empty_columns=True`, recipes that specify output names may need additional names in periodic table order.
     - `AutoDummifier` distinguishes missing values from the literal category `"null"` in both `drop_first` modes.
     - Wildcard imports now include `binarize_single_text_column()`, `binarize_text_columns()`, and `binarize_merge_text_columns()`.
 
 - data_exploration, schema
     - Categorical encoding reserves a unique label for missing values. Feature and target encoders reject distinct values that produce the same string label. Explicit class orders must list each class exactly once.
     - `finalize_feature_schema()` requires unique, nonempty feature names and retains only mappings for selected features. Schema errors identify missing or overlapping columns. `extract_embedding_features()` preserves the row index when no embeddings are defined.
+    - `validate_schema_match()` now allows extra columns by default and rejects them when `allow_extra_cols=False`. Required features must still appear in schema order.
 
 - chain, models
     - Every model in `augment_dataset_with_predictions_multi()` now receives the original features. Both augmentation functions reject prediction names that would overwrite features, targets, or other predictions.
     - Tabular embedding layers report the feature name for invalid category codes. `DragonNodeModel` checks tree thresholds before prediction. Call `data_aware_initialization()` on the training split or load initialized weights.
+
+- inference
+    - `DragonChainInference.predict()` and `predict_numpy()` now reject batches before running the chain. Previously, they silently returned only the first row's predictions. Use `predict_batch()` or `predict_batch_numpy()` for multiple samples.
 
 - trainer, trainer_parallel, callbacks, ML_utilities
     - Both sequence trainers check for missing output heads and mismatched label widths before computing losses.
@@ -70,6 +100,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
     - Regression radar charts retain negative R² and explained variance scores and label undefined values. Distribution metrics require matching array shapes and finite, strictly positive variances.
     - Captum restores the model's original device and each submodule's training mode after attribution, including when attribution fails.
 
+- ML_utilities, models_diffusion
+    - `DragonArtifactFinder` and `find_model_artifacts_multi()` now exclude `scaler_*.pth` files from model weight candidates even when `load_scaler=False`.
+    - `from_artifact_finder()` now loads autoencoders and guided diffusion models without a scaler when scaling is disabled. All diffusion loaders raise `FileNotFoundError` if the architecture is missing or a single weights file cannot be identified.
+
 - models_diffusion, inference_diffusion
     - Guided and unguided generation require a positive integer step count. `DragonDiTGuidedGenerator.generate_multi()` excludes the endpoint for ascending and descending decimal ranges and rejects steps that cannot advance toward it.
 
@@ -78,6 +112,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 - vision_transformers, vision_utilities
     - Offline augmentation validates recipes and image encoders before processing and uses the TIFF encoder for `save_format="TIF"`. Augmentation and mask counting reject duplicate filename stems to prevent results from overwriting one another.
+    - `merge_masks()` and `merge_masks_with_inferred_class()` now apply masks in `class_map` insertion order, including Background. The last matching label at each pixel takes precedence regardless of file order or class ID.
+
+### Deprecated
+
+- inference
+    - `multi_inference_regression()` and `multi_inference_classification()` have been deprecated.
 
 
 ## [29.1.0] 2026-11-28

@@ -208,9 +208,11 @@ class _BaseDragonDiTGuided(_ArchitectureHandlerMixin, ABC):
             - Model weights .pth
             - (Optional but recommended) Scaler .pth with target scaler.
         """
-        if not artifact_finder.model_architecture_path:
+        if artifact_finder._model_architecture_path is None:
+            _LOGGER.error("Model architecture file not found.")
             raise FileNotFoundError()
-        if not artifact_finder.weights_path:
+        if artifact_finder._weights_path is None:
+            _LOGGER.error("Expected exactly one model weights file.")
             raise FileNotFoundError()
         
         model: '_BaseDragonDiTGuided' = cls.load_architecture(artifact_finder.model_architecture_path, verbose=False) # type: ignore
@@ -220,16 +222,13 @@ class _BaseDragonDiTGuided(_ArchitectureHandlerMixin, ABC):
         model.load_state_dict(finalized_file.model_state_dict)
         model.eval()
         
-        if artifact_finder.scaler_path is not None:
+        if artifact_finder._scaler_path is not None:
             scaler_dict = torch.load(artifact_finder.scaler_path, weights_only=False, map_location="cpu")
             if ScalerKeys.TARGET_SCALER in scaler_dict:
                 model.target_scaler = DragonScaler.load(scaler_dict[ScalerKeys.TARGET_SCALER], verbose=False)
             else:
                 if verbose >= 1:
                     _LOGGER.warning(f"'{ScalerKeys.TARGET_SCALER}' key not found in the loaded scaler dictionary.")
-        else:
-            if verbose >= 1:
-                _LOGGER.warning(f"No scaler artifact found.")
         
         if verbose >= 2:
             base_msg = f"Model architecture and weights successfully loaded."

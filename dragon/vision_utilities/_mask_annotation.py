@@ -45,6 +45,33 @@ def _generate_color_palette() -> list[int]:
     return palette
 
 
+def _group_label_masks(input_files: list[Path],
+                       class_map: dict[str, int]) -> dict[str, dict[str, list[Path]]]:
+    """Validate each mask label against the class map before merging any tasks."""
+    grouped_tasks: dict[str, dict[str, list[Path]]] = defaultdict(lambda: defaultdict(list))
+    for file_path in input_files:
+        match = LABEL_STUDIO_PATTERN.match(file_path.name)
+        if match:
+            base_task, label_name = match.groups()
+            if label_name not in class_map:
+                message = f"Label '{label_name}' from '{file_path.name}' not found in class_map."
+                _LOGGER.error(message)
+                raise ValueError(message)
+            grouped_tasks[base_task][label_name].append(file_path)
+    return grouped_tasks
+
+
+def _apply_label_masks(merged_mask: np.ndarray,
+                       grouped_masks: dict[str, list[Path]],
+                       class_map: dict[str, int]) -> None:
+    """Apply labels in insertion order so later entries overwrite earlier ones at overlaps."""
+    for label_name, class_id in class_map.items():
+        for path in grouped_masks.get(label_name, []):
+            with Image.open(path) as image:
+                mask_array = np.array(image.convert("L"))
+            merged_mask[mask_array > 127] = class_id
+
+
 def merge_masks(input_dir: Union[Path, str], 
                 output_dir: Union[Path, str], 
                 class_map: dict[str, int]) -> None:
@@ -55,10 +82,13 @@ def merge_masks(input_dir: Union[Path, str],
     The function uses a regular expression to parse filenames in the format 
     `<base_task>-tag-<label_name>[-<optional_index>].png`. 
     
-    It processes each group of 
-    images belonging to the same base task, assigning pixel values based on the provided 
-    class_map. If a mask has multiple overlapping annotations, the last one processed 
-    will overwrite the previous pixels.
+    Unannotated pixels retain ID 0. Use the class name mapped to 0 in `class_map`
+    to identify those pixels. A Background mask is optional.
+
+    Masks are applied in the insertion order of `class_map`, including Background.
+    At each pixel, the last matching entry takes precedence, regardless of file
+    order or numeric class ID. With {"Background": 0, "Crack": 2, "Pore": 1},
+    a pixel marked as both Background and Pore receives class 1.
     
     Args:
         input_dir (Path | str): The directory containing the individual label mask PNG files 
@@ -68,9 +98,12 @@ def merge_masks(input_dir: Union[Path, str],
         class_map (dict[str, int]): A dictionary mapping the string label names 
             (parsed from the filenames) to their corresponding integer class IDs 
             (e.g., {"Background": 0, "Voids": 1}).
+
+    Raises:
+        ValueError: If any mask label, including Background, does not exactly
+            match a key in `class_map`. Label matching is case-sensitive.
     """
     input_path = make_fullpath(input_dir, make=False, enforce="directory")
-    output_path = make_fullpath(output_dir, make=True, enforce="directory")
     
     input_files = list(input_path.glob("*.png"))
     if not input_files:
@@ -79,29 +112,15 @@ def merge_masks(input_dir: Union[Path, str],
         
     _LOGGER.info(f"Found {len(input_files)} images in the input directory.")
     
-    grouped_tasks = defaultdict(lambda: defaultdict(list))
-    pattern = LABEL_STUDIO_PATTERN
-    
-    for file_path in input_files:
-        match = pattern.match(file_path.name)
-        if match:
-            grouped_tasks[match.group(1)][match.group(2)].append(file_path)
+    grouped_tasks = _group_label_masks(input_files, class_map)
+    output_path = make_fullpath(output_dir, make=True, enforce="directory")
     
     for base_task, grouped_masks in grouped_tasks.items():
         first_path = next(iter(grouped_masks.values()))[0]
         image_shape = Image.open(first_path).size[::-1] 
     
         merged_mask = np.zeros(image_shape, dtype=np.uint8)
-        
-        for label_name, paths in grouped_masks.items():
-            if label_name not in class_map:
-                _LOGGER.warning(f"Label '{label_name}' is not in the class_map. Skipping.")
-                continue
-                
-            class_id = class_map[label_name]
-            for path in paths:
-                mask_array = np.array(Image.open(path).convert("L"))
-                merged_mask[mask_array > 127] = class_id
+        _apply_label_masks(merged_mask, grouped_masks, class_map)
                 
         current_output_path = output_path / f"{base_task}.png"
         
@@ -125,10 +144,14 @@ def merge_masks_with_inferred_class(
     The function uses a regular expression to parse filenames in the format 
     `<base_task>-tag-<label_name>[-<optional_index>].png`. 
 
-    This function is designed for scenarios where the entire image should default to a 
-    specific class (the inferred class), except for areas explicitly marked as 'Background' or other specific labels.
-    It first fills the canvas with the inferred class ID, sets any areas defined in the 
-    'Background' mask to 0 (black), and then applies the remaining label masks on top.
+    The canvas starts with the inferred class ID. Masks are applied in the
+    insertion order of `class_map`, including Background. At each pixel, the
+    last matching entry takes precedence, regardless of file order or numeric
+    class ID. With {"Solid": 3, "Crack": 2, "Pore": 1, "Background": 0},
+    a pixel marked as both Background and Pore receives class 0.
+
+    The Background mask is optional. Without it, all unannotated pixels retain
+    the inferred class ID. If present, its ID and priority come from `class_map`.
 
     Args:
         input_dir (Path | str): The directory containing the individual label mask PNG files 
@@ -140,13 +163,17 @@ def merge_masks_with_inferred_class(
             (e.g., {"Background": 0, "Voids": 1}).
         inferred_class_name (str): The label name corresponding to the class that 
             should fill the initial canvas (must exist in the class_map).
+
+    Raises:
+        ValueError: If `inferred_class_name` or any mask label, including Background,
+            does not exactly match a key in `class_map`. Label matching is case-sensitive.
     """
-    if inferred_class_name not in class_map.keys():
-        _LOGGER.error(f"Inferred class name '{inferred_class_name}' not found in class_map.")
-        raise ValueError()
+    if inferred_class_name not in class_map:
+        message = f"Inferred class name '{inferred_class_name}' not found in class_map."
+        _LOGGER.error(message)
+        raise ValueError(message)
     
     input_path = make_fullpath(input_dir, make=False, enforce="directory")
-    output_path = make_fullpath(output_dir, make=True, enforce="directory")
     
     input_files = list(input_path.glob("*.png"))
     if not input_files:
@@ -155,41 +182,16 @@ def merge_masks_with_inferred_class(
         
     _LOGGER.info(f"Found {len(input_files)} images in the input directory.")
     
-    grouped_tasks = defaultdict(lambda: defaultdict(list))
-    pattern = LABEL_STUDIO_PATTERN
-    
-    for file_path in input_files:
-        match = pattern.match(file_path.name)
-        if match:
-            grouped_tasks[match.group(1)][match.group(2)].append(file_path)
-            
-    for base_task, grouped_masks in grouped_tasks.items():
-        bg_key = next((k for k in grouped_masks.keys() if k.lower() == "background"), None)
-        if not bg_key:
-            _LOGGER.error(f"No 'Background' label found for task '{base_task}'. A background mask is required to carve out the inferred class.")
-            raise ValueError()
+    grouped_tasks = _group_label_masks(input_files, class_map)
+    output_path = make_fullpath(output_dir, make=True, enforce="directory")
 
+    for base_task, grouped_masks in grouped_tasks.items():
         first_path = next(iter(grouped_masks.values()))[0]
         image_shape = Image.open(first_path).size[::-1]
         
         inferred_class_id = class_map[inferred_class_name]
         merged_mask = np.full(image_shape, inferred_class_id, dtype=np.uint8)
-        
-        for path in grouped_masks[bg_key]:
-            mask_array = np.array(Image.open(path).convert("L"))
-            merged_mask[mask_array > 127] = 0
-            
-        for label_name, paths in grouped_masks.items():
-            if label_name == bg_key:
-                continue
-            if label_name not in class_map:
-                _LOGGER.warning(f"Label '{label_name}' not found in class_map. Skipping.")
-                continue
-                
-            class_id = class_map[label_name]
-            for path in paths:
-                mask_array = np.array(Image.open(path).convert("L"))
-                merged_mask[mask_array > 127] = class_id
+        _apply_label_masks(merged_mask, grouped_masks, class_map)
                 
         current_output_path = output_path / f"{base_task}.png"
         

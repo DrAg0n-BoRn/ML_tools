@@ -110,6 +110,7 @@ resampling
 schema
 serde
 SQL
+translation
 utilities
 VIF
 constants
@@ -144,6 +145,7 @@ resampling
 schema
 serde
 SQL
+translation
 utilities
 VIF
 constants
@@ -166,6 +168,7 @@ IO
 NLP
 path_manager
 serde
+translation
 utilities
 ```
 
@@ -205,6 +208,7 @@ MICE
 path_manager
 plot_fonts
 serde
+translation
 utilities
 VIF
 ```
@@ -291,4 +295,9 @@ After installation, import modules like this:
 ```python
 from dragon.serde import serialize_object, deserialize_object
 from dragon.IO import custom_logger
+from dragon.translation import (
+    translate_dataframe_columns,
+    create_translation_template,
+    audit_column_translation
+)
 ```

@@ -12,6 +12,7 @@ from ..serde import serialize_object_filename, deserialize_object
 
 from ..IO import save_json, save_list_strings
 from .._core import get_logger
+from .._helpers._filenames import _validate_filename
 
 from ._state_validation import validate_saved_state
 
@@ -636,14 +637,12 @@ class DragonNLP:
         """
         Save fitted artifacts and schema, plus an informational JSON sidecar.
 
+        Use a filename without dots, apart from the optional .joblib extension.
         The encoder weights are not included. Use the same model identifier or
         stable local model directory when reinitializing after loading.
         """
+        _validate_filename(filename, ".joblib")
         state = self._require_fitted()
-        
-        if not isinstance(filename, str) or not filename.removesuffix(".joblib"):
-            _LOGGER.error("filename must be a nonempty string.")
-            raise ValueError()
         
         serialize_object_filename(
             obj=state, 

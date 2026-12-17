@@ -7,6 +7,7 @@ from ..schema import FeatureSchema
 from ..models._base_save_load import _ArchitectureBuilder
 
 from .._core import get_logger
+from .._torch_helpers import _validate_sequence_target_names
 from ..keys._keys import MLTaskKeys, SchemaKeys
 
 
@@ -108,7 +109,7 @@ class DragonSequenceTransformer(_ArchitectureBuilder):
         Args:
             schema (FeatureSchema): The definitive schema containing feature names, data types, 
                 and categorical cardinality configurations.
-            targets (list[str]): A list of column names indicating the target variables to predict.
+            targets (list[str]): Target column names to predict. Names cannot contain dots.
             prediction_mode (str): Determines the temporal structure of the outputs.
                 - 'autoregressive': Includes target variables in the input sequence for rolling predictions.
                 - 'exogenous': Excludes target variables from the input sequence, relying solely on exogenous features.
@@ -134,9 +135,7 @@ class DragonSequenceTransformer(_ArchitectureBuilder):
             _LOGGER.error(f"Unrecognized prediction mode: '{prediction_mode}'.")
             raise ValueError()
             
-        if not targets:
-            _LOGGER.error("The 'targets' list cannot be empty.")
-            raise ValueError()
+        _validate_sequence_target_names(targets)
 
         # --- 2. Save configuration for _ArchitectureBuilder ---
         self.model_hparams = {

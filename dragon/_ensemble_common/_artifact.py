@@ -6,8 +6,10 @@ import numpy as np
 import pandas as pd
 
 from .._core import get_logger
+from .._helpers._filenames import _validate_filename
 from ..schema import FeatureSchema
-from ..serde import deserialize_object, serialize_object
+from ..serde import deserialize_object
+from ..serde._serde import _write_joblib
 from ._features import Backend, CategoricalInput, Task, validate_schema
 
 
@@ -95,8 +97,9 @@ def save_finalizedfile(path: str | Path, *, model: Any, backend: Backend, task: 
                        schema: FeatureSchema, target: str, classes: tuple[Any, ...] | None,
                        categorical_input: CategoricalInput = "raw") -> Path:
     """Publishes the fitted estimator and its prediction metadata together in one joblib file."""
-    from .._helpers import atomic_output
-
+    destination = Path(path).expanduser()
+    _validate_filename(destination.name, ".joblib")
+    destination = destination.resolve()
     payload = {
         "format": _FORMAT,
         "version": _VERSION,
@@ -109,9 +112,7 @@ def save_finalizedfile(path: str | Path, *, model: Any, backend: Backend, task: 
         "categorical_input": categorical_input,
     }
     _parse_artifact(payload)
-    destination = Path(path).expanduser().resolve()
-    with atomic_output(destination, overwrite=True, suffix=".joblib") as temporary:
-        serialize_object(payload, temporary, verbose=False, raise_on_error=True)
+    _write_joblib(payload, destination, verbose=False, raise_on_error=True)
     return destination
 
 

@@ -6,6 +6,7 @@ from pathlib import Path
 from ..path_manager import make_fullpath, sanitize_filename
 from .._core import get_logger
 from .._helpers import atomic_output
+from .._helpers._filenames import _validate_filename
 
 
 _LOGGER = get_logger("SERDE")
@@ -29,16 +30,16 @@ def serialize_object_filename(obj: Any, save_dir: Union[str,Path], filename: str
     Parameters:
         obj (Any) : The Python object to serialize.
         save_dir (str | Path) : Directory path where the serialized object will be saved.
-        filename (str) : Name for the output file, extension will be appended if needed.
+        filename (str) : Base name without dots, optionally followed by '.joblib'.
+        raise_on_error (bool) : If True, re-raises write errors. Invalid names always raise ValueError.
     """
+    _validate_filename(filename, ".joblib")
     if obj is None:
         _LOGGER.warning(f"Attempted to serialize a None object. Skipping save for '{filename}'.")
         return
     
     try:
-        save_path = make_fullpath(save_dir, make=True, enforce="directory")
-        sanitized_name = sanitize_filename(filename)
-        full_path = save_path / sanitized_name
+        full_path = Path(save_dir) / sanitize_filename(filename)
     except (IOError, OSError, TypeError) as e:
         _LOGGER.error(f"Failed to construct save path from dir='{save_dir}' and filename='{filename}'. Error: {e}")
         if raise_on_error:
@@ -60,23 +61,24 @@ def serialize_object(obj: Any, file_path: Path, verbose: bool = True, raise_on_e
 
     Parameters:
         obj (Any) : The Python object to serialize.
-        file_path (Path) : The full file path to save the object to.
-                           '.joblib' extension will be appended if missing.
-        raise_on_error (bool) : If True, raises exceptions on failure.
+        file_path (Path) : The full file path. Only the optional '.joblib' extension
+                           may contain a dot in the filename. Parent directories may contain dots.
+        raise_on_error (bool) : If True, re-raises write errors. Invalid names always raise ValueError.
     """
+    file_path = Path(file_path)
+    _validate_filename(file_path.name, ".joblib")
     if obj is None:
         _LOGGER.warning(f"Attempted to serialize a None object. Skipping save for '{file_path}'.")
         return
     
+    _write_joblib(obj, file_path.with_suffix(".joblib"), verbose=verbose, raise_on_error=raise_on_error)
+
+
+def _write_joblib(obj: Any, file_path: Path, *, verbose: bool, raise_on_error: bool) -> None:
+    """Write to a validated destination without applying filename rules to the temporary file."""
     try:
-        # Ensure the extension is correct
-        file_path = file_path.with_suffix('.joblib')
-
-        # Ensure the parent directory exists
-        _save_dir = make_fullpath(file_path.parent, make=True, enforce="directory")
-
-        # Dump the object
-        with atomic_output(file_path, overwrite=True) as temporary:
+        make_fullpath(file_path.parent, make=True, enforce="directory")
+        with atomic_output(file_path, overwrite=True, suffix=".joblib") as temporary:
             joblib.dump(obj, temporary)
 
     except (IOError, OSError, TypeError, TerminatedWorkerError) as e:

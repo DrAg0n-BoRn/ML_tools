@@ -235,8 +235,9 @@ def _find_model_artifacts(target_directory: Union[str,Path], load_scaler: bool, 
     else:
         potential_weights = []
         for pth_filename, pth_path in model_pth_dict.items():
-            if load_scaler and pth_filename.lower().startswith(DatasetKeys.SCALER_PREFIX):
-                scaler_path = pth_path
+            if pth_filename.lower().startswith(DatasetKeys.SCALER_PREFIX):
+                if load_scaler:
+                    scaler_path = pth_path
             else:
                 potential_weights.append(pth_path)
                 
