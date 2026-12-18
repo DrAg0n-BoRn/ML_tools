@@ -4,6 +4,8 @@ from ..inference import DragonInferenceHandler
 from ..keys._keys import MLTaskKeys, ChainKeys
 from .._core import get_logger
 
+from ._chaining_tools import _validate_prediction_names
+
 
 _LOGGER = get_logger("Schema Updater")
 
@@ -19,23 +21,32 @@ def derive_next_step_schema(
     verbose: bool = True
 ) -> FeatureSchema:
     """
-    Creates the FeatureSchema for the NEXT step in the chain by appending the current handler's predictions as new features.
-    
+    Appends prediction features to the schema for the next step in the chain.
+
+    Each `pred_<target_id>` name must be unique and absent from the current
+    schema. Classification predictions are categorical and regression
+    predictions are continuous.
+
     Args:
-        current_schema (FeatureSchema): The current FeatureSchema.
-        handler (DragonInferenceHandler): The inference handler of the model trained using the current schema.
-    
+        current_schema (FeatureSchema): The features and metadata to retain.
+        handler (DragonInferenceHandler): The model providing the new predictions.
+        verbose (bool): If True, log the resulting feature counts.
+
     Returns:
-        FeatureSchema: An updated schema including new predicted features.
+        FeatureSchema: A new schema with predictions appended in target ID order.
+
+    Raises:
+        ValueError: If target IDs are unset, a prediction name repeats or conflicts
+            with an existing feature, or a multiclass handler has no class map.
     """
     # 1. Determine New Column Names
-    # Match logic from _chaining_tools.py
     if handler.target_ids is None:
         _LOGGER.error("Handler target_ids is None; cannot derive schema.")
         raise ValueError()
         
     new_cols = [f"{ChainKeys.CHAIN_PREDICTION_PREFIX}{tid}" for tid in handler.target_ids]
-    
+    _validate_prediction_names(current_schema.feature_names, new_cols)
+
     # 2. Base Lists (Convert tuples to lists for mutation)
     new_feature_names = list(current_schema.feature_names) + new_cols
     new_cont_names = list(current_schema.continuous_feature_names)

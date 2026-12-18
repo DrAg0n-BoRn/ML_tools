@@ -10,6 +10,7 @@ import seaborn as sns
 from itertools import cycle
 
 from ..schema import FeatureSchema
+from ..schema._schema_validation import _resolve_schema_columns
 from ..ML_finalize_handler import FinalizedFileHandler
 from ..inference._base_inference import _CoreInferenceHandler, _ScalerMixin, _numpy_to_float_tensor
 
@@ -284,37 +285,61 @@ class _BaseSequenceInferenceHandler(_CoreInferenceHandler, _ScalerMixin, ABC):
         """
         Converts numerical predictions into a pandas DataFrame and remaps categorical 
         integer indices back to their original string labels.
-        
+
+        Every model target must appear exactly once. Input columns may appear
+        in any order. Extra columns are dropped with a warning.
+
         Args:
-            predictions: The output from predict(), predict_numpy(), predict_batch(), predict_batch_numpy(), or forecast().
-        
+            predictions: The output from predict(), predict_numpy(), predict_batch(),
+                predict_batch_numpy() or forecast().
+
         Returns:
-            pd.DataFrame: A formatted DataFrame with strings for categorical targets and floats for continuous targets.
+            pd.DataFrame: Scalar predictions produce one row. Batched sequences
+                retain one sequence per target per row. DataFrame inputs retain
+                their original index.
+
+        Raises:
+            TypeError: If predictions is neither a dictionary nor a pandas DataFrame.
+            ValueError: If a target is missing or column names are duplicated.
         """
+        if not isinstance(predictions, (dict, pd.DataFrame)):
+            message = "Input must be a dictionary of Tensors/NumPy arrays or a pandas DataFrame."
+            _LOGGER.error(message)
+            raise TypeError(message)
+
+        columns = predictions.columns.to_list() if isinstance(predictions, pd.DataFrame) else list(predictions)
+        result = _resolve_schema_columns(columns, self.target_names, order="any")
+        if not result.ordered_cols:
+            message = "The model must define at least one target and all target names must be nonempty strings."
+            _LOGGER.error(message)
+            raise ValueError(message)
+
+        if result.missing_cols:
+            message = f"Missing required prediction targets: {result.missing_cols}"
+            _LOGGER.error(message)
+            raise ValueError(message)
+
+        if result.duplicate_cols:
+            message = f"Duplicate prediction column names: {result.duplicate_cols}"
+            _LOGGER.error(message)
+            raise ValueError(message)
+
+        if result.unexpected_cols:
+            _LOGGER.warning(f"Dropping unexpected prediction columns: {result.unexpected_cols}")
+
         if isinstance(predictions, pd.DataFrame):
-            df = predictions.copy()
-        elif isinstance(predictions, dict):
-            df_dict = {}
-            for key, val in predictions.items():
-                if isinstance(val, torch.Tensor):
-                    val = val.cpu().numpy()
-                
-                if val.ndim > 1:
-                     val = list(val) 
-                
-                df_dict[key] = val
-            df = pd.DataFrame(df_dict)
+            df = predictions[result.ordered_cols].copy()
         else:
-            _LOGGER.error("Input must be a dictionary of Tensors/NumPy arrays or a pandas DataFrame.")
-            raise TypeError()
-        
-        missing_targets = [t for t in self.target_names if t not in df.columns]
-        if missing_targets:
-            _LOGGER.warning(f"The following target(s) are missing from the predictions and will be skipped: {missing_targets}")
-            
-        unknown_cols = [col for col in df.columns if col not in self.target_names]
-        if unknown_cols:
-            _LOGGER.warning(f"The following columns in the predictions are not recognized as targets and will be ignored: {unknown_cols}")
+            df_dict = {}
+            for target in result.ordered_cols:
+                values = predictions[target]
+                if isinstance(values, torch.Tensor):
+                    values = values.detach().cpu().numpy()
+
+                # A single sequence-to-value prediction is a scalar for each target.
+                values = np.atleast_1d(values)
+                df_dict[target] = list(values) if values.ndim > 1 else values
+            df = pd.DataFrame(df_dict)
 
         # remap categorical targets
         if self.schema.categorical_mappings:
@@ -334,6 +359,56 @@ class _BaseSequenceInferenceHandler(_CoreInferenceHandler, _ScalerMixin, ABC):
                     df[target] = df[target].apply(remap_value)
                     
         return df
+
+    def _prepare_future_exogenous(self, future_exogenous: pd.DataFrame, n_steps: int) -> torch.Tensor:
+        """
+        Validates and scales the first n_steps rows of known future inputs.
+
+        All exogenous features are required in any order. Column names must be
+        unique, including those of ignored columns. The returned tensor follows
+        schema order and has its own storage on the model device.
+        """
+        if not isinstance(future_exogenous, pd.DataFrame):
+            message = "'future_exogenous' must be a pandas DataFrame to ensure safe column alignment."
+            _LOGGER.error(message)
+            raise TypeError(message)
+
+        if len(future_exogenous) < n_steps:
+            message = f"'future_exogenous' must have at least {n_steps} rows for a {n_steps}-step forecast."
+            _LOGGER.error(message)
+            raise ValueError(message)
+
+        result = _resolve_schema_columns(future_exogenous.columns.to_list(), self._exog_names, order="any")
+        if not result.ordered_cols:
+            message = "The schema must define at least one exogenous feature and all exogenous names must be nonempty strings."
+            _LOGGER.error(message)
+            raise ValueError(message)
+
+        if result.missing_cols:
+            message = f"'future_exogenous' is missing required exogenous columns: {result.missing_cols}"
+            _LOGGER.error(message)
+            raise ValueError(message)
+
+        if result.duplicate_cols:
+            message = f"Duplicate column names in 'future_exogenous' or the exogenous schema: {result.duplicate_cols}"
+            _LOGGER.error(message)
+            raise ValueError(message)
+
+        exog_np = future_exogenous.iloc[:n_steps][result.ordered_cols].to_numpy()
+        # Scaling writes in place, so keep the caller's DataFrame independent.
+        scaled_exog_tensor = _numpy_to_float_tensor(exog_np, copy=True).to(self.device)
+
+        # The scaler stores statistics by position in the full training schema.
+        scaler = self.feature_scaler
+        if scaler and scaler.continuous_feature_indices and scaler.mean_ is not None and scaler.std_ is not None:
+            for i, abs_idx in enumerate(self._exog_indices):
+                if abs_idx in scaler.continuous_feature_indices:
+                    stat_idx = scaler.continuous_feature_indices.index(abs_idx)
+                    mean = scaler.mean_[stat_idx].to(self.device)
+                    std = scaler.std_[stat_idx].to(self.device)
+                    scaled_exog_tensor[:, i] = (scaled_exog_tensor[:, i] - mean) / (std + 1e-8)
+
+        return scaled_exog_tensor
 
     @abstractmethod
     def forecast(self, *args, **kwargs) -> pd.DataFrame:
@@ -358,9 +433,9 @@ class _BaseSequenceInferenceHandler(_CoreInferenceHandler, _ScalerMixin, ABC):
             n_steps (int): The number of future time steps to predict.
             save_dir (Union[str, Path]): The directory where the plot file will be saved.
                 Parent directories will be created automatically if they do not exist.
-            future_exogenous (pd.DataFrame | None): A pandas DataFrame containing 
-                unscaled future values for any exogenous features required by the model. 
-                Must contain at least `n_steps` rows.
+            future_exogenous (pd.DataFrame | None): At least n_steps chronological rows
+                of unscaled exogenous features with unique column names in any order.
+                Extra columns are ignored. Pass None for a model without exogenous features.
             filename (str, optional): The name of the output plot file. If the provided 
                 name does not end with the '.svg' extension, it will be automatically 
                 enforced.

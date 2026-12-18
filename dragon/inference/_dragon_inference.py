@@ -6,6 +6,7 @@ from typing import Union, Literal, Any, Optional
 
 from ..ML_finalize_handler import FinalizedFileHandler
 from ..schema import FeatureSchema
+from .._torch_helpers import _split_distribution_output
 
 from .._core import get_logger
 from ..keys._keys import PyTorchInferenceKeys, MLTaskKeys, PyTorchCheckpointKeys
@@ -139,13 +140,27 @@ class DragonInferenceHandler(_CoreInferenceHandler, _ClassificationMixin, _Scale
 
     def predict_batch(self, features: Union[np.ndarray, torch.Tensor]) -> dict[str, torch.Tensor]:
         """
-        Core batch prediction method.
+        Runs inference on a batch of samples without requiring target IDs.
+
+        Standard single-target regression requires model output of shape (N,)
+        or (N, 1). In distribution mode, the model must return a tensor of
+        shape (N, 2 * T) for N samples and T targets. The first T columns
+        contain means and the remaining T columns contain variance logits.
+        Single-target regression requires T = 1. For multitarget distribution
+        regression, T must match the number of target IDs when supplied.
+        Without IDs, the output must have a positive, even number of columns.
 
         Args:
             features (np.ndarray | torch.Tensor): A 2D array/tensor of input features.
 
         Returns:
-            Dict: A dictionary containing the raw output tensors from the model.
+            dict[str, torch.Tensor]: Task-specific outputs. In distribution mode,
+                predictions and variances each have shape (N,) for single-target
+                regression or (N, T) for multitarget regression.
+
+        Raises:
+            ValueError: If the input is not 2D or the model output for single-target
+                regression or distribution mode does not match the required shape.
         """
         if features.ndim != 2:
             _LOGGER.error("Input for batch prediction must be a 2D array or tensor.")
@@ -155,19 +170,20 @@ class DragonInferenceHandler(_CoreInferenceHandler, _ClassificationMixin, _Scale
 
         with torch.no_grad():
             output = self.model(input_tensor)
-            
+
             # ==========================================
             # DISTRIBUTION MODE LOGIC
             # ==========================================
             if self._distribution_mode:
-                mean, var_logits = torch.tensor_split(output, 2, dim=-1)
+                if self.task == MLTaskKeys.REGRESSION:
+                    num_targets = 1
+                else:
+                    num_targets = len(self.target_ids) if self.target_ids else None
+
+                mean, var_logits = _split_distribution_output(output, features.shape[0], num_targets)
                 var = torch.nn.functional.softplus(var_logits)
 
                 if self.target_scaler:
-                    original_mean_shape = mean.shape
-                    if mean.ndim == 1: mean = mean.reshape(-1, 1)
-                    if var.ndim == 1: var = var.reshape(-1, 1)
-
                     # 1. Un-scale Mean
                     mean = self.target_scaler.inverse_transform(mean)
                     
@@ -178,10 +194,6 @@ class DragonInferenceHandler(_CoreInferenceHandler, _ClassificationMixin, _Scale
                         var = var * scale_factor_sq
                     else:
                         _LOGGER.warning("Target scaler missing 'std_'. Variance un-scaling skipped.")
-
-                    if len(original_mean_shape) == 1:
-                        mean = mean.flatten()
-                        var = var.flatten()
 
                 # Formatting Distribution Output
                 if self.task == MLTaskKeys.REGRESSION:
@@ -199,6 +211,19 @@ class DragonInferenceHandler(_CoreInferenceHandler, _ClassificationMixin, _Scale
             # STANDARD MODE LOGIC
             # ==========================================
             else:
+                if self.task == MLTaskKeys.REGRESSION:
+                    if not isinstance(output, torch.Tensor):
+                        message = f"Single-target regression requires one output tensor, received {type(output).__name__}."
+                        _LOGGER.error(message)
+                        raise ValueError(message)
+
+                    batch_size = features.shape[0]
+                    if output.shape not in ((batch_size,), (batch_size, 1)):
+                        message = (f"Single-target regression requires one prediction per sample. "
+                                   f"Received output shape {tuple(output.shape)} for a batch of {batch_size}.")
+                        _LOGGER.error(message)
+                        raise ValueError(message)
+
                 # --- Target Scaling Logic (Inverse Transform) ---
                 # Only for regression tasks and if a target scaler exists
                 if self.target_scaler:
@@ -345,40 +370,85 @@ class DragonInferenceHandler(_CoreInferenceHandler, _ClassificationMixin, _Scale
     
     def quick_predict(self, features: Union[np.ndarray, torch.Tensor]) -> dict[str, Any]:
         """
-        Convenience wrapper to get the mapping {target_name: prediction} or {target_name: label}
-        
-        `target_ids` must be implemented.
+        Maps one sample's predictions or class labels to the declared target IDs.
+
+        Single-target tasks require exactly one ID. Multitarget regression and
+        multilabel classification require one ID per output. In distribution
+        mode, each target also produces a `<target_id>_variance` entry.
+
+        Args:
+            features (np.ndarray | torch.Tensor): A feature vector or a batch with one row.
+
+        Returns:
+            dict[str, Any]: Predictions or labels in target ID order, followed by
+                variances in the same order when distribution mode is enabled.
+
+        Raises:
+            AttributeError: If `target_ids` is None.
+            ValueError: If the input does not contain exactly one sample, the
+                target list is empty, IDs repeat, a variance key conflicts with
+                a target ID, or the prediction, label or variance count differs
+                from the target count.
         """
-        if self.target_ids is None:
-            _LOGGER.error(f"'target_ids' has not been implemented.")
-            raise AttributeError()
-        
-        if self.task == MLTaskKeys.REGRESSION:
-            res_dict = self.predict_numpy(features)
-            out = {self.target_ids[0]: res_dict[PyTorchInferenceKeys.PREDICTIONS]}
-            if self._distribution_mode and PyTorchInferenceKeys.VARIANCE in res_dict:
-                out[f"{self.target_ids[0]}_variance"] = res_dict[PyTorchInferenceKeys.VARIANCE]
-            return out
-        
-        elif self.task in [MLTaskKeys.BINARY_CLASSIFICATION, MLTaskKeys.MULTICLASS_CLASSIFICATION]:
-            result = self.predict_numpy(features)[PyTorchInferenceKeys.LABELS]
-            return {self.target_ids[0]: result}
-        
-        elif self.task == MLTaskKeys.MULTITARGET_REGRESSION:
-            res_dict = self.predict_numpy(features)
-            means = res_dict[PyTorchInferenceKeys.PREDICTIONS].flatten().tolist()
-            out = {key: value for key, value in zip(self.target_ids, means)}
-            
-            if self._distribution_mode and PyTorchInferenceKeys.VARIANCE in res_dict:
-                vars_ = res_dict[PyTorchInferenceKeys.VARIANCE].flatten().tolist()
-                for key, value in zip(self.target_ids, vars_):
-                    out[f"{key}_variance"] = value
-            return out
-        
-        elif self.task == MLTaskKeys.MULTILABEL_BINARY_CLASSIFICATION:
-            result = self.predict_numpy(features)[PyTorchInferenceKeys.LABELS].flatten().tolist()
-            return {key: value for key, value in zip(self.target_ids, result)}
-        
+        target_ids = self.target_ids
+        if target_ids is None:
+            message = "Set target_ids before calling quick_predict()."
+            _LOGGER.error(message)
+            raise AttributeError(message)
+
+        if not target_ids:
+            message = "At least one target ID is required for quick_predict()."
+            _LOGGER.error(message)
+            raise ValueError(message)
+
+        unique_ids = set(target_ids)
+        if len(unique_ids) != len(target_ids):
+            message = f"Duplicate target IDs in quick_predict(): {target_ids}"
+            _LOGGER.error(message)
+            raise ValueError(message)
+
+        single_target_tasks = (MLTaskKeys.REGRESSION, MLTaskKeys.BINARY_CLASSIFICATION,
+                               MLTaskKeys.MULTICLASS_CLASSIFICATION)
+        if self.task in single_target_tasks and len(target_ids) != 1:
+            message = f"Task '{self.task}' requires exactly one target ID, received {len(target_ids)}."
+            _LOGGER.error(message)
+            raise ValueError(message)
+
+        if self.task in (MLTaskKeys.REGRESSION, MLTaskKeys.MULTITARGET_REGRESSION):
+            output_names = {PyTorchInferenceKeys.PREDICTIONS: target_ids}
+        elif self.task in (MLTaskKeys.BINARY_CLASSIFICATION, MLTaskKeys.MULTICLASS_CLASSIFICATION,
+                           MLTaskKeys.MULTILABEL_BINARY_CLASSIFICATION):
+            output_names = {PyTorchInferenceKeys.LABELS: target_ids}
         else:
             _LOGGER.error(f"Unrecognized task '{self.task}'.")
             raise ValueError()
+
+        if self._distribution_mode:
+            variance_names = [f"{name}_variance" for name in target_ids]
+            conflicts = [name for name in variance_names if name in unique_ids]
+            if conflicts:
+                message = f"Generated variance keys conflict with target IDs: {conflicts}"
+                _LOGGER.error(message)
+                raise ValueError(message)
+            output_names[PyTorchInferenceKeys.VARIANCE] = variance_names
+
+        if features.ndim == 1:
+            features = features.reshape(1, -1)
+        if features.ndim != 2 or features.shape[0] != 1:
+            message = "quick_predict() requires exactly one sample. Use predict_batch() for multiple samples."
+            _LOGGER.error(message)
+            raise ValueError(message)
+
+        # Keep the full output until we have checked the number of values.
+        results = self.predict_batch(features)
+        out: dict[str, Any] = {}
+        for key, names in output_names.items():
+            values = results.get(key)
+            count = values.numel() if values is not None else 0
+            if values is None or count != len(names):
+                message = f"Expected one value per target ID for '{key}' (expected {len(names)}, received {count})."
+                _LOGGER.error(message)
+                raise ValueError(message)
+            out.update(zip(names, values.flatten().tolist(), strict=True))
+
+        return out

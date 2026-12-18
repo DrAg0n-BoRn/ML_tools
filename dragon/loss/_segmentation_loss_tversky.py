@@ -23,7 +23,9 @@ __all__ = [
 
 class TverskyLoss(nn.Module, ClassNameMixin):
     """
-    Computes the Tversky Loss for imbalanced multi-class image segmentation.
+    Computes the Tversky Loss for imbalanced binary and multiclass image segmentation.
+
+    Binary logits may have shape [N, H, W] or [N, 1, H, W] with masks of shape [N, H, W].
     
     Tversky Loss is a generalization of the Dice coefficient. It introduces two 
     parameters, alpha and beta, which control the magnitude of penalties for 
@@ -71,7 +73,7 @@ class TverskyLoss(nn.Module, ClassNameMixin):
             logits, targets, self.score_classes, self.ignore_pixel_value
         )
 
-        spatial_dims = tuple(range(2, logits.ndim))
+        spatial_dims = tuple(range(2, probs.ndim))
         
         true_positives = torch.sum(probs * targets_one_hot, dim=spatial_dims)
         false_positives = torch.sum(probs * (1.0 - targets_one_hot), dim=spatial_dims)
@@ -88,7 +90,9 @@ class TverskyLoss(nn.Module, ClassNameMixin):
 
 class FocalTverskyLoss(nn.Module, ClassNameMixin):
     """
-    Computes the Focal Tversky Loss for imbalanced multi-class image segmentation.
+    Computes the Focal Tversky Loss for imbalanced binary and multiclass image segmentation.
+
+    Binary logits may have shape [N, H, W] or [N, 1, H, W] with masks of shape [N, H, W].
     
     This combines the boundary-focusing properties of Focal Loss with the 
     asymmetric false-positive/false-negative weighting of Tversky Loss.

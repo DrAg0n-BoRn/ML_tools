@@ -9,6 +9,7 @@ import polars.selectors as cs
 
 from ..path_manager import make_fullpath
 from .._helpers import atomic_output
+from ..schema._schema_validation import _resolve_schema_columns
 
 from ._cells import _split_output_paths, split_excel_sheets, unmerge_excel_cells
 from ._common import (
@@ -332,25 +333,35 @@ class ExcelProcessor:
         raise_on_error: bool = False,
     ) -> ExcelValidationReport:
         """
-        Validate each selected sheet's header; strict also checks extras/order.
-        
+        Checks the selected worksheet headers without loading the data into DataFrames.
+
+        By default, every expected column must be present, in any position.
+        Strict validation requires exactly the expected columns in the given order.
+
         Args:
-            expected_columns: Iterable of expected column names.
-            sheet_name: Sheet selection criteria (zero-based index, name, or list).
-            strict: If True, also checks for extra columns and order.
-            raise_on_error: If True, raises an exception if any validation issues are found.
-            
+            expected_columns: Nonempty iterable of unique, nonempty column names.
+            sheet_name: Worksheet name, zero-based index, or a selection of sheets.
+                If None, check all available sheets in each workbook.
+            strict: If True, reject extra columns and incorrect column order.
+            raise_on_error: If True, raise after collecting all validation issues.
+
         Returns:
-            ExcelValidationReport: A report detailing the validation results for each sheet.
+            ExcelValidationReport: File and sheet counts, header mismatches and read
+                errors. Incorrect order is reported only when the column names match.
+
+        Raises:
+            ValueError: If expected_columns is invalid or raise_on_error is True
+                and the report contains issues.
         """
         expected = list(expected_columns)
         if (
             not expected
+            or any(not isinstance(c, str) or not c for c in expected)
             or len(expected) != len(set(expected))
-            or any(not isinstance(c, str) for c in expected)
         ):
-            LOGGER.error("expected_columns must be nonempty, unique strings.")
-            raise ValueError()
+            message = "expected_columns must be nonempty, unique strings."
+            LOGGER.error(message)
+            raise ValueError(message)
         
         report = ExcelValidationReport(files_checked=len(self.paths))
         
@@ -360,14 +371,18 @@ class ExcelProcessor:
                     for name in select_sheets(reader.sheet_names, sheet_name):
                         report.sheets_checked += 1
                         try:
-                            header = list(reader.header(name))
-                            missing = tuple(c for c in expected if c not in header)
-                            extra = tuple(c for c in header if c not in expected)
-                            order = not missing and not extra and header != expected
-                            if missing or (strict and (extra or order)):
-                                message = f"Missing: {list(missing)}; extra: {list(extra)}; incorrect order: {order}"
+                            result = _resolve_schema_columns(
+                                columns=reader.header(name),
+                                feature_names=expected,
+                                order="strict" if strict else "any"
+                            )
+                            missing = result.missing_cols
+                            extra = result.unexpected_cols
+                            incorrect_order = not missing and not extra and not result.order_matches
+                            if missing or (strict and (extra or incorrect_order)):
+                                message = f"Missing: {missing}; extra: {extra}; incorrect order: {incorrect_order}"
                                 report.issues.append(
-                                    ExcelValidationIssue(path, name, message, missing, extra, order)
+                                    ExcelValidationIssue(path, name, message, tuple(missing), tuple(extra), incorrect_order)
                                 )
                             else:
                                 report.valid_sheets += 1

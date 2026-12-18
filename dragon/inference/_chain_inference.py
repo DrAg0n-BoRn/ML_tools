@@ -21,16 +21,18 @@ class DragonChainInference:
     """
     Orchestrates a sequential chain of DragonInferenceHandlers.
     
-    The output of each handler in the chain is appended to the feature vector 
-    passed to the next handler. This allows for 'Chain of Regression' or 
-    'Classifier Chains' where subsequent models depend on the predictions 
-    of previous models.
+    Each handler's predictions are appended to the features passed to the
+    next handler. Target IDs must be unique within each handler and across
+    the entire chain because each ID identifies one prediction in the result.
     """
     def __init__(self, handlers: list[DragonInferenceHandler]):
         """
         Args:
-            handlers (List[DragonInferenceHandler]): An ordered list of inference handlers. 
-                The order matters: output of handlers[0] feeds into handlers[1], etc.
+            handlers (list[DragonInferenceHandler]): Inference handlers in execution order.
+
+        Raises:
+            ValueError: If the chain is empty or a target ID repeats within or across handlers.
+            AttributeError: If a handler's `target_ids` is None.
         """
         if not handlers:
             _LOGGER.error("Initialization failed: handlers list is empty.")
@@ -46,9 +48,9 @@ class DragonChainInference:
                 all_ids.extend(h.target_ids)
         self._all_target_ids = all_ids
 
-    def _validate_chain(self):
-        """Ensures all handlers have valid target_ids and warns about duplicates."""
-        seen_targets = set()
+    def _validate_chain(self) -> None:
+        """Require each handler to set target IDs and reject repeated IDs anywhere in the chain."""
+        seen_targets: set[str] = set()
         for i, h in enumerate(self.handlers):
             if h.target_ids is None:
                 _LOGGER.error(f"Handler at index {i} is missing 'target_ids'.")
@@ -56,24 +58,33 @@ class DragonChainInference:
             
             for tid in h.target_ids:
                 if tid in seen_targets:
-                    _LOGGER.warning(f"Duplicate target_id '{tid}' detected in chain at index {i}. Previous predictions for this target will be overwritten in the final output.")
+                    message = (f"Duplicate target ID '{tid}' in handler at index {i}. "
+                               "Target IDs must be unique within and across handlers.")
+                    _LOGGER.error(message)
+                    raise ValueError(message)
                 seen_targets.add(tid)
 
     @property
     def target_ids(self) -> list[str]:
-        """Returns a unified list of all target_ids in the chain order."""
+        """Returns the unique target IDs in chain order."""
         return self._all_target_ids
 
     def predict_batch(self, features: Union[np.ndarray, torch.Tensor]) -> dict[str, torch.Tensor]:
         """
         Runs the inference chain on a batch of features.
 
+        Each handler must return one prediction or label column per target ID,
+        in the declared order. The chain checks this before storing the results
+        or passing them to the next handler.
+
         Args:
-            features (np.ndarray | torch.Tensor): The initial input features (2D).
+            features (np.ndarray | torch.Tensor): A batch of samples (2D) or a single sample (1D).
 
         Returns:
-            dict[str, torch.Tensor]: A dictionary mapping every target_id in the chain 
-            to its predicted tensor.
+            dict[str, torch.Tensor]: One prediction tensor per target ID in chain order.
+
+        Raises:
+            ValueError: If a handler's output does not contain one column per target ID.
         """
         # We perform operations on CPU or let the handlers manage device transfer internally.
         # To maintain the "growing tensor", we keep current_features as the object to pass.
@@ -101,17 +112,21 @@ class DragonChainInference:
             else:
                 step_output = output_dict[PyTorchInferenceKeys.PREDICTIONS]
             
-            # 3. Store results mapped to target_ids
-            # Ensure step_output is 2D (N, Targets) for zipping, even if it's (N,)
+            # 3. Match each output column to its target ID.
             if step_output.ndim == 1:
                 step_output_reshaped = step_output.unsqueeze(1)
             else:
                 step_output_reshaped = step_output
 
-            if handler.target_ids:
-                for idx, target_name in enumerate(handler.target_ids):
-                    # We store the 1D slice (N,) for the dictionary
-                    results[target_name] = step_output_reshaped[:, idx]
+            target_ids = handler.target_ids or []
+            if step_output_reshaped.ndim != 2 or step_output_reshaped.shape[1] != len(target_ids):
+                message = (f"Handler at index {i} returned output shape {tuple(step_output_reshaped.shape)} "
+                           f"for {len(target_ids)} target IDs. Expected one output column per target ID.")
+                _LOGGER.error(message)
+                raise ValueError(message)
+
+            for idx, target_name in enumerate(target_ids):
+                results[target_name] = step_output_reshaped[:, idx]
 
             # 4. Augment features for the next step (if there is a next step)
             if i < len(self.handlers) - 1:

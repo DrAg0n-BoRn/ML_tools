@@ -11,6 +11,7 @@ from ..configuration import FormatRegressionMetrics, FormatMultiTargetRegression
 from ..scaler import DragonScaler
 from ..evaluation import regression_metrics, multi_target_regression_metrics, distribution_metrics, multi_target_distribution_metrics
 from ..evaluation_captum import captum_feature_importance
+from .._torch_helpers import _distribution_target_count, _split_distribution_output
 
 from ..keys._keys import PyTorchLogKeys, MLTaskKeys, DragonTrainerKeys, ScalerKeys, DatasetKeys
 from .._core import get_logger
@@ -30,8 +31,11 @@ class DragonDistributionTrainer(_BaseDragonTrainer):
     """
     Trainer for probabilistic distribution prediction tasks using PyTorch models.
     
-    The model is expected to output a concatenated tensor of shape (batch_size, 2 * num_targets), where the first half represents the mean and the second half represents the variance logits.
-    
+    Each training, validation and evaluation batch supplies the target count T.
+    The model must return shape (N, 2 * T) with all means followed by all
+    variance logits. A mismatch raises ValueError before loss computation
+    or inverse scaling. No feature schema is needed for this check.
+
     Built-in Callbacks: `History`, `TqdmProgressBar`
     """
     _finalized_distribution_mode = True
@@ -56,8 +60,10 @@ class DragonDistributionTrainer(_BaseDragonTrainer):
             model (nn.Module): The PyTorch model to train. It must output a single concatenated tensor 
                 of shape (batch_size, 2 * num_targets). The first half of the outputs represents the 
                 mean, and the second half represents the variance logits.
-            train_dataset (Dataset): The training dataset.
-            validation_dataset (Dataset): The validation dataset.
+            train_dataset (Dataset): A PyTorch dataset yielding features and targets.
+                Batched targets must have shape (N,) or (N, 1) for regression
+                and (N, T) for multitarget regression, with T >= 1.
+            validation_dataset (Dataset): Validation data with the same target layout.
             save_dir (str | Path): The root directory where all training artifacts (checkpoints, metrics, plots) will be saved. Subdirectories will be automatically created.
             kind (str): Used to redirect to the correct process. Must be either 'regression' or 'multitarget regression'.
             optimizer (torch.optim.Optimizer): The optimizer.
@@ -123,9 +129,11 @@ class DragonDistributionTrainer(_BaseDragonTrainer):
         total_samples = 0
         
         for batch_idx, (features, target) in enumerate(self.train_loader): # type: ignore
+            batch_size = features.size(0)
+            num_targets = _distribution_target_count(target, batch_size, self.kind)
             batch_logs = {
                 PyTorchLogKeys.BATCH_INDEX: batch_idx, 
-                PyTorchLogKeys.BATCH_SIZE: features.size(0)
+                PyTorchLogKeys.BATCH_SIZE: batch_size
             }
             self._callbacks_hook('on_batch_begin', batch_idx, logs=batch_logs)
 
@@ -133,19 +141,12 @@ class DragonDistributionTrainer(_BaseDragonTrainer):
             self.optimizer.zero_grad()
             
             output = self.model(features)
-            
-            # --- Distribution Output Splitting ---
-            # Assume first half is mean, second half is variance logits
-            mean, var_logits = torch.tensor_split(output, 2, dim=-1)
-            
-            # Enforce positive variance
+            mean, var_logits = _split_distribution_output(output, batch_size, num_targets)
             var = torch.nn.functional.softplus(var_logits)
-            
-            # Reshape output to match target for single-target regression
-            if self.kind == MLTaskKeys.REGRESSION:
-                if mean.ndim == 2 and mean.shape[1] == 1 and target.ndim == 1:
-                    mean = mean.squeeze(1)
-                    var = var.squeeze(1)
+
+            if target.ndim == 1:
+                mean = mean.squeeze(1)
+                var = var.squeeze(1)
                     
             # GaussianNLLLoss takes (input, target, var) where input is the mean
             loss = self.criterion(mean, target, var)
@@ -154,7 +155,6 @@ class DragonDistributionTrainer(_BaseDragonTrainer):
             self.optimizer.step()
 
             batch_loss = loss.item()
-            batch_size = features.size(0)
             running_loss += batch_loss * batch_size
             total_samples += batch_size 
             
@@ -173,21 +173,20 @@ class DragonDistributionTrainer(_BaseDragonTrainer):
         
         with torch.no_grad():
             for features, target in self.validation_loader: # type: ignore
+                batch_size = features.size(0)
+                num_targets = _distribution_target_count(target, batch_size, self.kind)
                 features, target = features.to(self.device), target.to(self.device)
                 
                 output = self.model(features)
-                
-                # --- Distribution Output Splitting ---
-                mean, var_logits = torch.tensor_split(output, 2, dim=-1)
+                mean, var_logits = _split_distribution_output(output, batch_size, num_targets)
                 var = torch.nn.functional.softplus(var_logits)
-                
-                if self.kind == MLTaskKeys.REGRESSION:
-                    if mean.ndim == 2 and mean.shape[1] == 1 and target.ndim == 1:
-                        mean = mean.squeeze(1)
-                        var = var.squeeze(1)
+
+                if target.ndim == 1:
+                    mean = mean.squeeze(1)
+                    var = var.squeeze(1)
                 
                 loss = self.criterion(mean, target, var)
-                running_loss += loss.item() * features.size(0)
+                running_loss += loss.item() * batch_size
                 
         if not self.validation_loader.dataset: # type: ignore
             _LOGGER.warning("No samples processed in _validation_step. Returning 0 loss.")
@@ -211,13 +210,13 @@ class DragonDistributionTrainer(_BaseDragonTrainer):
         
         with torch.no_grad():
             for features, target in dataloader:
+                batch_size = features.size(0)
+                num_targets = _distribution_target_count(target, batch_size, self.kind)
                 features = features.to(self.device)
                 target = target.to(self.device)
                 
                 output = self.model(features)
-                
-                # Split and constrain variance
-                mean, var_logits = torch.tensor_split(output, 2, dim=-1)
+                mean, var_logits = _split_distribution_output(output, batch_size, num_targets)
                 var = torch.nn.functional.softplus(var_logits)
 
                 if target_scaler is not None and target_scaler.std_ is not None:
@@ -434,7 +433,8 @@ class DragonDistributionTrainer(_BaseDragonTrainer):
             features, targets = next(data_iter)
             return features, targets
 
-        input_data, _ = _get_samples(dataset_to_use, n_samples)
+        input_data, sample_targets = _get_samples(dataset_to_use, n_samples)
+        num_targets = _distribution_target_count(sample_targets, input_data.size(0), self.kind)
         
         # Get Feature Names
         if feature_names is None:
@@ -459,7 +459,7 @@ class DragonDistributionTrainer(_BaseDragonTrainer):
             def forward(self, x):
                 out = self.model(x)
                 # Split and return only the mean predictions
-                mean, _ = torch.tensor_split(out, 2, dim=-1)
+                mean, _ = _split_distribution_output(out, x.size(0), num_targets)
                 
                 # Squeeze to 1D if it's a single target to match standard Captum expectations
                 if mean.ndim == 2 and mean.shape[1] == 1:

@@ -5,6 +5,7 @@ from torch import nn
 from torch.utils.data import Dataset
 
 from ..configuration import DragonDDPConfig
+from .._torch_helpers import _distribution_target_count, _split_distribution_output
 
 from ..keys._keys import PyTorchLogKeys, MLTaskKeys, DDPKeys
 from .._core import get_logger
@@ -22,8 +23,11 @@ class DragonDistributionTrainerDDP(_BaseParallelTrainer):
     """
     Distributed Data Parallel (DDP) Trainer for probabilistic distribution prediction tasks.
     
-    Designed exclusively for distributed training; evaluation and finalization 
-    should be performed using the standard DragonDistributionTrainer.
+    Each process checks its local training and validation batches before
+    computing the loss. For T targets, the model must return T means followed
+    by T variance logits per sample. A mismatch raises ValueError.
+
+    Use DragonDistributionTrainer for evaluation and finalization.
     """
     def __init__(self, 
                  model: nn.Module, 
@@ -38,9 +42,11 @@ class DragonDistributionTrainerDDP(_BaseParallelTrainer):
         Initializes the DDP trainer for probabilistic distribution prediction tasks.
         
         Args:
-            model (nn.Module): The model to be trained.
-            train_dataset (Dataset): The training dataset.
-            validation_dataset (Dataset): The validation dataset.
+            model (nn.Module): A model returning a tensor of shape (N, 2 * T).
+            train_dataset (Dataset): A PyTorch dataset yielding features and targets.
+                Batched targets must have shape (N,) or (N, 1) for regression
+                and (N, T) for multitarget regression, with T >= 1.
+            validation_dataset (Dataset): Validation data with the same target layout.
             save_dir (Union[str, Path]): Directory to save checkpoints and logs.
             kind (Union[Literal["regression", "multitarget regression"], str]): The type of distribution prediction task.
             optimizer (torch.optim.Optimizer): The optimizer for training.
@@ -85,6 +91,7 @@ class DragonDistributionTrainerDDP(_BaseParallelTrainer):
         
         for batch_idx, (features, target) in enumerate(self.train_loader): # type: ignore
             batch_size = features.size(0)
+            num_targets = _distribution_target_count(target, batch_size, self.kind)
             
             batch_logs = {
                 PyTorchLogKeys.BATCH_INDEX: batch_idx, 
@@ -96,14 +103,12 @@ class DragonDistributionTrainerDDP(_BaseParallelTrainer):
             self.optimizer.zero_grad()
             
             output = self.model(features)
-            
-            mean, var_logits = torch.tensor_split(output, 2, dim=-1)
+            mean, var_logits = _split_distribution_output(output, batch_size, num_targets)
             var = torch.nn.functional.softplus(var_logits)
-            
-            if self.kind == MLTaskKeys.REGRESSION:
-                if mean.ndim == 2 and mean.shape[1] == 1 and target.ndim == 1:
-                    mean = mean.squeeze(1)
-                    var = var.squeeze(1)
+
+            if target.ndim == 1:
+                mean = mean.squeeze(1)
+                var = var.squeeze(1)
                     
             loss = self.criterion(mean, target, var) # type: ignore
             loss.backward()
@@ -140,18 +145,17 @@ class DragonDistributionTrainerDDP(_BaseParallelTrainer):
                     features = features[:allowed]
                     target = target[:allowed]
                     batch_size = allowed
-                
+
+                num_targets = _distribution_target_count(target, batch_size, self.kind)
                 features, target = features.to(self.device), target.to(self.device)
                 
                 output = self.model(features)
-                
-                mean, var_logits = torch.tensor_split(output, 2, dim=-1)
+                mean, var_logits = _split_distribution_output(output, batch_size, num_targets)
                 var = torch.nn.functional.softplus(var_logits)
-                
-                if self.kind == MLTaskKeys.REGRESSION:
-                    if mean.ndim == 2 and mean.shape[1] == 1 and target.ndim == 1:
-                        mean = mean.squeeze(1)
-                        var = var.squeeze(1)
+
+                if target.ndim == 1:
+                    mean = mean.squeeze(1)
+                    var = var.squeeze(1)
                 
                 loss = self.criterion(mean, target, var) # type: ignore
                 

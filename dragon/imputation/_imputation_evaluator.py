@@ -5,10 +5,12 @@ from pathlib import Path
 from scipy.stats import wasserstein_distance, ks_2samp
 
 from ..schema._feature_schema import FeatureSchema
+from ..schema._schema_validation import _resolve_schema_columns
 from ..utilities import load_dataframe, save_dataframe_filename
 from ..data_exploration import plot_value_distributions_multi, show_null_columns
 
 from .._core import get_logger
+from ..path_manager import make_fullpath
 
 
 _LOGGER = get_logger("Imputation Evaluator")
@@ -17,10 +19,28 @@ _LOGGER = get_logger("Imputation Evaluator")
 __all__ = ["DragonImputationEvaluator"]
 
 
+def _load_evaluation_frame(data: Union[pd.DataFrame, Path, str], name: str) -> pd.DataFrame:
+    """Copy a DataFrame or check the original CSV header before pandas renames duplicates."""
+    if isinstance(data, pd.DataFrame):
+        return data.copy()
+
+    path = make_fullpath(data, enforce="file")
+    header = pd.read_csv(path, header=None, nrows=1, dtype=str, na_filter=False).iloc[0]
+    duplicates = header[header.duplicated()].unique().tolist()
+    if duplicates:
+        message = f"Duplicate column names in {name} CSV header '{path.name}': {duplicates}"
+        _LOGGER.error(message)
+        raise ValueError(message)
+
+    frame, _ = load_dataframe(path, kind="pandas", verbose=False)
+    return frame
+
+
 class DragonImputationEvaluator:
     """
-    Evaluates the results of missing data imputation by comparing the original 
-    DataFrame against the imputed DataFrame.
+    Compares original and imputed values using the original column order.
+    Both inputs must have the same unique columns and identical row indices
+    in the same order. The evaluator never reorders rows.
     """
     def __init__(
         self,
@@ -29,47 +49,58 @@ class DragonImputationEvaluator:
         categorical_schema: Union[FeatureSchema, list[int], list[str], None] = None
     ):
         """
-        Initializes the DragonImputationEvaluator with the original and imputed DataFrames.
-        
-        Validates that the datasets have identical shapes, columns, and row indices in the same order. It also parses 
-        the provided categorical_schema to distinguish between continuous and categorical features, 
-        and identifies which columns had missing values that were subsequently imputed.
-        
+        Aligns the imputed columns and identifies missing values in the original data.
+        Both CSV headers are checked for duplicates before pandas can rename them.
+        CSV rows are compared by position, so the files must have the same row order.
+
         Args:
-            df_original (Union[pd.DataFrame, Path, str]): The original DataFrame with missing values.
-            df_imputed (Union[pd.DataFrame, Path, str]): The DataFrame after imputation, which should have the same shape, columns, and row indices in the same order as df_original.
-            categorical_schema (Union[FeatureSchema, list[int], list[str], None]): Schema indicating which features are categorical. Can be: 
-                - FeatureSchema object
-                - list of categorical column indices
+            df_original (pd.DataFrame | Path | str): Original DataFrame or CSV with missing values.
+            df_imputed (pd.DataFrame | Path | str): Imputed DataFrame or CSV containing
+                exactly the original columns in any order.
+            categorical_schema (FeatureSchema | list[int] | list[str] | None):
+                - FeatureSchema object (only its categorical features are required)
+                - list of column positions in df_original
                 - list of categorical column names
                 - None (if no categorical columns are present)
+
+        Raises:
+            ValueError: If columns are missing, unexpected or duplicated, row indices
+                differ, or a declared categorical name or position is unavailable.
+            TypeError: If categorical_schema has an unsupported type or mixes names and positions.
         """
-        if isinstance(df_original, (Path, str)):
-            df_original_validated, _ = load_dataframe(df_original, kind="pandas", verbose=False)
-        else:
-            df_original_validated = df_original.copy()
-            
-        if isinstance(df_imputed, (Path, str)):
-            df_imputed_validated, _ = load_dataframe(df_imputed, kind="pandas", verbose=False)
-        else:
-            df_imputed_validated = df_imputed.copy()
-        
-        self.df_original = df_original_validated
-        self.df_imputed = df_imputed_validated
-        
-        
-        # 1. Structural Validation
-        if self.df_original.shape != self.df_imputed.shape:
-            _LOGGER.error("Original and Imputed DataFrames must have the exact same shape.")
-            raise ValueError()
-            
-        if not self.df_original.columns.equals(self.df_imputed.columns):
-            _LOGGER.error("Original and Imputed DataFrames must have the exact same columns.")
-            raise ValueError()
+        self.df_original = _load_evaluation_frame(df_original, "original")
+        self.df_imputed = _load_evaluation_frame(df_imputed, "imputed")
+
+        # 1. Validate both inputs against the original columns.
+        original_cols = self.df_original.columns
+        imputed_cols = self.df_imputed.columns
+        result = _resolve_schema_columns(imputed_cols.to_list(), original_cols.to_list(), order="any")
+        if result.duplicate_cols:
+            message = f"Duplicate column names in the original or imputed DataFrame: {result.duplicate_cols}"
+            _LOGGER.error(message)
+            raise ValueError(message)
+
+        if result.missing_cols or result.unexpected_cols:
+            message = ("Imputed DataFrame columns differ from the original. "
+                       f"Missing: {result.missing_cols}. Unexpected: {result.unexpected_cols}.")
+            _LOGGER.error(message)
+            raise ValueError(message)
+
+        if not result.ordered_cols:
+            # The schema helper expects named features. Pandas also permits integer labels.
+            if (not original_cols.is_unique or not imputed_cols.is_unique
+                    or len(original_cols) != len(imputed_cols) or not original_cols.isin(imputed_cols).all()):
+                message = "Original and imputed DataFrames must have the same unique column labels."
+                _LOGGER.error(message)
+                raise ValueError(message)
 
         if not self.df_original.index.equals(self.df_imputed.index):
-            _LOGGER.error("Original and Imputed DataFrames must have the same row indices in the same order. Align the corresponding rows before evaluating imputation.")
-            raise ValueError()
+            message = "Original and imputed DataFrames must have the same row indices in the same order."
+            _LOGGER.error(message)
+            raise ValueError(message)
+
+        if not original_cols.equals(imputed_cols):
+            self.df_imputed = self.df_imputed.reindex(columns=original_cols)
         
         # report loaded DataFrame shapes
         _LOGGER.info(f"Loaded DataFrames:\n\t- Original DataFrame shape: {self.df_original.shape}\n\t- Imputed DataFrame shape: {self.df_imputed.shape}")
@@ -89,8 +120,8 @@ class DragonImputationEvaluator:
 
     def _validate_schema(self, cat_schema: Union[FeatureSchema, list[int], list[str], None]) -> list[str]:
         """
-        Parses the provided categorical schema and returns a list of categorical column names.
-        Also validates that categorical columns in the imputed dataset are properly formatted.
+        Resolves categorical names or positions against the original columns.
+        Missing categorical columns raise ValueError. Non-integer imputed categories trigger a warning.
         """
         cols = self.df_original.columns.tolist()
         
@@ -111,15 +142,12 @@ class DragonImputationEvaluator:
             if all(isinstance(x, int) for x in cat_schema):
                 try:
                     categorical_names: list[str] = [cols[i] for i in cat_schema] # type: ignore
-                except IndexError:
-                    _LOGGER.error("One or more column indices in the provided 'categorical_schema are out of bounds.")
-                    raise ValueError()
+                except IndexError as e:
+                    message = "One or more column indices in 'categorical_schema' are out of bounds."
+                    _LOGGER.error(message)
+                    raise ValueError(message) from e
                     
             elif all(isinstance(x, str) for x in cat_schema):
-                missing_cols = [c for c in cat_schema if c not in cols]
-                if missing_cols:
-                    _LOGGER.error(f"Categorical columns declared in the 'categorical_schema' not found in DataFrame: {missing_cols}")
-                    raise ValueError()
                 categorical_names: list[str] = cat_schema  # type: ignore
             else:
                 _LOGGER.error("Categorical schema list must contain either all integers or all strings.")
@@ -127,6 +155,12 @@ class DragonImputationEvaluator:
         else:
             _LOGGER.error("Categorical schema must be a FeatureSchema, list of ints, list of strings, or None.")
             raise TypeError()
+
+        missing_cols = [name for name in categorical_names if name not in self.df_original.columns]
+        if missing_cols:
+            message = f"Categorical columns declared in 'categorical_schema' not found in the data: {missing_cols}"
+            _LOGGER.error(message)
+            raise ValueError(message)
 
         # Validation: check if categorical columns in imputed df are integers where expected
         for cat_col in categorical_names:

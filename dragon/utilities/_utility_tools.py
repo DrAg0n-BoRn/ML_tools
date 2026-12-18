@@ -12,6 +12,16 @@ __all__ = [
 ]
 
 
+def _check_unique_columns(dfs: list[pd.DataFrame]) -> None:
+    """Check each input for duplicate column names before merging."""
+    for i, df in enumerate(dfs, start=1):
+        if not df.columns.is_unique:
+            duplicates = df.columns[df.columns.duplicated()].unique().tolist()
+            message = f"Duplicate column names in DataFrame {i}: {duplicates}"
+            _LOGGER.error(message)
+            raise ValueError(message)
+
+
 def merge_dataframes_horizontal(
     dfs: list[pd.DataFrame], *,
     reset_index: bool = False,
@@ -21,8 +31,9 @@ def merge_dataframes_horizontal(
 ) -> pd.DataFrame:
     """
     Merges multiple DataFrames horizontally (adding columns).
-    
-    If allowing varying lengths, the longest DataFrame is used as the sentinel for index alignment.
+
+    Column names must be unique within each DataFrame and across all inputs.
+    If varying lengths are allowed, the longest DataFrame determines the reference index.
 
     Parameters:
         dfs (list[pd.DataFrame]): A list of Pandas DataFrames to merge.
@@ -36,9 +47,22 @@ def merge_dataframes_horizontal(
 
     Returns:
         pd.DataFrame: A single horizontally merged DataFrame.
+
+    Raises:
+        ValueError: If fewer than two DataFrames are supplied, column names are
+            duplicated within or across inputs, or the selected alignment options
+            do not permit the input lengths or indexes.
     """
     if len(dfs) < 2:
         message = "At least 2 DataFrames must be provided for horizontal merge."
+        _LOGGER.error(message)
+        raise ValueError(message)
+
+    _check_unique_columns(dfs)
+    columns = dfs[0].columns.append([df.columns for df in dfs[1:]])
+    if not columns.is_unique:
+        overlapping = columns[columns.duplicated()].unique().tolist()
+        message = f"Overlapping column names across DataFrames: {overlapping}"
         _LOGGER.error(message)
         raise ValueError(message)
     
@@ -112,11 +136,17 @@ def merge_dataframes_vertical(
 
     Returns:
         pd.DataFrame: A single vertically merged DataFrame.
+
+    Raises:
+        ValueError: If fewer than two DataFrames are supplied, any input has
+            duplicate column names, or column sets differ in strict mode.
     """
     if len(dfs) < 2:
         message = "At least 2 DataFrames must be provided for vertical merge."
         _LOGGER.error(message)
         raise ValueError(message)
+
+    _check_unique_columns(dfs)
     
     if verbose:
         extra_info = ""

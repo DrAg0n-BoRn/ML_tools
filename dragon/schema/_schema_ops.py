@@ -1,9 +1,10 @@
 import pandas as pd
 from typing import Optional, Union
 
-from ._feature_schema import FeatureSchema
-
 from .._core import get_logger
+
+from ._feature_schema import FeatureSchema
+from ._schema_validation import _reorganize_columns_to_schema, _resolve_schema_columns
 
 
 _LOGGER = get_logger("Schema Ops")
@@ -104,21 +105,22 @@ def finalize_feature_schema(
 def apply_feature_schema(
     df: pd.DataFrame,
     schema: FeatureSchema,
-    targets: Optional[list[str]] = None,
+    extra_cols: Optional[list[str]] = None,
     null_as: Optional[int] = None,
     unknown_value: int = 99999,
     verbose: int = 3
 ) -> pd.DataFrame:
     """
-    Encodes the input DataFrame with the provided FeatureSchema.
-
-    This function enforces the schema's structure for inference or fine-tuning.
-    Its primary focus is applying mappings to categorical columns.
+    Encodes categorical features and places all features in schema order.
+    Features and declared extra columns may appear anywhere in the input. Other
+    columns are dropped with a warning when verbose >= 1.
 
     Args:
-        df (pd.DataFrame): The input DataFrame.
+        df (pd.DataFrame): The input DataFrame with unique column names.
         schema (FeatureSchema): The schema defining feature names, types, and mappings.
-        targets (list[str] | None): Optional list of target column names.
+        extra_cols (list[str] | None): Additional required columns to preserve unchanged
+            after the features, in the specified order. Names must be unique and
+            separate from the features. If None, only features are returned.
         null_as (int | None): Integer value to assign to original null/missing values 
                               in categorical columns. If None, original nulls will 
                               remain null (pd.NA).
@@ -127,38 +129,40 @@ def apply_feature_schema(
         verbose (int): Verbosity level for logging. Higher values produce more detailed logs.
 
     Returns:
-        pd.DataFrame: A new DataFrame with the exact column order and encoding defined by the schema.
+        pd.DataFrame: A new DataFrame with encoded features followed by the declared extra columns.
 
     Raises:
-        ValueError: If any required feature or target column is missing.
+        ValueError: If a required column is missing, names are invalid or duplicated,
+            or extra_cols overlaps with the schema features.
     """
-    # 1. Setup
-    df_processed = df.copy()
-    targets = targets if targets is not None else []
-    
-    # 2. Validation: Strict Column Presence
-    missing_features = [col for col in schema.feature_names if col not in df_processed.columns]
-    if missing_features:
-        message = f"Schema Mismatch: Missing required features: {missing_features}"
+    # 1. Validate features and declared extra columns before encoding
+    result = _resolve_schema_columns(df.columns.to_list(), schema.feature_names, order="any", extra_cols=extra_cols)
+
+    if not result.ordered_cols:
+        message = "The schema requires at least one feature. Feature and extra column names must be nonempty strings."
         _LOGGER.error(message)
         raise ValueError(message)
-    
-    # target columns should not be part of feature columns
-    if targets:
-        overlapping_columns = set(schema.feature_names).intersection(set(targets))
-        if overlapping_columns:
-            message = f"Schema Mismatch: Target columns overlap with feature columns: {overlapping_columns}"
-            _LOGGER.error(message)
-            raise ValueError(message)
-        
-        # targets were provided, check their presence
-        missing_targets = [col for col in targets if col not in df_processed.columns]
-        if missing_targets:
-            message = f"Target Mismatch: Missing target columns: {missing_targets}"
-            _LOGGER.error(message)
-            raise ValueError(message)
 
-    # 3. Apply Categorical Encoding
+    if result.missing_cols:
+        missing_features = [col for col in result.missing_cols if col in schema.feature_names]
+        if missing_features:
+            message = f"Schema Mismatch: Missing required features: {missing_features}"
+        else:
+            message = f"Schema Mismatch: Missing declared extra columns: {result.missing_cols}"
+        _LOGGER.error(message)
+        raise ValueError(message)
+
+    if result.duplicate_cols:
+        overlapping_columns = set(schema.feature_names).intersection(extra_cols or [])
+        if overlapping_columns:
+            message = f"Schema Mismatch: extra_cols overlaps with feature columns: {overlapping_columns}"
+        else:
+            message = f"Schema Mismatch: Duplicate column names: {result.duplicate_cols}"
+        _LOGGER.error(message)
+        raise ValueError(message)
+
+    # 2. Apply Categorical Encoding
+    df_processed = df.copy()
     if schema.categorical_feature_names and schema.categorical_mappings:
         for col_name in schema.categorical_feature_names:
             if col_name not in schema.categorical_mappings:
@@ -200,15 +204,11 @@ def apply_feature_schema(
             # Cast to Int64 (nullable integer type) to support pd.NA safely
             df_processed[col_name] = df_processed[col_name].astype("Int64")
 
-    # 4. Reorder and Filter
-    final_column_order = list(schema.feature_names) + targets
-    
-    extra_cols = set(df_processed.columns) - set(final_column_order)
-    if extra_cols:
-        if verbose >= 1:
-            _LOGGER.warning(f"Dropping {len(extra_cols)} extra columns not present in schema: {extra_cols}")
+    # 3. Reorder and Filter
+    if result.unexpected_cols and verbose >= 1:
+        _LOGGER.warning(f"Dropping unexpected columns: {result.unexpected_cols}")
 
-    df_final = df_processed[final_column_order]
+    df_final = df_processed[result.ordered_cols]
     
     if verbose >= 2:
         _LOGGER.info(f"Schema applied successfully. Final shape: {df_final.shape}")
@@ -223,70 +223,65 @@ def apply_feature_schema(
 def reconstruct_from_schema(
     df: pd.DataFrame,
     schema: FeatureSchema,
-    targets: Optional[list[str]] = None,
+    extra_cols: Optional[list[str]] = None,
     unknown_label: str = "UNKNOWN-VALUE",
     verbose: int = 3
 ) -> pd.DataFrame:
     """
-    Reverses the schema application to make data human-readable.
-
-    This function decodes categorical features back to their string representations
-    using the schema's mappings. It strictly enforces the schema structure,
-    ignoring extra columns (unless they are specified as targets).
+    Decodes categorical features to their original labels and preserves nulls.
+    Features and declared extra columns may appear anywhere in the input. Other
+    columns are dropped with a warning when verbose >= 1.
 
     Args:
-        df (pd.DataFrame): The input DataFrame containing encoded features.
+        df (pd.DataFrame): The encoded DataFrame with unique column names.
         schema (FeatureSchema): The schema defining feature names and reverse mappings.
-        targets (list[str] | None): Optional list of target column names to preserve. These are not decoded and kept in the order specified here.
-        unknown_label (str): The string label to assign to values that are not null but not found in the reverse mapping.
+        extra_cols (list[str] | None): Additional required columns to preserve unchanged
+            after the features, in the specified order. Names must be unique and
+            separate from the features. If None, only features are returned.
+        unknown_label (str): Label for non-null codes absent from the reverse mapping.
         verbose (int): Verbosity level for logging info about the process.
 
     Returns:
-        pd.DataFrame: A new DataFrame with the exact column order (features + targets),
-                      with categorical features decoded to strings.
+        pd.DataFrame: A new DataFrame with decoded features in schema order
+            followed by the declared extra columns.
 
     Raises:
-        ValueError: If any required feature or target column is missing, or if they overlap.
+        ValueError: If a required column is missing, names are invalid or duplicated,
+            or extra_cols overlaps with the schema features.
     """
-    # 1. Setup
-    df_decoded = df.copy()
-    targets = targets if targets is not None else []
+    # 1. Validate features and declared extra columns before decoding
+    result = _resolve_schema_columns(df.columns.to_list(), schema.feature_names, order="any", extra_cols=extra_cols)
 
-    # 2. Validation: Strict Column Presence & Overlap
-    # Check Features
-    missing_features = [col for col in schema.feature_names if col not in df_decoded.columns]
-    if missing_features:
-        message = f"Schema Reconstruction Mismatch: Missing required features: {missing_features}"
+    if not result.ordered_cols:
+        message = "The schema requires at least one feature. Feature and extra column names must be nonempty strings."
         _LOGGER.error(message)
         raise ValueError(message)
-    
-    # Check Targets & Overlap
-    if targets:
-        overlapping_columns = set(schema.feature_names).intersection(set(targets))
+
+    if result.missing_cols:
+        missing_features = [col for col in result.missing_cols if col in schema.feature_names]
+        if missing_features:
+            message = f"Schema Reconstruction Mismatch: Missing required features: {missing_features}"
+        else:
+            message = f"Schema Reconstruction Mismatch: Missing declared extra columns: {result.missing_cols}"
+        _LOGGER.error(message)
+        raise ValueError(message)
+
+    if result.duplicate_cols:
+        overlapping_columns = set(schema.feature_names).intersection(extra_cols or [])
         if overlapping_columns:
-            message = f"Schema Reconstruction Mismatch: Target columns overlap with feature columns: {overlapping_columns}"
-            _LOGGER.error(message)
-            raise ValueError(message)
-            
-        missing_targets = [col for col in targets if col not in df_decoded.columns]
-        if missing_targets:
-            message = f"Schema Reconstruction Mismatch: Missing required targets: {missing_targets}"
-            _LOGGER.error(message)
-            raise ValueError(message)
+            message = f"Schema Reconstruction Mismatch: extra_cols overlaps with feature columns: {overlapping_columns}"
+        else:
+            message = f"Schema Reconstruction Mismatch: Duplicate column names: {result.duplicate_cols}"
+        _LOGGER.error(message)
+        raise ValueError(message)
 
-    # 3. Reorder and Filter (Drop extra columns early)
-    # The valid columns are Features + Targets
-    valid_columns = list(schema.feature_names) + targets
-    
-    extra_cols = set(df_decoded.columns) - set(valid_columns)
-    if extra_cols:
-        if verbose >= 1:
-            _LOGGER.warning(f"Dropping extra columns not present in schema or targets: {extra_cols}")
+    # 2. Reorder and Filter
+    if result.unexpected_cols and verbose >= 1:
+        _LOGGER.warning(f"Dropping unexpected columns: {result.unexpected_cols}")
 
-    # Enforce order: Features first, then Targets
-    df_decoded = df_decoded[valid_columns]
+    df_decoded = df[result.ordered_cols].copy()
 
-    # 4. Reverse Categorical Encoding
+    # 3. Reverse Categorical Encoding
     if schema.categorical_feature_names and schema.categorical_mappings:
         for col_name in schema.categorical_feature_names:
             if col_name not in schema.categorical_mappings:
@@ -336,30 +331,36 @@ def reconstruct_from_schema(
 
 def reorganize_columns_to_schema(
     df: pd.DataFrame,
-    schema: FeatureSchema
+    schema: FeatureSchema,
+    extra_cols: Optional[list[str]] = None,
+    drop_unexpected_cols: bool = True,
+    verbose: int = 3
 ) -> pd.DataFrame:
     """
-    Reorganizes the columns of a DataFrame to match the FeatureSchema.
-    
+    Places features in schema order followed by the columns listed in extra_cols.
+    Any remaining columns are unexpected and are dropped by default.
+
     Args:
-        df (pd.DataFrame): The input DataFrame.
+        df (pd.DataFrame): The input DataFrame with unique column names.
         schema (FeatureSchema): The schema defining the required feature names and order.
-        
+        extra_cols (list[str] | None): Additional required columns to keep in the
+            specified order. Each name must be unique and separate from the features.
+        drop_unexpected_cols (bool): If True, drop undeclared columns. If False,
+            append them after the declared columns in their original order.
+        verbose (int): Warn about unexpected columns when verbose >= 1.
+
     Returns:
-        pd.DataFrame: A new DataFrame with columns reorganized.
-        
+        pd.DataFrame: A new DataFrame with the selected columns in the resolved order.
+
     Raises:
-        ValueError: If any required feature column is missing.
+        ValueError: If a required column is missing, names are invalid or duplicated,
+            or the input violates the selected feature order.
     """
-    missing_cols = [col for col in schema.feature_names if col not in df.columns]
-    if missing_cols:
-        message = f"Schema Mismatch: Missing required features: {missing_cols}"
-        _LOGGER.error(message)
-        raise ValueError(message)
-        
-    extra_cols = [col for col in df.columns if col not in schema.feature_names]
-    if extra_cols:
-        _LOGGER.warning(f"Extra columns found not present in schema. Appending to the end: {extra_cols}")
-        
-    final_column_order = list(schema.feature_names) + extra_cols
-    return df[final_column_order]
+    return _reorganize_columns_to_schema(
+        df=df,
+        schema=schema,
+        order="any", # accept any order for features, since we only care about selecting and ordering them
+        extra_cols=extra_cols,
+        drop_unexpected_cols=drop_unexpected_cols,
+        verbose=verbose
+    )

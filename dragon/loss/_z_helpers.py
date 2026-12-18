@@ -108,7 +108,11 @@ def _prepare_segmentation_inputs(
     score_classes: Optional[list[int]],
     ignore_pixel_value: Optional[int]
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Mask ignored pixels across all classes before selecting the channels to score."""
+    """Normalize binary image shapes, mask ignored pixels and select the channels to score."""
+    # Both vision trainers can pass binary logits and masks as [N, H, W].
+    if logits.ndim == 3 and logits.shape == targets.shape:
+        logits = logits.unsqueeze(1)
+
     num_classes = logits.shape[1]
     if score_classes is not None and max(score_classes) >= num_classes:
         message = f"score_classes must contain IDs from 0 to {num_classes - 1}. Got {score_classes}."

@@ -5,9 +5,11 @@ import numpy
 from typing import Literal, Union, Optional
 from pathlib import Path
 from abc import ABC, abstractmethod
+from collections import Counter
 
 from ..scaler import DragonScaler
 from ..schema import FeatureSchema
+from ..schema._schema_validation import _resolve_schema_columns
 
 from ..IO import save_json
 from ..path_manager import make_fullpath
@@ -117,6 +119,10 @@ class _BaseSequenceDataset(_BaseDatasetMaker, ABC):
     Abstract base class for sequence datasets.
     Handles shared chronological splitting, scaling, and validation logic.
 
+    The schema includes the targets. Input columns may appear in any order.
+    Features follow schema order and labels follow the order in targets.
+    Columns outside the schema are ignored with a warning when verbose >= 1.
+
     Validation and test target windows belong entirely to their own splits.
     Sequence-to-sequence subsets need at least sequence_length held-out rows
     to produce one full target window. A split with H rows yields
@@ -137,22 +143,27 @@ class _BaseSequenceDataset(_BaseDatasetMaker, ABC):
                  test_size: Optional[float] = 0.1,
                  verbose: int = 2):
         """
-        Initializes the DragonDatasetSequence with chronological splitting, scaling, and windowing.
+        Validates sequence data before chronological splitting, scaling, and windowing.
         
         Args:
-            pandas_df (pandas.DataFrame): The input DataFrame containing features and targets.
-            targets (list[str]): List of column names to be used as targets.
-            schema (FeatureSchema): Schema defining the expected features and their types.
+            pandas_df (pandas.DataFrame): Chronological rows with unique column names.
+            targets (list[str]): One or more unique schema columns in the desired label order.
+            schema (FeatureSchema): Required columns, including targets, in feature order.
             prediction_mode (str): The prediction mode for the dataset. This determines how windows are created:
-                - exogenous tasks exclude the targets from training.
+                - exogenous tasks exclude the targets from the input windows.
                 - autoregressive tasks include the targets in the input windows for feedback.
                 - sequence-to-sequence predicts a full sequence of outputs.
-                - sequence-to-value predicts a single value for the final time step.
+                - sequence-to-value predicts each target at the next time step.
             sequence_length (int): The length of the input sequences (window size).
             feature_scaler (str | DragonScaler): "fit" to fit a new scaler, "none" for no scaling, or an existing DragonScaler instance.
             validation_size (float | None): Fraction of data to use for validation.
             test_size (float | None): Fraction of data to use for testing.
-            verbose (int): Verbosity level for logging (0: silent, 1: warnings, 2: info, 3: detailed).
+            verbose (int): Verbosity level for logging (0: errors only, 1: warnings, 2: info, 3: detailed).
+
+        Raises:
+            ValueError: If required columns are missing, names are duplicated in the
+                DataFrame, schema or targets, or targets are empty or outside the schema.
+            TypeError: If a target column is not numeric.
         """
         
         super().__init__()
@@ -172,8 +183,9 @@ class _BaseSequenceDataset(_BaseDatasetMaker, ABC):
             raise ValueError()
         
         if not targets:
-            _LOGGER.error("The 'targets' list cannot be empty. You must specify at least one target column.")
-            raise ValueError()
+            message = "The 'targets' list cannot be empty. You must specify at least one target column."
+            _LOGGER.error(message)
+            raise ValueError(message)
         
         if prediction_mode not in MLTaskKeys.ALL_SEQUENCE_TASKS:
             _LOGGER.error(f"Unrecognized prediction mode: '{prediction_mode}'. Valid modes are: {MLTaskKeys.ALL_SEQUENCE_TASKS}")
@@ -184,27 +196,43 @@ class _BaseSequenceDataset(_BaseDatasetMaker, ABC):
         self.validation_split = validation_size
         self.test_split = test_size
         
-        self._feature_names = list(schema.feature_names)
-        self._target_names = targets
+        # --- 1. Validate the full schema, including the sequence targets ---
+        result = _resolve_schema_columns(pandas_df.columns.to_list(), schema.feature_names, order="any")
+        if not result.ordered_cols:
+            message = "The schema must define at least one feature and all feature names must be nonempty strings."
+            _LOGGER.error(message)
+            raise ValueError(message)
+
+        if result.missing_cols:
+            message = f"Required FeatureSchema columns not found in DataFrame: {result.missing_cols}"
+            _LOGGER.error(message)
+            raise ValueError(message)
+
+        if result.duplicate_cols:
+            message = f"Schema Mismatch: Duplicate column names: {result.duplicate_cols}"
+            _LOGGER.error(message)
+            raise ValueError(message)
+
+        duplicate_targets = [name for name, count in Counter(targets).items() if count > 1]
+        if duplicate_targets:
+            message = f"Duplicate target names: {duplicate_targets}"
+            _LOGGER.error(message)
+            raise ValueError(message)
+
+        feature_indices = {name: i for i, name in enumerate(result.ordered_cols)}
+        missing_targets = [name for name in targets if name not in feature_indices]
+        if missing_targets:
+            message = f"Targets not found in FeatureSchema: {missing_targets}"
+            _LOGGER.error(message)
+            raise ValueError(message)
+
+        if result.unexpected_cols and verbose >= 1:
+            _LOGGER.warning(f"Ignoring columns outside the FeatureSchema: {result.unexpected_cols}")
+
+        self._feature_names = result.ordered_cols
+        self._target_names = list(targets)
         self._id = f"Seq_{len(self._target_names)}targets"
-        
-        # Ensure all schema columns exist in the DF
-        df_cols_set = set(pandas_df.columns)
-        schema_cols_set = set(self._feature_names)
-        if not schema_cols_set.issubset(df_cols_set):
-            missing = schema_cols_set - df_cols_set
-            _LOGGER.error(f"Required FeatureSchema columns not found in DataFrame: {list(missing)}")
-            raise ValueError()
-
-        # Ensure all targets exist in schema
-        target_cols_set = set(self._target_names)
-        if not target_cols_set.issubset(schema_cols_set):
-            missing = target_cols_set - schema_cols_set
-            _LOGGER.error(f"Targets not found in FeatureSchema: {list(missing)}")
-            raise ValueError()
-
-        # Map target names to their column indices
-        self._target_indices = [self._feature_names.index(t) for t in self._target_names]
+        self._target_indices = [feature_indices[name] for name in self._target_names]
         
         # Determine target types based on schema
         self._target_types = {

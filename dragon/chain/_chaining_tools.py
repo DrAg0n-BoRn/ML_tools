@@ -1,9 +1,11 @@
 import pandas as pd
 import numpy as np
+from collections.abc import Iterable
 from math import ceil
 from typing import Optional, Literal
 
 from ..inference import DragonInferenceHandler
+from ..schema._schema_validation import _resolve_schema_columns
 
 from ..keys._keys import MLTaskKeys, PyTorchInferenceKeys, ChainKeys
 from .._core import get_logger
@@ -19,15 +21,79 @@ __all__ = [
 ]
 
 
-def _validate_prediction_names(dataset: pd.DataFrame, names: list[str]) -> None:
-    """Prevent predictions from replacing input columns or other predictions."""
-    seen = set(dataset.columns)
+def _validate_prediction_names(existing_names: Iterable[str], names: Iterable[str]) -> None:
+    """Reject prediction names that repeat or conflict with a dataset or schema column."""
+    seen = set(existing_names)
     for name in names:
         if name in seen:
             message = f"Prediction column '{name}' already exists. Use unique prefixes and target IDs."
             _LOGGER.error(message)
             raise ValueError(message)
         seen.add(name)
+
+
+def _validate_unique_columns(columns: pd.Index, source: str) -> None:
+    """Reject repeated names in a dataset or target declaration."""
+    if not columns.is_unique:
+        duplicates = columns[columns.duplicated()].unique().tolist()
+        message = f"Duplicate column names in {source}: {duplicates}"
+        _LOGGER.error(message)
+        raise ValueError(message)
+
+
+def _prepare_augmentation_inputs(
+    dataset: pd.DataFrame,
+    ground_truth_targets: list[str],
+    handlers: list[DragonInferenceHandler]
+) -> tuple[pd.DataFrame, pd.DataFrame, list[slice | np.ndarray]]:
+    """
+    Separate ground truth and resolve each handler's input positions before inference.
+    Keep the original feature order for the output and for handlers without saved names.
+    """
+    _validate_unique_columns(dataset.columns, "dataset")
+    _validate_unique_columns(pd.Index(ground_truth_targets), "ground_truth_targets")
+
+    missing = [name for name in ground_truth_targets if name not in dataset.columns]
+    if missing:
+        message = f"Missing ground truth target columns: {missing}"
+        _LOGGER.error(message)
+        raise ValueError(message)
+
+    features = dataset.drop(columns=ground_truth_targets).copy()
+    targets = dataset[ground_truth_targets].copy()
+    feature_names = features.columns.to_list()
+    selectors: list[slice | np.ndarray] = []
+
+    for i, handler in enumerate(handlers):
+        required = getattr(handler, "feature_names", None)
+        if required is None:
+            selectors.append(slice(None))
+            continue
+
+        result = _resolve_schema_columns(feature_names, required, order="any")
+        if not result.ordered_cols:
+            message = f"Handler at index {i} must declare at least one feature with a nonempty string name."
+            _LOGGER.error(message)
+            raise ValueError(message)
+
+        if result.duplicate_cols:
+            message = f"Duplicate feature names for handler at index {i}: {result.duplicate_cols}"
+            _LOGGER.error(message)
+            raise ValueError(message)
+
+        if result.missing_cols:
+            message = (f"Missing required features for handler at index {i} after excluding "
+                       f"ground truth targets: {result.missing_cols}")
+            _LOGGER.error(message)
+            raise ValueError(message)
+
+        # Select columns per batch without copying the entire dataset for every model.
+        if result.needs_reordering or result.unexpected_cols:
+            selectors.append(features.columns.get_indexer(result.ordered_cols))
+        else:
+            selectors.append(slice(None))
+
+    return features, targets, selectors
 
 
 def augment_dataset_with_predictions(
@@ -37,44 +103,40 @@ def augment_dataset_with_predictions(
     batch_size: int = 4096
 ) -> pd.DataFrame:
     """
-    Uses a DragonInferenceHandler to generate predictions for a dataset and appends them as new feature columns with a standardized prefix.
-    
-    This function splits the features from the ground truth targets, runs inference in batches to ensure
-    memory efficiency, and returns a unified DataFrame containing:
-    [Original Features] + [New Predictions] + [Original Targets].
+    Runs batched inference and appends the predictions as new features.
+
+    The handler receives only its saved feature_names in training order.
+    Handlers without saved feature names receive all non-target columns in
+    input order. Extra features remain in the returned DataFrame.
+    Before inference, each `pred_<target_id>` name must be unique and absent
+    from the dataset, including its ground truth columns.
 
     Args:
         handler (DragonInferenceHandler): The loaded inference handler. Must have `target_ids` set.
-        dataset (pd.DataFrame): The input pandas DataFrame containing features and ground truth targets.
-        ground_truth_targets (List[str]): A list of column names in `dataset` representing the actual targets.
+        dataset (pd.DataFrame): Features and ground truth targets with unique column names.
+        ground_truth_targets (list[str]): Unique target column names in the desired output order.
             These are removed from the input features during inference and appended to the end of the result.
         batch_size (int, optional): The number of samples to process in a single inference step. 
             Prevents OOM errors on large datasets. Defaults to 4096.
 
     Returns:
-        pd.DataFrame: A new DataFrame with the augmented features and re-ordered columns.
+        pd.DataFrame: Original features in input order, followed by predictions
+            and then ground truth targets.
 
     Raises:
-        ValueError: If `handler.target_ids` is None or if ground truth columns are missing.
+        ValueError: If target IDs are unset, required features or targets are missing,
+            names are duplicated, or prediction names conflict with existing columns.
     """
     # --- 1. Validation ---
     if handler.target_ids is None:
         _LOGGER.error("The provided Inference Handler does not have 'target_ids' set.")
         raise ValueError()
 
-    missing_cols = [col for col in ground_truth_targets if col not in dataset.columns]
-    if missing_cols:
-        _LOGGER.error(f"The following ground truth target columns were not found in the dataset: {missing_cols}")
-        raise ValueError()
-
     new_col_names = [f"{ChainKeys.CHAIN_PREDICTION_PREFIX}{tid}" for tid in handler.target_ids]
-    _validate_prediction_names(dataset, new_col_names)
+    _validate_prediction_names(dataset.columns, new_col_names)
 
     # --- 2. Preparation ---
-    # Separate features (X) and ground truth targets (y)
-    # We copy X to avoid SettingWithCopy warnings when we add columns later
-    X = dataset.drop(columns=ground_truth_targets).copy()
-    y = dataset[ground_truth_targets].copy()
+    X, y, selectors = _prepare_augmentation_inputs(dataset, ground_truth_targets, [handler])
     
     total_samples = len(X)
     num_batches = ceil(total_samples / batch_size)
@@ -89,7 +151,7 @@ def augment_dataset_with_predictions(
     # iterate using index slicing to keep memory footprint low
     for i in range(0, total_samples, batch_size):
         # Slice the current batch of features
-        batch_df = X.iloc[i : i + batch_size]
+        batch_df = X.iloc[i : i + batch_size, selectors[0]]
         
         # Convert to numpy for the handler
         batch_features = batch_df.to_numpy()
@@ -147,14 +209,18 @@ def augment_dataset_with_predictions_multi(
     Runs multiple independent inference handlers on the same dataset and appends all predictions 
     as new feature columns (Stacking/Ensemble generation).
 
-    This function is designed for the first layer of a stacking architecture, where multiple 
-    models view the same features independently.
+    Each handler receives its own saved feature_names in training order.
+    Handlers without saved feature names receive all original non-target
+    columns in input order. All handlers are checked before inference starts.
+    Predictions from one handler are never passed to another in this call.
+    After applying model prefixes, prediction names must be unique across
+    all handlers and absent from the dataset, including its ground truth columns.
 
     Args:
         handlers (List[DragonInferenceHandler]): A list of loaded inference handlers. 
             All must have `target_ids` set.
-        dataset (pd.DataFrame): The input pandas DataFrame containing features and ground truth targets.
-        ground_truth_targets (List[str]): A list of column names in `dataset` representing the actual targets.
+        dataset (pd.DataFrame): Features and ground truth targets with unique column names.
+        ground_truth_targets (list[str]): Unique target column names in the desired output order.
             These are removed from the input features during inference and appended to the very end of the result.
         model_prefixes (List[str], optional): A list of string prefixes, one for each handler. 
             These are prepended to the column names to distinguish predictions from different models 
@@ -164,11 +230,13 @@ def augment_dataset_with_predictions_multi(
             Defaults to 4096.
 
     Returns:
-        pd.DataFrame: A new DataFrame with the original features, followed by all model predictions, 
-        followed by the ground truth targets.
+        pd.DataFrame: All original features in input order, including unused features,
+            followed by all model predictions and then ground truth targets.
 
     Raises:
-        ValueError: If `model_prefixes` length does not match `handlers` length, or if validation fails.
+        ValueError: If the prefix count differs from the handler count, target IDs are
+            unset, required features or targets are missing, names are duplicated,
+            or prediction names conflict with existing columns.
     """
     # --- 1. Validation ---
     if not handlers:
@@ -180,11 +248,6 @@ def augment_dataset_with_predictions_multi(
             _LOGGER.error(f"Handler at index {i} does not have 'target_ids' set.")
             raise ValueError()
 
-    missing_cols = [col for col in ground_truth_targets if col not in dataset.columns]
-    if missing_cols:
-        _LOGGER.error(f"The following ground truth target columns were not found in the dataset: {missing_cols}")
-        raise ValueError()
-    
     # Handle Prefixes
     if model_prefixes is None:
         model_prefixes = [f"m{i}_" for i in range(len(handlers))]
@@ -198,10 +261,9 @@ def augment_dataset_with_predictions_multi(
         [f"{prefix}pred_{tid}" for tid in handler.target_ids]  # type: ignore
         for handler, prefix in zip(handlers, model_prefixes)
     ]
-    _validate_prediction_names(dataset, [name for names in prediction_names for name in names])
+    _validate_prediction_names(dataset.columns, (name for names in prediction_names for name in names))
     predictions: dict[str, np.ndarray] = {}
-    X = dataset.drop(columns=ground_truth_targets).copy()
-    y = dataset[ground_truth_targets].copy()
+    X, y, selectors = _prepare_augmentation_inputs(dataset, ground_truth_targets, handlers)
     
     total_samples = len(X)
     num_batches = ceil(total_samples / batch_size)
@@ -211,14 +273,14 @@ def augment_dataset_with_predictions_multi(
     # --- 3. Inference Loop (Model by Model) ---
     # We iterate models, then batches. This is safer for VRAM than loading all models and iterating batches once.
     
-    for handler, col_names in zip(handlers, prediction_names):
+    for handler, col_names, selector in zip(handlers, prediction_names, selectors):
         
         # Container for this specific model's predictions
         model_predictions: list[np.ndarray] = []
         
         # Batched inference for this handler
         for i in range(0, total_samples, batch_size):
-            batch_df = X.iloc[i : i + batch_size]
+            batch_df = X.iloc[i : i + batch_size, selector]
             batch_features = batch_df.to_numpy()
             
             # Run inference
@@ -265,41 +327,49 @@ def prepare_chaining_dataset(
     verbose: int = 2
 ) -> pd.DataFrame:
     """
-    Prepares a dataset for a specific step in a model chain by isolating specific targets 
-    and cleaning relevant rows.
+    Prepares training data for one step in a model chain.
 
-    It performs the following operations:
-    1. Validates input columns.
-    2. Drops all target columns found in `all_targets` that are NOT in `target_subset`.
-    3. Drops rows where the `target_subset` columns are null based on the `dropna_how` parameter.
+    Removes unselected targets, then filters rows using only the selected targets.
+    The remaining columns keep their original order, regardless of target_subset order.
 
     Args:
-        dataset (pd.DataFrame): The ground truth DataFrame containing features and targets.
-        all_targets (list[str]): A list of all target columns present in the dataset.
-        target_subset (list[str]): The specific target columns to process for this iteration.
+        dataset (pd.DataFrame): Features and ground truth targets with unique column names.
+        all_targets (list[str]): Unique names of all ground truth targets in the dataset.
+        target_subset (list[str]): One or more unique names from all_targets to retain.
+        dropna_how ("any" | "all"): "any" drops rows missing any selected target.
+            "all" drops rows only when every selected target is missing.
         verbose (int): Verbosity level for logging.
-        dropna_how ("any" | "all"): Determines the condition for dropping rows based on null values in target columns.
-            - "any" drops rows if any target column is null.
-            - "all" drops rows only if all target columns are null.
+
     Returns:
-        pd.DataFrame: A cleaned copy of the dataframe containing features and the `target_subset`.
+        pd.DataFrame: A filtered copy with the original row indices.
 
     Raises:
-        ValueError: If validation of columns fails.
+        ValueError: If the dataset or either target list contains duplicate names,
+            target_subset is empty, a declared target is missing from the dataset,
+            or a selected target is absent from all_targets.
     """
     # --- 1. Validation ---
-    # Check if all_targets exist in dataset
+    if not target_subset:
+        message = "target_subset must contain at least one target column."
+        _LOGGER.error(message)
+        raise ValueError(message)
+
+    _validate_unique_columns(dataset.columns, "dataset")
+    _validate_unique_columns(pd.Index(all_targets), "all_targets")
+    _validate_unique_columns(pd.Index(target_subset), "target_subset")
+
     missing_all = [t for t in all_targets if t not in dataset.columns]
     if missing_all:
-        _LOGGER.error(f"The following 'all_targets' were not found in the dataset: {missing_all}")
-        raise ValueError()
+        message = f"The following 'all_targets' were not found in the dataset: {missing_all}"
+        _LOGGER.error(message)
+        raise ValueError(message)
 
-    # Check if target_subset is actually a subset of all_targets
-    # (convert to set for efficient subset checking, but keep lists for reporting)
-    if not set(target_subset).issubset(set(all_targets)):
-        invalid_subset = [t for t in target_subset if t not in all_targets]
-        _LOGGER.error(f"The provided 'target_subset' contains columns not listed in 'all_targets': {invalid_subset}")
-        raise ValueError()
+    declared = set(all_targets)
+    invalid_subset = [t for t in target_subset if t not in declared]
+    if invalid_subset:
+        message = f"The provided 'target_subset' contains columns not listed in 'all_targets': {invalid_subset}"
+        _LOGGER.error(message)
+        raise ValueError(message)
 
     if verbose >= 2:
         _LOGGER.info(f"Preparing dataset for targets: {target_subset}")

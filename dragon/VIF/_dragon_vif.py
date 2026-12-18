@@ -5,6 +5,7 @@ from typing import Optional, Union
 from pathlib import Path
 
 from ..schema import FeatureSchema
+from ..schema._schema_validation import _resolve_schema_columns
 
 from ..utilities import load_dataframe
 from ..path_manager import sanitize_filename, make_fullpath
@@ -39,18 +40,30 @@ class DragonVIF:
         Initializes the DragonVIF instance.
 
         Args:
-            df_or_path (pd.DataFrame | str |Path): The dataset to analyze, provided as 
-                a pandas DataFrame or a file path to be loaded.
-            schema (FeatureSchema): The schema defining continuous and categorical features. 
-                Features not present in the schema (e.g., target columns) are ignored.
+            df_or_path (pd.DataFrame | str | Path): DataFrame or CSV file with unique
+                column names. Features may appear in any order.
+            schema (FeatureSchema): Defines the predictors, their types and their order.
+                Columns outside the schema are ignored.
             dataset_name (str | None): A custom name for the dataset. Defaults to the loaded filename or 'Unnamed_Dataset'.
+
+        Raises:
+            ValueError: If the original CSV header contains duplicate names.
         """
         self.schema = schema
         self.dataset_name = dataset_name or "Unnamed_Dataset"
         self.vif_results: Optional[pd.DataFrame] = None
         
         if isinstance(df_or_path, (str, Path)):
-            self.df, loaded_name = load_dataframe(df_or_path, kind="pandas", verbose=False)
+            path = make_fullpath(df_or_path, enforce="file")
+            # Read the header as data before pandas can rename duplicate columns.
+            header = pd.read_csv(path, header=None, nrows=1, dtype=str, na_filter=False).iloc[0]
+            duplicates = header[header.duplicated()].unique().tolist()
+            if duplicates:
+                message = f"Duplicate column names in CSV header '{path.name}': {duplicates}"
+                _LOGGER.error(message)
+                raise ValueError(message)
+
+            self.df, loaded_name = load_dataframe(path, kind="pandas", verbose=False)
             if dataset_name is None:
                 self.dataset_name = loaded_name
         else:
@@ -66,34 +79,52 @@ class DragonVIF:
         Computes standard VIF for continuous features and squared Adjusted GVIF for 
         categorical features using the inverse correlation matrix.
 
-        The results are stored internally in `self.vif_results` for downstream plotting 
-        or dropping, and are also returned directly.
+        Only schema features selected by the filters below must be present.
+        Selected columns are processed in schema order. Other columns are ignored.
+        Results are stored in `self.vif_results` for plotting or dropping features.
 
         Args:
-            use_columns (Optional[list[str]]): If provided, computes VIF only for these specified features.
-            ignore_columns (Optional[list[str]]): If provided, excludes these features from the computation.
-            include_embeddings (bool): Whether to include embedding features in the VIF calculation.
+            use_columns (Optional[list[str]]): A nonempty list restricts the calculation
+                to the listed schema features.
+            ignore_columns (Optional[list[str]]): Excludes features even if listed in use_columns.
+            include_embeddings (bool): Embedding features are excluded unless True.
 
         Returns:
             pd.DataFrame: A DataFrame containing 'feature', 'VIF' (numeric score), and 'type' 
                 ('Continuous', 'Embedding' or 'Categorical'), sorted by descending VIF values.
-        """
-        base_cols = list(self.schema.feature_names)
-        
-        if not include_embeddings and self.schema.embedding_feature_names:
-            emb_set = set(self.schema.embedding_feature_names)
-            base_cols = [c for c in base_cols if c not in emb_set]
-        
-        if use_columns:
-            base_cols = [c for c in base_cols if c in use_columns]
-        if ignore_columns:
-            base_cols = [c for c in base_cols if c not in ignore_columns]
-            
-        available_cols = [c for c in base_cols if c in self.df.columns]
-        missing = set(base_cols) - set(self.df.columns)
-        if missing:
-            _LOGGER.warning(f"Missing specified columns in dataframe: {missing}")
+                If the filters exclude every feature, the result has these columns and no rows.
 
+        Raises:
+            ValueError: If selected features are missing, schema names are invalid,
+                or column names are duplicated in the DataFrame or schema.
+        """
+        selected = set(self.schema.feature_names)
+        if not include_embeddings and self.schema.embedding_feature_names:
+            selected.difference_update(self.schema.embedding_feature_names)
+        if use_columns:
+            selected.intersection_update(use_columns)
+        if ignore_columns:
+            selected.difference_update(ignore_columns)
+
+        # Check uniqueness across the full schema and input, even for excluded columns.
+        result = _resolve_schema_columns(self.df.columns.to_list(), self.schema.feature_names, order="any")
+        if not result.ordered_cols:
+            message = "The schema must define at least one feature and all feature names must be nonempty strings."
+            _LOGGER.error(message)
+            raise ValueError(message)
+
+        if result.duplicate_cols:
+            message = f"Duplicate column names in dataset '{self.dataset_name}' or its schema: {result.duplicate_cols}"
+            _LOGGER.error(message)
+            raise ValueError(message)
+
+        missing = [name for name in result.missing_cols if name in selected]
+        if missing:
+            message = f"Dataset '{self.dataset_name}' is missing selected VIF features: {missing}"
+            _LOGGER.error(message)
+            raise ValueError(message)
+
+        available_cols = [name for name in result.ordered_cols if name in selected]
         if not available_cols:
             self.vif_results = pd.DataFrame({
                 "feature": pd.Series(dtype="str"),

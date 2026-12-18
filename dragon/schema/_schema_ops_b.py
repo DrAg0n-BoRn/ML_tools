@@ -4,6 +4,7 @@ from typing import Literal
 from .._core import get_logger
 
 from ._feature_schema import FeatureSchema
+from ._schema_validation import _resolve_schema_columns
 
 
 _LOGGER = get_logger("Schema Ops")
@@ -18,40 +19,47 @@ __all__ = [
 ]
 
 
-def validate_schema_match(df: pd.DataFrame, 
-                          schema: FeatureSchema, 
-                          allow_extra_cols: bool = True) -> bool:
+def validate_schema_match(
+    df: pd.DataFrame,
+    schema: FeatureSchema,
+    allow_extra_cols: bool = True,
+    order: Literal["strict", "first", "any"] = "strict"
+) -> bool:
     """
-    Validates whether the input DataFrame contains the features defined in the schema
-    and verifies that the column order matches the schema.
-    
+    Checks feature presence and column order without modifying the DataFrame.
+    All schema features must be present and all column names must be unique.
+
     Args:
         df (pd.DataFrame): The input DataFrame to validate.
         schema (FeatureSchema): The schema to validate against.
-        allow_extra_cols (bool): If True, validation will not fail if the DataFrame contains columns 
-                                  not present in the schema (target columns, etc.).
-                                  
+        allow_extra_cols (bool): If True, allow additional columns such as targets
+            wherever the selected order permits them. If False, reject all extras.
+        order (Literal["strict", "first", "any"]): For a schema with N features,
+            "strict" (default) requires the first N columns in schema order.
+            "first" allows those N features in any order within the first N columns.
+            "any" allows the features in any order and position.
+
     Returns:
-        bool: True if validation passes, False otherwise.
+        bool: True if validation passes. Otherwise, logs the reason and returns False.
     """
-    missing_features = [col for col in schema.feature_names if col not in df.columns]
-    
-    if missing_features:
-        _LOGGER.error(f"Validation failed. Missing required features: {missing_features}")
+    result = _resolve_schema_columns(df.columns.to_list(), schema.feature_names, order)
+
+    if result.missing_cols:
+        _LOGGER.error(f"Validation failed. Missing required features: {result.missing_cols}")
         return False
-        
-    if not allow_extra_cols:
-        extra_features = [col for col in df.columns if col not in schema.feature_names]
-        if extra_features:
-            _LOGGER.error(f"Validation failed. Extra columns found: {extra_features}")
-            return False
-        
-    # Validate column order (the relative order of schema features must match)
-    df_schema_cols = [col for col in df.columns if col in schema.feature_names]
-    if df_schema_cols != list(schema.feature_names):
-        _LOGGER.error("Validation failed. Column order does not match the schema.")
+
+    if result.duplicate_cols:
+        _LOGGER.error(f"Validation failed. Duplicate column names: {result.duplicate_cols}")
         return False
-            
+
+    if not allow_extra_cols and result.unexpected_cols:
+        _LOGGER.error(f"Validation failed. Extra columns found: {result.unexpected_cols}")
+        return False
+
+    if not result.order_matches:
+        _LOGGER.error(f"Validation failed. Column order does not match the schema with order='{order}'.")
+        return False
+
     return True
 
 

@@ -24,8 +24,8 @@ __all__ = [
 class DragonDatasetSequenceAutoregressive(_BaseSequenceDataset):
     """
     Creates windowed PyTorch datasets for autoregressive sequence tasks.
-    Targets are extracted directly from the feature columns, allowing columns 
-    to serve simultaneously as historical inputs and future outputs.
+    Target columns must belong to the schema. Their historical values are
+    included in the input windows and their future values supply the labels.
 
     Validation and test sequence-to-sequence target windows stay within their
     respective splits. Each split needs sequence_length rows for one full window.
@@ -42,21 +42,28 @@ class DragonDatasetSequenceAutoregressive(_BaseSequenceDataset):
                 test_size: Optional[float] = 0.1,
                 verbose: int = 2):
         """
-        Initializes the DragonDatasetSequenceAutoregressive with chronological splitting, scaling, and windowing.
+        Builds autoregressive windows after chronological splitting and optional scaling.
         
         Args:
-            pandas_df (pandas.DataFrame): The input DataFrame containing features and targets.
-            targets (list[str]): List of column names to be used as targets.
-            schema (FeatureSchema): Schema defining the expected features and their types.
+            pandas_df (pandas.DataFrame): Chronological rows with unique column names.
+                Columns may appear in any order. Columns outside the schema are
+                ignored with a warning when verbose >= 1.
+            targets (list[str]): One or more unique schema columns in the desired label order.
+            schema (FeatureSchema): Required columns, including targets, in feature order.
             prediction_mode (str): The prediction mode for the dataset. This determines how windows are created:
                 - autoregressive tasks include the targets in the input windows for feedback.
                 - sequence-to-sequence predicts a full sequence of outputs.
-                - sequence-to-value predicts a single value for the final time step.
+                - sequence-to-value predicts each target at the next time step.
             sequence_length (int): The length of the input sequences (window size).
             feature_scaler (str | DragonScaler): "fit" to fit a new scaler, "none" for no scaling, or an existing DragonScaler instance.
             validation_size (float | None): Fraction of data to use for validation.
             test_size (float | None): Fraction of data to use for testing.
-            verbose (int): Verbosity level for logging (0: silent, 1: warnings, 2: info, 3: detailed).
+            verbose (int): Verbosity level for logging (0: errors only, 1: warnings, 2: info, 3: detailed).
+
+        Raises:
+            ValueError: If required columns are missing, names are duplicated in the
+                DataFrame, schema or targets, or targets are empty or outside the schema.
+            TypeError: If a target column is not numeric.
         """
         if prediction_mode not in [MLTaskKeys.AUTOREGRESSIVE_SEQUENCE_SEQUENCE, MLTaskKeys.AUTOREGRESSIVE_SEQUENCE_VALUE]:
             _LOGGER.error(f"Invalid prediction_mode '{prediction_mode}' for autoregressive dataset.")
@@ -128,8 +135,8 @@ class DragonDatasetSequenceAutoregressive(_BaseSequenceDataset):
 class DragonDatasetSequenceExogenous(_BaseSequenceDataset):
     """
     Creates windowed PyTorch datasets for exogenous sequence tasks.
-    Targets are explicitly excluded from the input feature windows, 
-    meaning the model only relies on independent (exogenous) variables to predict the targets.
+    Target columns must belong to the schema. They supply the labels and
+    are excluded from the input windows.
 
     Feature and target columns are selected before windowing. Overlapping windows
     share the selected two-dimensional arrays.
@@ -149,21 +156,28 @@ class DragonDatasetSequenceExogenous(_BaseSequenceDataset):
                  test_size: Optional[float] = 0.1,
                  verbose: int = 2):
         """
-        Initializes the DragonDatasetSequence with chronological splitting, scaling, and windowing.
+        Builds exogenous windows after chronological splitting and optional scaling.
         
         Args:
-            pandas_df (pandas.DataFrame): The input DataFrame containing features and targets.
-            targets (list[str]): List of column names to be used as targets.
-            schema (FeatureSchema): Schema defining the expected features and their types.
+            pandas_df (pandas.DataFrame): Chronological rows with unique column names.
+                Columns may appear in any order. Columns outside the schema are
+                ignored with a warning when verbose >= 1.
+            targets (list[str]): One or more unique schema columns in the desired label order.
+            schema (FeatureSchema): Required columns, including targets, in feature order.
             prediction_mode (str): The prediction mode for the dataset. This determines how windows are created:
-                - exogenous tasks exclude the targets from training.
+                - exogenous tasks exclude the targets from the input windows.
                 - sequence-to-sequence predicts a full sequence of outputs.
-                - sequence-to-value predicts a single value for the final time step.
+                - sequence-to-value predicts each target at the next time step.
             sequence_length (int): The length of the input sequences (window size).
             feature_scaler (str | DragonScaler): "fit" to fit a new scaler, "none" for no scaling, or an existing DragonScaler instance.
             validation_size (float | None): Fraction of data to use for validation.
             test_size (float | None): Fraction of data to use for testing.
-            verbose (int): Verbosity level for logging (0: silent, 1: warnings, 2: info, 3: detailed).
+            verbose (int): Verbosity level for logging (0: errors only, 1: warnings, 2: info, 3: detailed).
+
+        Raises:
+            ValueError: If required columns are missing, names are duplicated in the
+                DataFrame, schema or targets, or targets are empty or outside the schema.
+            TypeError: If a target column is not numeric.
         """
         if prediction_mode not in [MLTaskKeys.EXOGENOUS_SEQUENCE_VALUE, MLTaskKeys.EXOGENOUS_SEQUENCE_SEQUENCE]:
             _LOGGER.error(f"Invalid prediction_mode '{prediction_mode}' for exogenous dataset.")

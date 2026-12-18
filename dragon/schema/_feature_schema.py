@@ -3,7 +3,6 @@ from pathlib import Path
 import json
 
 from ..IO import save_list_strings
-
 from .._core import get_logger
 from ..path_manager import make_fullpath
 from ..keys._keys import SchemaKeys, DatasetKeys, PytorchModelArchitectureKeys

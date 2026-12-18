@@ -13,6 +13,7 @@ from sklearn.preprocessing import LabelEncoder
 from .._core import get_logger
 from ..path_manager import make_fullpath
 from ..schema import FeatureSchema
+from ..schema._schema_validation import _resolve_schema_columns
 
 from .._ensemble_common._artifact import save_finalizedfile
 from .._ensemble_common._features import Backend, CategoricalInput, Task, prepare_features, validate_schema
@@ -192,6 +193,13 @@ class DragonEnsembleTrainer:
         """
         Fits every selected backend on the same training rows for one target.
 
+        With a supplied schema, all predictors and the target must be present
+        before splitting. Columns may appear in any order. Predictors follow
+        schema order and unrelated columns are ignored.
+
+        Without a schema, every column except the target is a predictor.
+        The schema and categorical mappings are learned from training rows only.
+
         Args:
             data (pd.DataFrame | str | Path): Named table or CSV path with unique headers.
                 Declare raw categorical predictors through schema or categorical_features
@@ -205,6 +213,10 @@ class DragonEnsembleTrainer:
 
         Returns:
             Self: The fitted trainer. A successful refit replaces the previous run.
+
+        Raises:
+            ValueError: If columns are duplicated, a required predictor or the target
+                is missing, or the target appears in the predictor schema.
         """
         if not isinstance(target, str) or not target:
             raise _invalid("target must be a single, nonempty column name.")
@@ -214,10 +226,27 @@ class DragonEnsembleTrainer:
             message = "data must be a pandas DataFrame or a CSV path."
             _LOGGER.error(message)
             raise TypeError(message)
-        if not data.columns.is_unique or target not in data.columns:
-            raise _invalid(f"The input requires unique column names and a target column named {target!r}.")
-        if self._schema is not None and target in self._schema.feature_names:
-            raise _invalid(f"The target {target!r} appears in the predictor schema.")
+        if self._schema is None:
+            if not data.columns.is_unique or target not in data.columns:
+                raise _invalid(f"The input requires unique column names and a target column named {target!r}.")
+            features = data.drop(columns=[target])
+        else:
+            if target in self._schema.feature_names:
+                raise _invalid(f"The target {target!r} appears in the predictor schema.")
+            result = _resolve_schema_columns(
+                columns=data.columns.to_list(),
+                feature_names=self._schema.feature_names,
+                order="any",
+                extra_cols=[target]
+            )
+            if result.duplicate_cols:
+                raise _invalid(f"Duplicate column names in ensemble input: {result.duplicate_cols}.")
+            if result.missing_cols:
+                raise _invalid(f"Missing required ensemble columns: {result.missing_cols}.")
+
+            # The resolver places the declared target after the predictors.
+            features = data.loc[:, result.ordered_cols[:-1]]
+
         y = data[target]
         if not isinstance(y, pd.Series):
             raise _invalid(f"Target {target!r} must select exactly one column.")
@@ -226,13 +255,8 @@ class DragonEnsembleTrainer:
         if self._task == "classification" and y.nunique() < 2:
             raise _invalid("Classification requires at least two distinct target values.")
         indices = self._split(y)
-        features = data.drop(columns=[target])
         schema = self._schema or derive_schema(features.iloc[indices["train"]], self._categorical_features)
         validate_schema(schema)
-        missing = [name for name in schema.feature_names if name not in features]
-        if missing:
-            raise _invalid(f"Missing required ensemble features: {missing}.")
-        features = features.loc[:, list(schema.feature_names)]
 
         classes = None
         if self._task == "classification":

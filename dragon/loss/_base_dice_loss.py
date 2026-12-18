@@ -33,7 +33,7 @@ class _BaseDiceLoss(nn.Module, ClassNameMixin):
             logits, targets, self.score_classes, self.ignore_pixel_value
         )
 
-        spatial_dims = tuple(range(2, logits.ndim))
+        spatial_dims = tuple(range(2, probs.ndim))
 
         intersection = torch.sum(probs * targets_one_hot, dim=spatial_dims)
         cardinality = torch.sum(probs + targets_one_hot, dim=spatial_dims)

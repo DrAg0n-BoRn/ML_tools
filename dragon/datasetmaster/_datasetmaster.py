@@ -4,6 +4,7 @@ from typing import Literal, Union, Optional
 
 from ..scaler import DragonScaler
 from ..schema import FeatureSchema
+from ..schema._schema_validation import _resolve_schema_columns
 
 from .._core import get_logger
 from ..keys._keys import MLTaskKeys
@@ -23,7 +24,11 @@ __all__ = [
 # Single target dataset
 class DragonDataset(_BaseDatasetMaker):
     """
-    Dataset maker for pre-processed, numerical pandas DataFrames with a single target column.
+    Prepares numerical features in schema order and infers a single target.
+
+    All schema features must be present and may appear in any order. The one
+    column outside the schema is the target. Autoencoders use a zero-valued
+    dummy target and ignore extra columns with a warning when verbose >= 1.
     """
     def __init__(self,
                  pandas_df: pandas.DataFrame,
@@ -38,10 +43,10 @@ class DragonDataset(_BaseDatasetMaker):
                  verbose: int = 2):
         """
         Args:
-            pandas_df (pandas.DataFrame): 
-                The pre-processed input DataFrame containing all columns. (features and single target).
-            schema (FeatureSchema): 
-                The definitive schema object from data_exploration.
+            pandas_df (pandas.DataFrame):
+                The pre-processed numerical DataFrame with unique column names.
+            schema (FeatureSchema):
+                Required features and their order in the input tensors.
             kind (str): 
                 The type of ML task. Must be one of:
                 - "regression"
@@ -66,6 +71,10 @@ class DragonDataset(_BaseDatasetMaker):
                 - 1: Warnings
                 - 2: Info
                 - 3: Detailed process info
+
+        Raises:
+            ValueError: If features are missing, names are duplicated, or a task
+                other than autoencoding has zero or multiple target columns.
         """
         super().__init__()
         
@@ -83,30 +92,46 @@ class DragonDataset(_BaseDatasetMaker):
         self.validation_split = validation_size
         self.test_split = test_size
         
-        # --- 1. Identify features (from schema) ---
-        self._feature_names = list(schema.feature_names)
-        
-        # --- 2. Infer target (by set difference) ---
-        all_cols_set = set(pandas_df.columns)
-        feature_cols_set = set(self._feature_names)
-        target_cols_set = all_cols_set - feature_cols_set
-        
-        # intercept "autoencoder" as a special case where there is no target column and we create a dummy target of zeros. 
+        # --- 1. Validate features before inferring the target ---
+        result = _resolve_schema_columns(pandas_df.columns.to_list(), schema.feature_names, order="any")
+        if not result.ordered_cols:
+            message = "The schema must define at least one feature and all feature names must be nonempty strings."
+            _LOGGER.error(message)
+            raise ValueError(message)
+
+        if result.missing_cols:
+            message = f"Schema Mismatch: Missing required features: {result.missing_cols}"
+            _LOGGER.error(message)
+            raise ValueError(message)
+
+        if result.duplicate_cols:
+            message = f"Schema Mismatch: Duplicate column names: {result.duplicate_cols}"
+            _LOGGER.error(message)
+            raise ValueError(message)
+
+        self._feature_names = result.ordered_cols
+
+        # --- 2. Infer the single target or create a dummy target for autoencoders ---
+        target_cols = result.unexpected_cols
         if kind == MLTaskKeys.AUTOENCODER:
+            if target_cols and verbose >= 1:
+                _LOGGER.warning(f"Ignoring extra columns for autoencoder: {target_cols}")
+
             target_name = "dummy_target"
             self._target_names = [target_name]
             self._id = "autoencoder"
-            # Create a dummy target series filled with zeros for the autoencoder
             target_series = pandas.Series(0.0, index=pandas_df.index, name=target_name)
         else:
-            if len(target_cols_set) == 0:
-                _LOGGER.error("No target column found. The schema's features match the DataFrame's columns exactly.")
-                raise ValueError()
-            if len(target_cols_set) > 1:
-                _LOGGER.error(f"Ambiguous target. Found {len(target_cols_set)} columns not in the schema: {list(target_cols_set)}. One target required.")
-                raise ValueError()
-                
-            target_name = list(target_cols_set)[0]
+            if not target_cols:
+                message = "No target column found. The schema's features match the DataFrame's columns exactly."
+                _LOGGER.error(message)
+                raise ValueError(message)
+            if len(target_cols) > 1:
+                message = f"Ambiguous target. Found {len(target_cols)} columns not in the schema: {target_cols}. One target required."
+                _LOGGER.error(message)
+                raise ValueError(message)
+
+            target_name = target_cols[0]
             self._target_names = [target_name]
             self._id = target_name
             target_series = pandas_df[target_name]
@@ -225,8 +250,11 @@ class DragonDataset(_BaseDatasetMaker):
 # --- Multi-Target Class ---
 class DragonDatasetMulti(_BaseDatasetMaker):
     """
-    Dataset maker for pre-processed, numerical pandas DataFrames with 
-    multiple target columns.
+    Prepares numerical data for multitarget regression or multilabel classification.
+
+    Features and targets may appear anywhere in the input. Features follow schema
+    order and targets follow target_columns order. Unrelated columns are ignored
+    with a warning when verbose >= 1.
     """
     def __init__(self,
                  pandas_df: pandas.DataFrame,
@@ -241,13 +269,13 @@ class DragonDatasetMulti(_BaseDatasetMaker):
                  verbose: int = 2):
         """
         Args:
-            pandas_df (pandas.DataFrame): 
-                The pre-processed input DataFrame with *all* columns
-                (features and targets).
-            target_columns (list[str]): 
-                List of target column names.
-            schema (FeatureSchema): 
-                The definitive schema object from data_exploration.
+            pandas_df (pandas.DataFrame):
+                The pre-processed numerical DataFrame with unique column names.
+            target_columns (list[str]):
+                One or more unique target names in the desired label order.
+                Targets must be separate from the schema features.
+            schema (FeatureSchema):
+                Required features and their order in the input tensors.
             kind (str):
                 The type of multi-target ML task. Must be one of:
                 - "multitarget regression"
@@ -268,6 +296,10 @@ class DragonDatasetMulti(_BaseDatasetMaker):
                 - 1: Warnings
                 - 2: Info
                 - 3: Detailed process info
+
+        Raises:
+            ValueError: If target_columns is empty, a required column is missing,
+                names are invalid or duplicated, or a target overlaps with a feature.
         """
         super().__init__()
         
@@ -290,29 +322,45 @@ class DragonDatasetMulti(_BaseDatasetMaker):
         self.validation_split = validation_size
         self.test_split = test_size
         
-        # --- 1. Get features and targets from schema/args ---
-        self._feature_names = list(schema.feature_names)
-        self._target_names = target_columns
+        # --- 1. Validate features and declared targets ---
+        if not target_columns:
+            message = "target_columns must contain at least one target column."
+            _LOGGER.error(message)
+            raise ValueError(message)
+
+        result = _resolve_schema_columns(
+            columns=pandas_df.columns.to_list(),
+            feature_names=schema.feature_names,
+            order="any",
+            extra_cols=target_columns
+        )
+        if not result.ordered_cols:
+            message = "The schema requires at least one feature. Feature and target names must be nonempty strings."
+            _LOGGER.error(message)
+            raise ValueError(message)
+
+        if result.missing_cols:
+            message = f"Missing required feature or target columns: {result.missing_cols}"
+            _LOGGER.error(message)
+            raise ValueError(message)
+
+        if result.duplicate_cols:
+            overlap = [name for name in target_columns if name in schema.feature_names]
+            if overlap:
+                message = f"Features and targets are not mutually exclusive. Overlap: {overlap}"
+            else:
+                message = f"Duplicate column names: {result.duplicate_cols}"
+            _LOGGER.error(message)
+            raise ValueError(message)
+
+        if result.unexpected_cols and verbose >= 1:
+            _LOGGER.warning(f"Columns in DataFrame but not in schema or targets: {result.unexpected_cols}")
+
+        # --- 2. Preserve schema feature order and requested target order ---
+        n_features = len(schema.feature_names)
+        self._feature_names = result.ordered_cols[:n_features]
+        self._target_names = result.ordered_cols[n_features:]
         self._id = f"{len(self._target_names)}-targets"
-        
-        # --- 2. Validation ---
-        all_cols_set = set(pandas_df.columns)
-        feature_cols_set = set(self._feature_names)
-        target_cols_set = set(self._target_names)
-
-        overlap = feature_cols_set.intersection(target_cols_set)
-        if overlap:
-            _LOGGER.error(f"Features and targets are not mutually exclusive. Overlap: {list(overlap)}")
-            raise ValueError()
-
-        schema_plus_targets = feature_cols_set.union(target_cols_set)
-        if (all_cols_set - schema_plus_targets):
-            if verbose >= 1:
-                _LOGGER.warning(f"Columns in DataFrame but not in schema or targets: {list(all_cols_set - schema_plus_targets)}")
-            
-        if (schema_plus_targets - all_cols_set):
-            _LOGGER.error(f"Columns in schema/targets but not in DataFrame: {list(schema_plus_targets - all_cols_set)}")
-            raise ValueError()
 
         # --- 3. Split Data ---
         features_df = pandas_df[self._feature_names]

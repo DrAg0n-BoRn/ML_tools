@@ -5,12 +5,11 @@ from pathlib import Path
 from typing import Literal, Union, Optional, overload
 
 from ..schema import FeatureSchema
+from ..schema._schema_validation import _reorganize_columns_to_schema
 
 from ..path_manager import make_fullpath, sanitize_filename
 from .._core import get_logger
 from .._helpers import atomic_output
-
-from ._utility_save_load import _validate_and_reorder_schema
 
 
 _LOGGER = get_logger("Parquet Save/Load")
@@ -167,63 +166,59 @@ def load_parquet_header(df_path: Union[str, Path], verbose: int = 3) -> tuple[st
 
 
 def load_parquet_with_schema(
-    df_path: Union[str, Path], 
+    df_path: Union[str, Path],
     schema: "FeatureSchema",
     empty_as_nan: bool = True,
+    extra_cols: Optional[list[str]] = None,
+    order: Literal["strict", "first", "any"] = "strict",
+    verbose: int = 3
 ) -> tuple[pd.DataFrame, str]:
     """
-    Loads a Parquet file into a Pandas DataFrame, strictly validating its
-    feature columns against a FeatureSchema.
+    Loads a Parquet file and returns its features in schema order.
 
-    This function wraps `load_parquet_dataframe`. After loading, it validates
-    that the first N columns of the DataFrame (where N =
-    len(schema.feature_names)) contain *exactly* the set of features
-    specified in the schema.
-
-    - If the columns are present but out of order, they are reordered.
-    - If any required feature is missing from the first N columns, it fails.
-    - If any extra column is found within the first N columns, it fails.
-
-    Columns *after* the first N are considered target columns and are
-    logged for verification.
+    All columns outside the schema are dropped unless explicitly listed in
+    extra_cols. Include target columns in extra_cols to retain them.
 
     Args:
-        df_path (str, Path): 
-            The path to the Parquet file.
-        schema (FeatureSchema): 
-            The schema object to validate against.
-        empty_as_nan (bool):
-            If True, converts empty strings to NaN.
+        df_path (str | Path): Path to the Parquet file.
+        schema (FeatureSchema): Required features and their output order.
+        empty_as_nan (bool): Convert whitespace-only strings to NaN.
+        order (Literal["strict", "first", "any"]): For N features, "strict" (default)
+            requires the first N columns in schema order. "first" allows any
+            permutation of those features in the first N columns. "any" allows
+            features in any position.
+        extra_cols (list[str] | None): Additional required columns to keep after
+            the features, in the specified order. If None, only features are kept.
+        verbose (int): Log dropped columns at level 1 and file loading at level 2 or higher.
 
     Returns:
-        (Tuple[pd.DataFrame, str]):
-            A tuple containing the loaded, validated (and possibly
-            reordered) pandas DataFrame and the base name of the file.
-            
+        tuple[pd.DataFrame, str]: The selected columns and the file stem.
+
     Raises:
-        ValueError: 
-            - If the DataFrame is missing columns required by the schema
-              within its first N columns.
-            - If the DataFrame's first N columns contain unexpected
-              columns that are not in the schema.
-        FileNotFoundError: 
-            If the file does not exist at the given path.
+        FileNotFoundError: If the file does not exist.
+        ValueError: If a required column is missing, names are invalid or
+            duplicated, or the input violates the selected feature order.
     """
     try:
         df, df_name = load_parquet_dataframe(
-            df_path=df_path, 
-            use_columns=None, 
-            kind="pandas", 
+            df_path=df_path,
+            use_columns=None,
+            kind="pandas",
             empty_as_nan=empty_as_nan,
-            verbose=True
+            verbose=verbose >= 2
         )
     except Exception as e:
         _LOGGER.error(f"Failed during initial load for schema validation: {e}")
-        raise e
-    
-    # Validate and reorder using the helper imported from _utility_save_load
-    df_validated = _validate_and_reorder_schema(df=df, schema=schema)
+        raise
 
+    df_validated = _reorganize_columns_to_schema(
+        df=df,
+        schema=schema,
+        order=order,
+        extra_cols=extra_cols,
+        drop_unexpected_cols=True,
+        verbose=verbose
+    )
     return df_validated, df_name
 
 
@@ -339,52 +334,54 @@ def save_parquet_dataframe(
 
 
 def save_parquet_with_schema(
-    df: pd.DataFrame, 
+    df: pd.DataFrame,
     full_path: Path,
     schema: "FeatureSchema",
     empty_as_nan: bool = True,
-    verbose: int = 3
+    extra_cols: Optional[list[str]] = None,
+    order: Literal["strict", "first", "any"] = "strict",
+    verbose: int = 3,
 ) -> None:
     """
-    Saves a pandas DataFrame to a Parquet file, strictly enforcing that the
-    first N columns match the FeatureSchema.
+    Validates a pandas DataFrame and saves its features in schema order to a Parquet file.
 
-    This function validates that the first N columns of the DataFrame
-    (where N = len(schema.feature_names)) contain *exactly* the set
-    of features specified in the schema.
-    
-    - If the columns are present but out of order, they are reordered.
-    - If any required feature is missing from the first N columns, it fails.
-    - If any extra column is found within the first N columns, it fails.
-
-    Columns *after* the first N are considered target columns and are
-    logged for verification.
+    All columns outside the schema are dropped from the saved file unless
+    explicitly listed in extra_cols. Include target columns in extra_cols to
+    retain them. The input DataFrame is unchanged.
 
     Args:
-        df (pd.DataFrame): 
-            The DataFrame to save.
-        full_path (Path): 
-            The complete file path where the DataFrame will be saved.
-        schema (FeatureSchema): 
-            The schema object to validate against.
-        empty_as_nan (bool):
-            If True, converts empty strings to NaN before saving.
-        verbose (int): 
-            Verbosity level for logging.
-                - 0: Error level
-                - 1: Warning level
-                - 2: Info level
-                - 3: Detailed process info
+        df (pd.DataFrame): The DataFrame to save.
+        full_path (Path): Destination path with the .parquet extension.
+        schema (FeatureSchema): Required features and their output order.
+        empty_as_nan (bool): Convert whitespace-only strings to NaN before saving.
+        extra_cols (list[str] | None): Additional required columns to keep after
+            the features, in the specified order. If None, only features are kept.
+        order (Literal["strict", "first", "any"]): For N features, "strict" (default)
+            requires the first N columns in schema order. "first" allows any
+            permutation of those features in the first N columns. "any" allows
+            features in any position.
+        verbose (int): Log dropped columns at level 1 and file saving at level 2 or higher.
+
+    Raises:
+        ValueError: If the path is invalid, a required column is missing, names
+            are invalid or duplicated, or the input violates the selected feature order.
     """
     if not isinstance(full_path, Path) or not full_path.suffix.endswith(".parquet"):
         message = 'A path object pointing to a .parquet file must be provided.'
         _LOGGER.error(message)
         raise ValueError(message)
-    
-    df_to_save = _validate_and_reorder_schema(df=df, schema=schema, verbose=verbose)
-    
+
+    df_to_save = _reorganize_columns_to_schema(
+        df=df,
+        schema=schema,
+        order=order,
+        extra_cols=extra_cols,
+        drop_unexpected_cols=True,
+        verbose=verbose
+    )
+
     save_parquet_dataframe_filename(
-        df=df_to_save, 
+        df=df_to_save,
         save_dir=full_path.parent,
         filename=full_path.name,
         empty_as_nan=empty_as_nan,

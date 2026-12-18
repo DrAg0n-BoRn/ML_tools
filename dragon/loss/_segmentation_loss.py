@@ -22,7 +22,9 @@ __all__ = [
 
 class DiceLoss(_BaseDiceLoss):
     """
-    Computes the Dice Similarity Coefficient loss for multi-class segmentation.
+    Computes the Dice Similarity Coefficient loss for binary and multiclass segmentation.
+
+    Binary logits may have shape [N, H, W] or [N, 1, H, W] with masks of shape [N, H, W].
     
     The Dice Loss evaluates the spatial overlap between the predicted probabilities 
     and the ground truth one-hot encoded masks. It is highly robust to class 
@@ -61,7 +63,9 @@ class DiceLoss(_BaseDiceLoss):
 
 class GeneralizedDiceLoss(_BaseDiceLoss):
     """
-    Computes the Generalized Dice Loss for multi-class segmentation.
+    Computes the Generalized Dice Loss for binary and multiclass segmentation.
+
+    Binary logits may have shape [N, H, W] or [N, 1, H, W] with masks of shape [N, H, W].
     
     This variation dynamically assigns class weights inversely proportional to the 
     squared area of the class in the ground truth. This ensures that small objects 

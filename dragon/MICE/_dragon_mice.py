@@ -8,6 +8,7 @@ from plotnine import ggplot, labs, theme, element_blank
 
 from ..utilities import load_dataframe, merge_dataframes_horizontal, save_dataframe_filename
 from ..schema import FeatureSchema
+from ..schema._schema_validation import _resolve_schema_columns
 
 from ..math_utilities import discretize_categorical_values
 from ..path_manager import make_fullpath, sanitize_filename
@@ -28,10 +29,11 @@ __all__ = [
 
 class DragonMICE:
     """
-    A modern MICE imputation pipeline that uses a FeatureSchema
-    to correctly discretize categorical features after imputation.
-    
-    Optionally supports Target Imputation.
+    Imputes missing values and discretizes categorical features using a FeatureSchema.
+
+    Both imputation modes require every schema feature and unique column names.
+    Columns outside the schema are treated as targets. By default they are
+    excluded from imputation and appended unchanged in their original order.
     """
     def __init__(
         self,
@@ -43,9 +45,14 @@ class DragonMICE:
         Initializes the DragonMICE imputation pipeline with a given dataset and schema.
         
         Args:
-            input_df_or_path (pd.DataFrame | str | Path): Input dataset as a pandas DataFrame or a path to a CSV file.
+            input_df_or_path (pd.DataFrame | str | Path): DataFrame or CSV file with
+                unique column names. Schema features may appear in any order.
             schema (FeatureSchema): A FeatureSchema instance that defines the features, including categorical features and their mappings.
             random_state (int): Seed for reproducibility of the MICE imputation process.
+
+        Raises:
+            ValueError: If the original CSV header contains duplicate names.
+            TypeError: If the input or schema has an unsupported type.
         """
         # Validation
         if not isinstance(schema, FeatureSchema):
@@ -60,7 +67,16 @@ class DragonMICE:
             self._df = input_df_or_path.copy()
             self._df_name = "unnamed_dataset"
         elif isinstance(input_df_or_path, (str, Path)):
-            self._df, self._df_name = load_dataframe(df_path=input_df_or_path, kind="pandas")
+            path = make_fullpath(input_df_or_path, enforce="file")
+            # Read the header as data before pandas can rename duplicate columns.
+            header = pd.read_csv(path, header=None, nrows=1, dtype=str, na_filter=False).iloc[0]
+            duplicates = header[header.duplicated()].unique().tolist()
+            if duplicates:
+                message = f"Duplicate column names in CSV header '{path.name}': {duplicates}"
+                _LOGGER.error(message)
+                raise ValueError(message)
+
+            self._df, self._df_name = load_dataframe(df_path=path, kind="pandas")
         else:
             _LOGGER.error("Input must be a pandas DataFrame, string, or pathlib.Path.")
             raise TypeError()
@@ -89,20 +105,43 @@ class DragonMICE:
         return self._schema
     
     def _prepare_data(self, impute_targets: bool) -> tuple[pd.DataFrame, pd.DataFrame, list[str]]:
-        """Splits the dataframe based on target imputation configuration."""
+        """
+        Validates schema features and separates targets before imputation.
+
+        With impute_targets=False, features follow schema order and targets
+        keep their original order. With True, all columns retain input order.
+
+        Returns:
+            The imputation input, targets held aside and names of input columns
+            containing missing values.
+
+        Raises:
+            KeyError: If a required schema feature is missing.
+            ValueError: If the schema is empty, feature names are invalid or
+                column names are duplicated in the schema or input.
+        """
+        result = _resolve_schema_columns(self._df.columns.to_list(), self._schema.feature_names, order="any")
+        if not result.ordered_cols:
+            message = "The schema must define at least one feature and all feature names must be nonempty strings."
+            _LOGGER.error(message)
+            raise ValueError(message)
+
+        if result.missing_cols:
+            message = f"Dataset '{self._df_name}' is missing schema features: {result.missing_cols}"
+            _LOGGER.error(message)
+            raise KeyError(message)
+
+        if result.duplicate_cols:
+            message = f"Duplicate column names in dataset '{self._df_name}' or its schema: {result.duplicate_cols}"
+            _LOGGER.error(message)
+            raise ValueError(message)
+
         if impute_targets:
             df_input = self._df
-            df_targets_to_save = pd.DataFrame(index=self._df.index) 
+            df_targets_to_save = pd.DataFrame(index=self._df.index)
         else:
-            feature_cols = list(self._schema.feature_names)
-            
-            if not set(feature_cols).issubset(self._df.columns):
-                missing = set(feature_cols) - set(self._df.columns)
-                _LOGGER.error(f"Dataset '{self._df_name}' is missing schema features: {missing}")
-                raise KeyError()
-
-            df_input = self._df[feature_cols]
-            df_targets_to_save = self._df.drop(columns=feature_cols)
+            df_input = self._df[result.ordered_cols]
+            df_targets_to_save = self._df.drop(columns=result.ordered_cols)
         
         imputed_column_names = [col for col in df_input.columns if df_input[col].isna().any()]
         return df_input, df_targets_to_save, imputed_column_names
@@ -162,11 +201,17 @@ class DragonMICE:
         
         Args:
             save_metrics_dir (str | Path): Directory to save convergence and distribution metrics.
-            impute_targets (bool): Whether to include target columns in the imputation process.
+            impute_targets (bool): If True, impute all columns in input order.
+                If False, impute features in schema order and append all other
+                columns unchanged in their original order.
             iterations (int): Number of MICE iterations to perform.
             
         Returns:
             pd.DataFrame: The final imputed dataframe with schema-based discretization applied.
+
+        Raises:
+            KeyError: If a required schema feature is missing in either mode.
+            ValueError: If the schema is invalid or column names are duplicated.
         """
         save_metrics_path = make_fullpath(save_metrics_dir, make=True, enforce="directory")
         
@@ -216,8 +261,14 @@ class DragonMICE:
             save_datasets_dir (str | Path): Directory to save the resulting imputed datasets.
             save_metrics_dir (str | Path): Directory to save convergence and distribution metrics.
             resulting_datasets (int): Number of imputed datasets to generate.
-            impute_targets (bool): Whether to include target columns in the imputation process.
+            impute_targets (bool): If True, impute all columns in input order.
+                If False, impute features in schema order and append all other
+                columns unchanged in their original order.
             iterations (int): Number of MICE iterations to perform.
+
+        Raises:
+            KeyError: If a required schema feature is missing in either mode.
+            ValueError: If the schema is invalid or column names are duplicated.
         """
         save_datasets_path = make_fullpath(save_datasets_dir, make=True, enforce="directory")
         save_metrics_path = make_fullpath(save_metrics_dir, make=True, enforce="directory")

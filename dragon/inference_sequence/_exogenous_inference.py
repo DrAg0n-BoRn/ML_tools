@@ -83,27 +83,35 @@ class DragonSequenceExogenousHandler(_BaseSequenceInferenceHandler):
                  initial_sequence: Optional[Union[np.ndarray, torch.Tensor]] = None,
                  ) -> pd.DataFrame:
         """
-        Forecast using sliding exogenous windows for 'n_steps' into the future.
-        
-        Exogenous features must be provided as a pandas DataFrame containing at least 'n_steps' of future data.
+        Forecasts n_steps by sliding the input window over known exogenous values.
+
+        The first n_steps rows are used in chronological order. All non-target
+        schema columns are required and may appear in any order. Column names
+        must be unique, including those of ignored extra columns.
         
         Args:
             n_steps (int): The number of future time steps to predict.
-            future_exogenous (pd.DataFrame): Future known exogenous variables (un-scaled).
-            initial_sequence (np.ndarray | torch.Tensor, optional): The historical sequence (un-scaled).
+            future_exogenous (pd.DataFrame): Unscaled future inputs with at least n_steps rows.
+            initial_sequence (np.ndarray | torch.Tensor, optional): Unscaled history in
+                full schema order. Defaults to the saved sequence.
 
         Returns:
-            pd.DataFrame: A DataFrame containing the forecasts.
+            pd.DataFrame: One row per forecast step and one column per target.
+
+        Raises:
+            TypeError: If future_exogenous is not a pandas DataFrame.
+            ValueError: If n_steps is not positive, the initial sequence is missing
+                or has the wrong shape, or required future data is missing, too short
+                or contains duplicate column names.
         """
         if n_steps <= 0:
             _LOGGER.error(f"'n_steps' must be a positive integer greater than 0. Received: {n_steps}")
             raise ValueError()
             
-        if not isinstance(future_exogenous, pd.DataFrame):
-            _LOGGER.error("'future_exogenous' must be a pandas DataFrame to ensure safe column alignment.")
-            raise TypeError()   
-        
-        # --- 1. Resolve Initial Sequence ---
+        # --- 1. Prepare Future Exogenous Data ---
+        scaled_exog_tensor = self._prepare_future_exogenous(future_exogenous, n_steps)
+
+        # --- 2. Resolve Initial Sequence ---
         if initial_sequence is None:
             if self.initial_sequence is None:
                 _LOGGER.error("No 'initial_sequence' provided/loaded. Cannot forecast.")
@@ -124,7 +132,7 @@ class DragonSequenceExogenousHandler(_BaseSequenceInferenceHandler):
              _LOGGER.error(f"initial_sequence feature mismatch. Expected {self._num_features}, got {num_features}.")
              raise ValueError()
 
-        # --- 2. Scale Initial Sequence & Isolate Exogenous Features ---
+        # --- 3. Scale Initial Sequence & Isolate Exogenous Features ---
         if self.feature_scaler is None:
             scaled_initial = initial_sequence_tensor
         else:
@@ -134,31 +142,6 @@ class DragonSequenceExogenousHandler(_BaseSequenceInferenceHandler):
             
         # The model only takes exogenous inputs
         current_scaled_exog_sequence = scaled_initial[:, self._exog_indices].to(self.device)
-
-        # --- 3. Resolve & Scale Future Exogenous Data ---
-        if len(future_exogenous) < n_steps:
-            _LOGGER.error(f"'future_exogenous' must have at least {n_steps} rows for a {n_steps}-step forecast.")
-            raise ValueError()
-            
-        missing_cols = [col for col in self._exog_names if col not in future_exogenous.columns]
-        if missing_cols:
-            _LOGGER.error(f"'future_exogenous' is missing required exogenous columns: {missing_cols}")
-            raise ValueError()
-            
-        exog_np = future_exogenous[self._exog_names].iloc[:n_steps].to_numpy()
-        # Scaling below writes in place, do not share the DataFrame's storage.
-        exog_tensor = _numpy_to_float_tensor(exog_np, copy=True)
-        
-        scaled_exog_tensor = exog_tensor.to(self.device)
-        
-        # Efficiently scale only the continuous exogenous features without dummy matrices
-        if self.feature_scaler and self.feature_scaler.continuous_feature_indices and self.feature_scaler.mean_ is not None and self.feature_scaler.std_ is not None:
-            for i, abs_idx in enumerate(self._exog_indices):
-                if abs_idx in self.feature_scaler.continuous_feature_indices:
-                    stat_idx = self.feature_scaler.continuous_feature_indices.index(abs_idx)
-                    mean = self.feature_scaler.mean_[stat_idx].to(self.device)
-                    std = self.feature_scaler.std_[stat_idx].to(self.device)
-                    scaled_exog_tensor[:, i] = (scaled_exog_tensor[:, i] - mean) / (std + 1e-8)
 
         # --- 4. Sliding Exogenous Window Loop ---
         descaled_predictions = []
