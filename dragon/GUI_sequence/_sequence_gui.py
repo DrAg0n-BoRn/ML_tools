@@ -10,6 +10,7 @@ import numpy as np
 import pandas as pd
 
 from .._core import get_logger
+from .._helpers import _validate_csv
 from ..keys._keys import MLTaskKeys as T, PyTorchCheckpointKeys as K
 from ..schema import FeatureSchema
 
@@ -35,6 +36,10 @@ class DragonSequenceGUI:
     History and future data can be named DataFrames, CSV paths, or two-dimensional
     NumPy arrays in schema order. Rows are chronological, oldest first. Omitted
     history uses the unscaled, encoded window saved during finalization.
+
+    Supply uncompressed UTF-8 CSV files with unique, nonblank column names.
+    Every record must match the header's field count, including empty fields
+    and columns the model ignores. This check covers the entire file.
     """
 
     def __init__(self, handler: DragonSequenceAutoregressiveHandler | DragonSequenceExogenousHandler):
@@ -89,21 +94,28 @@ class DragonSequenceGUI:
         return cls(handler)
 
     def _table(self, source: _Table, *, history: bool, rows: int, mode: _CategoryMode) -> pd.DataFrame:
+        """
+        Return the last history rows or first future rows in model input order.
+
+        Validate the entire CSV before selecting columns. Read history in chunks
+        and load only the requested future rows. A blank record in a single-column
+        CSV occupies a time step. Convert values in the selected window.
+        """
         if mode not in ("raw", "encoded"):
             raise _invalid("categorical_input must be 'raw' or 'encoded'.")
         required = self.history_names if history else self.exogenous_names
         role = "history" if history else "future_exogenous"
         if isinstance(source, (str, Path)):
-            path = Path(source).expanduser()
-            # Inspect the original header before pandas disambiguates repeated names.
-            headers = pd.read_csv(path, header=None, nrows=1, dtype=str, keep_default_na=False).iloc[0]
-            if headers.duplicated().any():
-                raise _invalid(f"Column names in {role} must be unique.")
-            if not set(required).issubset(headers):
+            path = Path(source).expanduser().resolve(strict=True)
+            validation = _validate_csv(path)
+            if validation.error is not None:
+                raise _invalid(f"Failed to load {role}. {validation.error}")
+            if not set(required).issubset(validation.header):
                 raise _invalid(f"{role} requires columns {list(required)}.")
             if history:
                 frame = pd.DataFrame(columns=list(required))
                 with pd.read_csv(path, usecols=list(required), dtype=str, keep_default_na=False,
+                                 skiprows=validation.leading_blank_lines, skip_blank_lines=validation.skip_blank_lines,
                                  chunksize=max(rows, 8192)) as chunks:
                     for chunk in chunks:
                         if len(chunk) >= rows:
@@ -111,7 +123,9 @@ class DragonSequenceGUI:
                         elif len(chunk):
                             frame = pd.concat([frame.tail(rows - len(chunk)), chunk], ignore_index=True)
             else:
-                frame = pd.read_csv(path, usecols=list(required), dtype=str, keep_default_na=False, nrows=rows)
+                frame = pd.read_csv(path, usecols=list(required), dtype=str, keep_default_na=False,
+                                    skiprows=validation.leading_blank_lines, skip_blank_lines=validation.skip_blank_lines,
+                                    nrows=rows)
         elif isinstance(source, pd.DataFrame):
             frame = source
         elif isinstance(source, np.ndarray):
@@ -200,7 +214,8 @@ class DragonSequenceGUI:
         Args:
             history (DataFrame | ndarray | str | Path | None): Chronological history. At least
                 sequence_length rows are required. Exogenous models only require the non-target
-                columns. None uses the saved window.
+                columns. CSV structure is checked across the entire file before the last
+                sequence_length rows are used. None uses the saved window.
             categorical_input (str): 'raw' for original labels or 'encoded' for saved integer
                 codes. A feature with only a cardinality always takes zero-based codes.
             decode (bool): Restore original labels for mapped categorical targets.
@@ -222,6 +237,10 @@ class DragonSequenceGUI:
                  categorical_input: _CategoryMode = "raw", decode: bool = True) -> pd.DataFrame:
         """
         Advances the saved sequence model through a forecasting horizon.
+
+        Both CSV files are checked for valid headers and consistent field counts,
+        including records before the history window and beyond the forecast horizon.
+        Malformed records raise ValueError before forecasting.
 
         Args:
             n_steps (int): Number of future steps.

@@ -7,7 +7,8 @@ import torch
 from torch import nn
 import numpy as np
 from pathlib import Path
-from typing import Union, Optional, Callable, Any
+from typing import Union, Optional, Any
+from collections.abc import Callable
 from PIL import Image
 from abc import abstractmethod
 

@@ -1,6 +1,6 @@
 import torch
 from torch import nn
-from typing import Any
+from typing import Any, Optional
 
 from .._core import get_logger
 
@@ -28,7 +28,7 @@ class _BaseMLP(_ArchitectureHandlerMixin):
     def __init__(self, 
                  in_features: int, 
                  out_targets: int,
-                 hidden_layers: list[int], 
+                 hidden_layers: Optional[list[int]],
                  drop_out: float) -> None:
         super().__init__()
 
@@ -39,6 +39,8 @@ class _BaseMLP(_ArchitectureHandlerMixin):
         if not isinstance(out_targets, int) or out_targets < 1:
             _LOGGER.error("'out_targets' must be a positive integer.")
             raise ValueError()
+        if hidden_layers is None:
+            hidden_layers = [256, 128]
         if not isinstance(hidden_layers, list) or not all(isinstance(n, int) for n in hidden_layers):
             _LOGGER.error("'hidden_layers' must be a list of integers.")
             raise TypeError()
@@ -49,13 +51,13 @@ class _BaseMLP(_ArchitectureHandlerMixin):
         # --- Save configuration ---
         self.in_features = in_features
         self.out_targets = out_targets
-        self.hidden_layers = hidden_layers
+        self.hidden_layers = hidden_layers.copy()
         self.drop_out = drop_out
 
         # --- Build the core MLP network ---
         mlp_layers = []
         current_features = in_features
-        for neurons in hidden_layers:
+        for neurons in self.hidden_layers:
             mlp_layers.extend([
                 nn.Linear(current_features, neurons),
                 nn.BatchNorm1d(neurons),

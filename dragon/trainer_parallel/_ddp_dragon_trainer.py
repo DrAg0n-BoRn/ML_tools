@@ -8,8 +8,9 @@ from ..configuration import DragonDDPConfig
 
 from ..keys._keys import PyTorchLogKeys, MLTaskKeys, DDPKeys
 from .._core import get_logger
+from .._torch_helpers import _format_regression_output_and_target
 
-from ._base_parallel_trainer import _BaseParallelTrainer
+from ._base_parallel_trainer import _BaseParallelTrainer, _cleanup_on_init_error
 
 
 _LOGGER = get_logger("Parallel Trainer")
@@ -26,7 +27,8 @@ class DragonTrainerDDP(_BaseParallelTrainer):
     Designed exclusively for distributed training; evaluation and finalization 
     should be performed using the standard DragonTrainer.
     """
-    def __init__(self, 
+    @_cleanup_on_init_error
+    def __init__(self,
                  model: nn.Module, 
                  train_dataset: Dataset, 
                  validation_dataset: Dataset, 
@@ -41,6 +43,11 @@ class DragonTrainerDDP(_BaseParallelTrainer):
                  ddp_config: Optional[DragonDDPConfig] = None):
         """
         Initializes the DDP trainer for tabular and general ML tasks.
+
+        For regression, predictions and labels may use either [N] or [N, 1]
+        for a single target. Multiple targets require matching [N, T] shapes.
+        Mismatched batch sizes or target counts raise ValueError before the
+        training or validation loss on the local batch.
         
         Args:
             model (nn.Module): The model to be trained.
@@ -85,20 +92,24 @@ class DragonTrainerDDP(_BaseParallelTrainer):
                 _LOGGER.error(f"The provided criterion is not a valid PyTorch loss module: {type(self.criterion)}")
             raise TypeError()
             
-        self.criterion = self.criterion.to(self.device)
+        self.criterion: nn.Module = self.criterion.to(self.device)
         
-    def _format_output_and_target(self, output: torch.Tensor, target: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Formats the outputs and targets strictly for the criterion."""
-        # Strict type enforcement for loss functions
+    def _format_output_and_target(
+        self,
+        output: torch.Tensor,
+        target: torch.Tensor,
+        batch_size: Optional[int] = None
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Align regression shapes or format classification labels before computing the loss."""
+        if self.kind in (MLTaskKeys.REGRESSION, MLTaskKeys.MULTITARGET_REGRESSION):
+            return _format_regression_output_and_target(output, target, self.kind, batch_size)
+
         if self.kind in MLTaskKeys.ALL_BINARY_TASKS:
             target = target.float()
         elif self.kind == MLTaskKeys.MULTICLASS_CLASSIFICATION:
             target = target.long()
-        elif self.kind in [MLTaskKeys.REGRESSION, MLTaskKeys.MULTITARGET_REGRESSION]:
-            target = target.float()
 
-        # Shape mismatch handling
-        if self.kind in [MLTaskKeys.REGRESSION, MLTaskKeys.BINARY_CLASSIFICATION]:
+        if self.kind == MLTaskKeys.BINARY_CLASSIFICATION:
             if output.ndim == 2 and output.shape[1] == 1 and target.ndim == 1:
                 output = output.squeeze(1)
                 
@@ -125,9 +136,9 @@ class DragonTrainerDDP(_BaseParallelTrainer):
             
             output = self.model(features)
             
-            output, target = self._format_output_and_target(output, target)
+            output, target = self._format_output_and_target(output, target, batch_size)
                 
-            loss = self.criterion(output, target) # type: ignore
+            loss = self.criterion(output, target)
             loss.backward()
             self.optimizer.step()
 
@@ -167,9 +178,9 @@ class DragonTrainerDDP(_BaseParallelTrainer):
                 
                 output = self.model(features)
                 
-                output, target = self._format_output_and_target(output, target)
+                output, target = self._format_output_and_target(output, target, batch_size)
                 
-                loss = self.criterion(output, target) # type: ignore
+                loss = self.criterion(output, target)
                 
                 running_loss += loss.item() * batch_size
                 total_samples += batch_size

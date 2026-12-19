@@ -1,4 +1,3 @@
-import torch
 from torch import nn
 
 from .._core import get_logger

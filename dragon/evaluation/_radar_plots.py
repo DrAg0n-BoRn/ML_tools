@@ -1,7 +1,7 @@
 import plotly.graph_objects as go
 import matplotlib.colors as mcolors
 from pathlib import Path
-from typing import Optional, List, Union
+from typing import Optional, Union
 
 from ..keys._config import _EvaluationConfig
 from .._core import get_logger
@@ -35,17 +35,19 @@ def calculate_smart_margin_left_right(max_feature_length: int) -> int:
 
 
 def save_radar_chart(
-    scores: List[float], 
-    target_names: List[str], 
+    scores: list[float],
+    target_names: list[str],
     line_color: str, 
     fill_rgba: str, 
     title: str, 
     save_path_base: Union[str, Path], 
     margin_lr: int, 
     font_size: int, 
-    tick_range: List[float] = [0.0, 1.0], 
-    tick_vals: Optional[List[float]] = None
+    tick_range: Optional[list[float]] = None,
+    tick_vals: Optional[list[float]] = None
 ) -> None:
+    if tick_range is None:
+        tick_range = [0.0, 1.0]
     if tick_vals is None:
         tick_vals = [0.0, 0.2, 0.4, 0.6, 0.8, 1.0]
 

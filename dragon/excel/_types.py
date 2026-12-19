@@ -3,7 +3,8 @@
 from __future__ import annotations
 from dataclasses import dataclass, field, replace
 from types import MappingProxyType
-from typing import Any, Literal, Mapping, TypeAlias
+from typing import Any, Literal, TypeAlias
+from collections.abc import Mapping
 import pandas as pd
 import polars as pl
 

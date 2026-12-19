@@ -1,4 +1,5 @@
-from typing import Literal, Union, Optional, Callable
+from typing import Literal, Union, Optional
+from collections.abc import Callable
 from pathlib import Path
 from torch.utils.data import DataLoader, Dataset
 import torch

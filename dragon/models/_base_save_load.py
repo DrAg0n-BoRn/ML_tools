@@ -85,7 +85,7 @@ class _ArchitectureHandlerMixin(nn.Module, ClassNameMixin, ABC):
             target_path = user_path
         else:
             _LOGGER.error(f"Invalid path: '{file_or_dir}'")
-            raise IOError()
+            raise OSError()
 
         with open(target_path, 'r') as f:
             saved_data = json.load(f)
@@ -134,7 +134,7 @@ class _ArchitectureHandlerMixin(nn.Module, ClassNameMixin, ABC):
             return dict(self.named_children()) # type: ignore
         except Exception as e:
             _LOGGER.error(f"Error retrieving model named children: {e}")
-            raise e
+            raise
 
 
 ##################################

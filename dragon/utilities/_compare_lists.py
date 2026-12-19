@@ -55,10 +55,8 @@ def compare_lists(
         results[MISMATCH_KEY] = []
         sentinel = object()
 
-        if check_type_only:
-            compare_func = lambda a, b: type(a) == type(b)
-        else:
-            compare_func = lambda a, b: a == b
+        def compare_func(a, b):
+            return type(a) is type(b) if check_type_only else a == b
 
         for index, (item_a, item_b) in enumerate(
             zip_longest(list_A, list_B, fillvalue=sentinel)

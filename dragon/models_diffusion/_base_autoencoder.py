@@ -129,9 +129,9 @@ class _BaseAutoencoder(_ArchitectureBuilder, ABC):
                     _LOGGER.warning(f"'{ScalerKeys.FEATURE_SCALER}' key not found in the loaded scaler dictionary.")
         
         if verbose >= 2:
-            base_msg = f"Model architecture and weights successfully loaded."
+            base_msg = "Model architecture and weights successfully loaded."
             if model.scaler is not None:
-                base_msg += f" Feature scaler successfully loaded and set."
+                base_msg += " Feature scaler successfully loaded and set."
             _LOGGER.info(base_msg)
         
         return model

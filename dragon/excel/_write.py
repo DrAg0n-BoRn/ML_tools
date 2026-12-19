@@ -6,7 +6,8 @@ import re
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, Mapping, Literal
+from typing import Any, Literal
+from collections.abc import Mapping
 from itertools import chain
 import polars as pl
 

@@ -1,6 +1,7 @@
 import polars as pl
 from pathlib import Path
-from typing import Union, Optional, Any, Callable
+from typing import Union, Optional, Any
+from collections.abc import Callable
 
 from ..utilities import load_dataframe, save_dataframe_filename
 

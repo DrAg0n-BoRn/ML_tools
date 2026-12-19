@@ -9,7 +9,7 @@ from ..configuration import DragonDDPConfig
 from .._core import get_logger
 from ..keys._keys import PyTorchLogKeys, MLTaskKeys, DDPKeys
 
-from ._base_parallel_trainer import _BaseParallelTrainer
+from ._base_parallel_trainer import _BaseParallelTrainer, _cleanup_on_init_error
 
 
 _LOGGER = get_logger("Parallel Vision Trainer")
@@ -27,7 +27,8 @@ class DragonVisionTrainerDDP(_BaseParallelTrainer):
     should be performed using the standard DragonVisionTrainer by loading 
     the saved checkpoints.
     """
-    def __init__(self, 
+    @_cleanup_on_init_error
+    def __init__(self,
                  model: nn.Module, 
                  train_dataset: Dataset, 
                  validation_dataset: Dataset, 
@@ -85,7 +86,7 @@ class DragonVisionTrainerDDP(_BaseParallelTrainer):
                 _LOGGER.error(f"The provided criterion is not a valid PyTorch loss module: {type(self.criterion)}")
             raise TypeError()
             
-        self.criterion = self.criterion.to(self.device)
+        self.criterion: nn.Module = self.criterion.to(self.device)
     
     def _format_output_and_target(self, output: torch.Tensor, target: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Formats the outputs and targets strictly for the criterion."""
@@ -112,7 +113,6 @@ class DragonVisionTrainerDDP(_BaseParallelTrainer):
 
     def _train_step(self) -> dict[str, float]:
         self.model: nn.Module # model is already wrapped in DDP in the base class
-        self.criterion: nn.Module # loss function is a PyTorch loss module
         
         self.model.train()
         running_loss = 0.0

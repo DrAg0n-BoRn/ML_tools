@@ -569,10 +569,10 @@ def _validate_target_names(names: list[str]) -> list[str]:
 def _validate_threshold(threshold: float) -> float:
     """Helper for finalize classes"""
     if not isinstance(threshold, float):
-        _LOGGER.error(f"Classification threshold must be a float.")
+        _LOGGER.error("Classification threshold must be a float.")
         raise TypeError()
     elif not np.isfinite(threshold) or threshold < 0.1 or threshold > 0.9:
-        _LOGGER.error(f"Classification threshold must be in the range [0.1, 0.9]")
+        _LOGGER.error("Classification threshold must be in the range [0.1, 0.9]")
         raise ValueError()
     
     return threshold

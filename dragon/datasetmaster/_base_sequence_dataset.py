@@ -2,7 +2,7 @@ import torch
 from torch.utils.data import Dataset
 import pandas
 import numpy
-from typing import Literal, Union, Optional
+from typing import Literal, Union, Optional, Self
 from pathlib import Path
 from abc import ABC, abstractmethod
 from collections import Counter
@@ -114,7 +114,7 @@ class _PytorchSequenceDataset(Dataset):
         return self._class_map
 
 
-class _BaseSequenceDataset(_BaseDatasetMaker, ABC):
+class _BaseSequenceDataset(_BaseDatasetMaker[_PytorchSequenceDataset, dict[str, int]], ABC):
     """
     Abstract base class for sequence datasets.
     Handles shared chronological splitting, scaling, and validation logic.
@@ -241,7 +241,6 @@ class _BaseSequenceDataset(_BaseDatasetMaker, ABC):
         }
         
         # Populate class_map for categorical targets
-        self.class_map: dict[str, dict[str, int]] = {}
         self.classes = list() 
 
         if schema.categorical_mappings:
@@ -359,11 +358,11 @@ class _BaseSequenceDataset(_BaseDatasetMaker, ABC):
             self.target_scaler = None
             
         # --- 4. Generate Windows ---
-        self._train_ds: Optional[_PytorchSequenceDataset] = self._create_windowed_dataset(X_train_np, verbose=verbose)
+        self._train_ds = self._create_windowed_dataset(X_train_np, verbose=verbose)
         del X_train_np
-        self._val_ds: Optional[_PytorchSequenceDataset] = self._create_windowed_dataset(X_val_np, verbose=verbose)
+        self._val_ds = self._create_windowed_dataset(X_val_np, verbose=verbose)
         del X_val_np
-        self._test_ds: Optional[_PytorchSequenceDataset] = self._create_windowed_dataset(X_test_np, verbose=verbose)
+        self._test_ds = self._create_windowed_dataset(X_test_np, verbose=verbose)
         del X_test_np
 
         # Update shapes
@@ -494,7 +493,7 @@ class _BaseSequenceDataset(_BaseDatasetMaker, ABC):
         )
 
     @classmethod
-    def from_bundle(cls, filepath: Union[str, Path], verbose: bool = True) -> '_BaseSequenceDataset':
+    def from_bundle(cls, filepath: Union[str, Path], verbose: bool = True) -> Self:
         """
         Alternative constructor to instantiate a dataset object from a saved bundle.
         
@@ -652,7 +651,10 @@ class _BaseSequenceDataset(_BaseDatasetMaker, ABC):
         s += f"  Feature-Scaler: {'Present' if self.feature_scaler else 'None'}\n"
         s += f"  Target-Scaler: {'Present' if self.target_scaler else 'None'}\n"
         
-        if self._train_ds: s += f"  Train Windows: {len(self._train_ds)}\n"
-        if self._val_ds: s += f"  Validation Windows: {len(self._val_ds)}\n"
-        if self._test_ds: s += f"  Test Windows: {len(self._test_ds)}\n"
+        if self._train_ds:
+            s += f"  Train Windows: {len(self._train_ds)}\n"
+        if self._val_ds:
+            s += f"  Validation Windows: {len(self._val_ds)}\n"
+        if self._test_ds:
+            s += f"  Test Windows: {len(self._test_ds)}\n"
         return s

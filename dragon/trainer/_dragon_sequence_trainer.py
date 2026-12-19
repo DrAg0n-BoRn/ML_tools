@@ -218,7 +218,8 @@ class DragonSequenceTrainer(_BaseDragonTrainer):
                         target_t = targets
                     elif self._is_seq_to_val:
                         target_t = targets[:, i]
-                    elif self._is_seq_to_seq:
+                    else:
+                        # The remaining validated task is sequence-to-sequence.
                         target_t = targets[:, :, i] if targets.ndim == 3 else targets
                 else:
                     _LOGGER.error(f"Unsupported target type: {type(targets)}")

@@ -1,6 +1,7 @@
 import torch
 import torch.nn as nn
-from typing import Any, Literal
+from typing import Any, ClassVar, Literal
+from collections.abc import Callable
 
 from ..schema import FeatureSchema
 from .._core import get_logger
@@ -45,14 +46,14 @@ class DragonGateModel(_ArchitectureBuilder):
     Combines Gated Feature Learning Units (GFLU) for feature interaction learning
     with Differentiable Decision Trees for prediction.
     """
-    ACTIVATION_MAP = {
+    ACTIVATION_MAP: ClassVar[dict[str, Callable[..., torch.Tensor]]] = {
         "entmax": entmax15,
         "sparsemax": sparsemax,
         "softmax": lambda x: nn.functional.softmax(x, dim=-1),
         "t-softmax": t_softmax,
     }
     
-    BINARY_ACTIVATION_MAP = {
+    BINARY_ACTIVATION_MAP: ClassVar[dict[str, Callable[..., torch.Tensor]]] = {
         "entmoid": entmoid15,
         "sparsemoid": sparsemoid,
         "sigmoid": torch.sigmoid,
@@ -337,7 +338,7 @@ class DragonGateModel(_ArchitectureBuilder):
                 if self.head.T0.shape == mean_target.shape:
                     self.head.T0.data = mean_target
                     if verbose >= 2:
-                        _LOGGER.info(f"GATE data-aware initialization complete. Ready to train.")
+                        _LOGGER.info("GATE data-aware initialization complete. Ready to train.")
                 elif self.head.T0.numel() == 1 and mean_target.numel() == 1: # type: ignore
                     # scalar case
                     self.head.T0.data = mean_target.view(self.head.T0.shape) # type: ignore

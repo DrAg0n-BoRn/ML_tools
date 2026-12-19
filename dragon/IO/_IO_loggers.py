@@ -110,7 +110,7 @@ def custom_logger(
             _LOGGER.info(f"Log saved as: '{base_path.name}'")
 
     except Exception:
-        _LOGGER.exception(f"Log not saved.")
+        _LOGGER.exception("Log not saved.")
 
 
 def _log_list_to_txt(data: list[Any], path: Path) -> None:

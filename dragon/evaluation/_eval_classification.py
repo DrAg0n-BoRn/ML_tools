@@ -227,9 +227,12 @@ def _save_calibration_plot(y_true_binary: np.ndarray, y_score: np.ndarray, save_
     user_chosen_bins = format_config.calibration_bins
     if not isinstance(user_chosen_bins, int) or user_chosen_bins <= 0:
         n_samples = y_true_binary.shape[0]
-        if n_samples < 200: dynamic_bins = 5
-        elif n_samples < 1000: dynamic_bins = 10
-        else: dynamic_bins = 15
+        if n_samples < 200:
+            dynamic_bins = 5
+        elif n_samples < 1000:
+            dynamic_bins = 10
+        else:
+            dynamic_bins = 15
     else:
         dynamic_bins = user_chosen_bins
     

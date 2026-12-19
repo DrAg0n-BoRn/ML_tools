@@ -1,5 +1,6 @@
 import numpy
-from typing import Union, Optional, Callable, Any
+from typing import Union, Optional, Any
+from collections.abc import Callable
 from pathlib import Path
 from PIL import Image
 import json
@@ -422,7 +423,7 @@ class DragonDatasetSegmentation(_BaseVisionDataset):
             raise RuntimeError()
         
         if (mean is None and std is not None) or (mean is not None and std is None):
-            _LOGGER.error(f"'mean' and 'std' must be both None or both defined, but only one was provided.")
+            _LOGGER.error("'mean' and 'std' must be both None or both defined, but only one was provided.")
             raise ValueError()
         
         # --- Capture configuration for the recipe ---
@@ -437,7 +438,7 @@ class DragonDatasetSegmentation(_BaseVisionDataset):
         }
         
         # --- Store components for validation recipe ---
-        self._val_recipe_components: dict[str,Any] = {
+        self._val_recipe_components = {
             VisionTransformRecipeKeys.RESIZE_SIZE: resize_size,
             "APPLY_SQUARE_ASPECT": apply_paired_square_aspect
         }

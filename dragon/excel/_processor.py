@@ -403,7 +403,7 @@ class ExcelProcessor:
         if directory is not None and len({p.stem.casefold() for p in self.paths}) != len(
             self.paths
         ):
-            LOGGER.error(f"Source stems collide in a flat output directory; process those workbooks separately.")
+            LOGGER.error("Source stems collide in a flat output directory; process those workbooks separately.")
             raise ValueError()
         return directory
 

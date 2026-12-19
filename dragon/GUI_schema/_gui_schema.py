@@ -338,18 +338,19 @@ class DragonGUISchema:
         payload = self.to_dict()
         destination = file_path.resolve()
         destination.parent.mkdir(parents=True, exist_ok=True)
-        handle = NamedTemporaryFile(mode="w", encoding="utf-8", dir=destination.parent,
-                                    prefix=".dragon_gui_", suffix=".tmp", delete=False)
-        temporary = Path(handle.name)
+        temporary = None
         try:
-            with handle:
+            with NamedTemporaryFile(mode="w", encoding="utf-8", dir=destination.parent,
+                                    prefix=".dragon_gui_", suffix=".tmp", delete=False) as handle:
+                temporary = Path(handle.name)
                 json.dump(payload, handle, indent=4, ensure_ascii=False, allow_nan=False)
                 handle.write("\n")
                 handle.flush()
                 fsync(handle.fileno())
             temporary.replace(destination)
         finally:
-            temporary.unlink(missing_ok=True)
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
         return file_path
 
     @classmethod

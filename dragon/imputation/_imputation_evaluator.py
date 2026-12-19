@@ -10,7 +10,6 @@ from ..utilities import load_dataframe, save_dataframe_filename
 from ..data_exploration import plot_value_distributions_multi, show_null_columns
 
 from .._core import get_logger
-from ..path_manager import make_fullpath
 
 
 _LOGGER = get_logger("Imputation Evaluator")
@@ -19,20 +18,12 @@ _LOGGER = get_logger("Imputation Evaluator")
 __all__ = ["DragonImputationEvaluator"]
 
 
-def _load_evaluation_frame(data: Union[pd.DataFrame, Path, str], name: str) -> pd.DataFrame:
-    """Copy a DataFrame or check the original CSV header before pandas renames duplicates."""
+def _load_evaluation_frame(data: Union[pd.DataFrame, Path, str]) -> pd.DataFrame:
+    """Copy a DataFrame or load a validated CSV file."""
     if isinstance(data, pd.DataFrame):
         return data.copy()
 
-    path = make_fullpath(data, enforce="file")
-    header = pd.read_csv(path, header=None, nrows=1, dtype=str, na_filter=False).iloc[0]
-    duplicates = header[header.duplicated()].unique().tolist()
-    if duplicates:
-        message = f"Duplicate column names in {name} CSV header '{path.name}': {duplicates}"
-        _LOGGER.error(message)
-        raise ValueError(message)
-
-    frame, _ = load_dataframe(path, kind="pandas", verbose=False)
+    frame, _ = load_dataframe(data, kind="pandas", verbose=False)
     return frame
 
 
@@ -50,7 +41,7 @@ class DragonImputationEvaluator:
     ):
         """
         Aligns the imputed columns and identifies missing values in the original data.
-        Both CSV headers are checked for duplicates before pandas can rename them.
+        Both CSV files require unique, nonblank headers and consistent field counts.
         CSV rows are compared by position, so the files must have the same row order.
 
         Args:
@@ -64,12 +55,13 @@ class DragonImputationEvaluator:
                 - None (if no categorical columns are present)
 
         Raises:
-            ValueError: If columns are missing, unexpected or duplicated, row indices
-                differ, or a declared categorical name or position is unavailable.
+            ValueError: If CSV validation fails, columns are missing, unexpected or
+                duplicated, row indices differ, or a declared categorical name or
+                position is unavailable.
             TypeError: If categorical_schema has an unsupported type or mixes names and positions.
         """
-        self.df_original = _load_evaluation_frame(df_original, "original")
-        self.df_imputed = _load_evaluation_frame(df_imputed, "imputed")
+        self.df_original = _load_evaluation_frame(df_original)
+        self.df_imputed = _load_evaluation_frame(df_imputed)
 
         # 1. Validate both inputs against the original columns.
         original_cols = self.df_original.columns

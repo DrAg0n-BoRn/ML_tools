@@ -11,7 +11,7 @@ from .._torch_helpers import _validate_sequence_targets
 from ..keys._keys import PyTorchLogKeys, MLTaskKeys, DatasetKeys, DDPKeys
 from .._core import get_logger
 
-from ._base_parallel_trainer import _BaseParallelTrainer
+from ._base_parallel_trainer import _BaseParallelTrainer, _cleanup_on_init_error
 
 
 _LOGGER = get_logger("DDP Sequence Trainer")
@@ -28,7 +28,8 @@ class DragonSequenceTrainerDDP(_BaseParallelTrainer):
     Designed exclusively for distributed training; evaluation and finalization 
     should be performed using the standard DragonSequenceTrainer.
     """
-    def __init__(self, 
+    @_cleanup_on_init_error
+    def __init__(self,
                  model: nn.Module, 
                  train_dataset: Dataset, 
                  validation_dataset: Dataset, 
@@ -171,7 +172,8 @@ class DragonSequenceTrainerDDP(_BaseParallelTrainer):
                         target_t = targets
                     elif self._is_seq_to_val:
                         target_t = targets[:, i]
-                    elif self._is_seq_to_seq:
+                    else:
+                        # The remaining validated task is sequence-to-sequence.
                         target_t = targets[:, :, i] if targets.ndim == 3 else targets
                 else:
                     if self.is_main_process():

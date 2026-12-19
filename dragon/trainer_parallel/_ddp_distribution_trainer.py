@@ -10,7 +10,7 @@ from .._torch_helpers import _distribution_target_count, _split_distribution_out
 from ..keys._keys import PyTorchLogKeys, MLTaskKeys, DDPKeys
 from .._core import get_logger
 
-from ._base_parallel_trainer import _BaseParallelTrainer
+from ._base_parallel_trainer import _BaseParallelTrainer, _cleanup_on_init_error
 
 
 _LOGGER = get_logger("Parallel Distribution Trainer")
@@ -29,7 +29,8 @@ class DragonDistributionTrainerDDP(_BaseParallelTrainer):
 
     Use DragonDistributionTrainer for evaluation and finalization.
     """
-    def __init__(self, 
+    @_cleanup_on_init_error
+    def __init__(self,
                  model: nn.Module, 
                  train_dataset: Dataset, 
                  validation_dataset: Dataset, 
@@ -80,7 +81,7 @@ class DragonDistributionTrainerDDP(_BaseParallelTrainer):
                 _LOGGER.error(f"The provided criterion is not a valid PyTorch loss module: {type(self.criterion)}")
             raise TypeError()
             
-        self.criterion = self.criterion.to(self.device)
+        self.criterion: nn.Module = self.criterion.to(self.device)
         
     def _train_step(self) -> dict[str, float]:
         self.model: nn.Module # model is already wrapped in DDP in the base class
@@ -110,7 +111,7 @@ class DragonDistributionTrainerDDP(_BaseParallelTrainer):
                 mean = mean.squeeze(1)
                 var = var.squeeze(1)
                     
-            loss = self.criterion(mean, target, var) # type: ignore
+            loss = self.criterion(mean, target, var)
             loss.backward()
             self.optimizer.step()
 
@@ -157,7 +158,7 @@ class DragonDistributionTrainerDDP(_BaseParallelTrainer):
                     mean = mean.squeeze(1)
                     var = var.squeeze(1)
                 
-                loss = self.criterion(mean, target, var) # type: ignore
+                loss = self.criterion(mean, target, var)
                 
                 running_loss += loss.item() * batch_size
                 total_samples += batch_size

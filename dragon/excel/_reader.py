@@ -6,9 +6,9 @@ from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from itertools import islice
 from pathlib import Path
-from typing import Any, Iterator, Literal
+from typing import Any, Literal, Self
+from collections.abc import Generator, Iterator
 import polars as pl
-from collections.abc import Generator
 
 from ._common import (
     LOGGER,
@@ -91,11 +91,11 @@ class ExcelReader:
                 and (self.options.include_hidden or s.visible == calamine.SheetVisibleEnum.Visible)
             ]
 
-    def __enter__(self) -> ExcelReader:
+    def __enter__(self) -> Self:
         self._check_open()
         return self
 
-    def __exit__(self, *exc: Any) -> None:
+    def __exit__(self, *exc: object) -> None:
         self.close()
 
     def close(self) -> None:

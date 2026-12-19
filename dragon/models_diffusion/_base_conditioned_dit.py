@@ -231,9 +231,9 @@ class _BaseDragonDiTGuided(_ArchitectureHandlerMixin, ABC):
                     _LOGGER.warning(f"'{ScalerKeys.TARGET_SCALER}' key not found in the loaded scaler dictionary.")
         
         if verbose >= 2:
-            base_msg = f"Model architecture and weights successfully loaded."
+            base_msg = "Model architecture and weights successfully loaded."
             if model.target_scaler is not None:
-                base_msg += f" Target scaler successfully loaded and set."
+                base_msg += " Target scaler successfully loaded and set."
             _LOGGER.info(base_msg)
         
         return model

@@ -1,6 +1,6 @@
 [project]
 name = "dragon-ml-toolbox"
-version = "29.1.0"
+version = "29.2.0"
 description = "Complete pipelines and helper tools for data science and machine learning projects."
 authors = [
     { name = "Karl Luigi Loza Vidaurre", email = "luigiloza@gmail.com" }
@@ -181,6 +181,7 @@ dev = [
     # "miceforest>=6.0.0", # mice
     "sentence-transformers", # NLP
     "socksio>=1.0.0",      # NLP: SOCKS proxy support during development
+    "scipy",
     "notebook>=7.5.0",
     "openpyxl>=3.1.5",
     "python-calamine>=0.9.1",

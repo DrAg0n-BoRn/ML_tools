@@ -7,6 +7,7 @@ from ..utilities import load_dataframe
 
 from ..path_manager import make_fullpath
 from .._core import get_logger
+from .._helpers import _validate_csv
 
 from ._categorical_transforms import BinaryTransformer
 
@@ -29,7 +30,8 @@ _TextRule = list[str] | BinaryTransformer
 def _load_helper(df_or_path: Union[pl.DataFrame, str, Path], verbose: int,
                  *, text_columns: Optional[list[str]] = None) -> pl.DataFrame:
     """
-    Loads a Polars DataFrame and preserves the labels in any requested CSV text columns.
+    Validate CSV inputs before loading them into Polars. Read selected text
+    columns as strings and infer the remaining types. Pass DataFrames through unchanged.
     """
     if isinstance(df_or_path, (str, Path)):
         _df_path = make_fullpath(df_or_path, enforce="file")
@@ -37,6 +39,11 @@ def _load_helper(df_or_path: Union[pl.DataFrame, str, Path], verbose: int,
             df, _ = load_dataframe(df_path=_df_path, kind="polars", all_strings=False,
                                    empty_as_nan=True, verbose=False)
         else:
+            result = _validate_csv(_df_path)
+            if not result.ok:
+                _LOGGER.error(result.error)
+                raise ValueError(result.error)
+
             # CSV inference would otherwise turn a label such as "001" into 1.
             try:
                 df = pl.read_csv(_df_path, schema_overrides=dict.fromkeys(text_columns, pl.String),
@@ -383,6 +390,10 @@ def binarize_single_text_column(df_or_path: Union[pl.DataFrame, str, Path],
 
     Returns:
         A Polars DataFrame with the selected column replaced by UInt8 binary values.
+
+    Raises:
+        ValueError: If the CSV has blank or duplicate column names, malformed records
+            or no data rows, or if the requested column is missing.
     """
     df, _ = _binarize_text_rules(df_or_path, {column: rule}, none_as, verbose, strict=True)
     return df
@@ -409,6 +420,10 @@ def binarize_text_columns(df_or_path: Union[pl.DataFrame, str, Path],
 
     Returns:
         A Polars DataFrame with each processed text column replaced by UInt8 binary values.
+
+    Raises:
+        ValueError: If the CSV has blank or duplicate column names, malformed records
+            or no data rows, or if no requested column is usable.
     """
     df, _ = _binarize_text_rules(df_or_path, columns_rules, none_as, verbose)
     return df
@@ -438,6 +453,10 @@ def binarize_merge_text_columns(df_or_path: Union[pl.DataFrame, str, Path],
 
     Returns:
         A Polars DataFrame containing the merged UInt8 binary column.
+
+    Raises:
+        ValueError: If the CSV has blank or duplicate column names, malformed records
+            or no data rows, or if no requested column is usable.
     """
     df, valid_columns = _binarize_text_rules(df_or_path, columns_rules, none_as, verbose)
     return _merge_flags(df, valid_columns, output_col_name, drop_originals, verbose)

@@ -1,7 +1,8 @@
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from typing import Any, Optional, Literal
+from typing import Any, ClassVar, Optional, Literal, cast
+from collections.abc import Callable
 
 from ..schema import FeatureSchema
 from .._core import get_logger
@@ -15,7 +16,7 @@ from ._activations import (
     sparsemax,
     sparsemoid,
 )
-from ._node_layers import DenseODSTBlock
+from ._node_layers import DenseODSTBlock, ODST
 
 
 _LOGGER = get_logger("Dragon NODE")
@@ -40,13 +41,13 @@ class DragonNodeModel(_ArchitectureBuilder):
     The 'Dense' architecture concatenates the outputs of previous layers to the 
     features of subsequent layers, allowing for deep feature interaction learning.
     """
-    ACTIVATION_MAP = {
+    ACTIVATION_MAP: ClassVar[dict[str, Callable[..., torch.Tensor]]] = {
         "entmax": entmax15,
         "sparsemax": sparsemax,
         "softmax": F.softmax,
     }
     
-    BINARY_ACTIVATION_MAP = {
+    BINARY_ACTIVATION_MAP: ClassVar[dict[str, Callable[..., torch.Tensor]]] = {
         "entmoid": entmoid15,
         "sparsemoid": sparsemoid,
         "sigmoid": torch.sigmoid,
@@ -193,7 +194,8 @@ class DragonNodeModel(_ArchitectureBuilder):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if not getattr(self, "_thresholds_checked", False):
-            for layer in self.backbone:
+            for module in self.backbone:
+                layer = cast(ODST, module)
                 if not torch.isfinite(layer.feature_thresholds).all() or not torch.isfinite(layer.log_temperatures).all():
                     message = "Initialize NODE with data_aware_initialization(train_dataset) or load initialized weights before prediction."
                     _LOGGER.error(message)

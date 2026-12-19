@@ -11,6 +11,7 @@ from sklearn.model_selection import train_test_split
 from sklearn.preprocessing import LabelEncoder
 
 from .._core import get_logger
+from .._helpers import _validate_csv
 from ..path_manager import make_fullpath
 from ..schema import FeatureSchema
 from ..schema._schema_validation import _resolve_schema_columns
@@ -164,20 +165,19 @@ class DragonEnsembleTrainer:
         return splits
 
     def _read_csv(self, filepath: str | Path, target: str) -> pd.DataFrame:
-        """Checks original CSV column names and reads declared raw categories as text."""
+        """Validate the CSV header and all records before pandas reads raw categories and target labels."""
         path = make_fullpath(filepath, enforce="file")
-        # Read the header as one data row before pandas can rename duplicate columns.
-        header = pd.read_csv(path, header=None, nrows=1, dtype=str, na_filter=False).iloc[0]
-        duplicates = header[header.duplicated()].unique().tolist()
-        if duplicates:
-            raise _invalid(f"Duplicate column names in ensemble CSV: {duplicates}.")
+        result = _validate_csv(path)
+        if result.error is not None:
+            raise _invalid(result.error)
 
         categories = self._schema.categorical_feature_names if self._schema else self._categorical_features
         # A converter also preserves literal labels such as "NA" in declared raw predictors.
         converters = {name: str for name in (categories or ())
                       if self._categorical_input == "raw" and name != target}
         class_dtype = {target: str} if self._task == "classification" else None
-        frame = pd.read_csv(path, converters=converters, dtype=class_dtype)
+        frame = pd.read_csv(path, converters=converters, dtype=class_dtype,
+                            skiprows=result.leading_blank_lines, skip_blank_lines=result.skip_blank_lines)
         if frame.empty:
             raise _invalid(f"The ensemble CSV '{path}' contains no data rows.")
         text_columns = frame.select_dtypes(include=["object", "string"]).columns
@@ -201,7 +201,9 @@ class DragonEnsembleTrainer:
         The schema and categorical mappings are learned from training rows only.
 
         Args:
-            data (pd.DataFrame | str | Path): Named table or CSV path with unique headers.
+            data (pd.DataFrame | str | Path): Named table or uncompressed UTF-8 CSV path.
+                CSV column names must be unique and nonblank. Each record must contain
+                as many fields as the header, including any empty fields.
                 Declare raw categorical predictors through schema or categorical_features
                 to preserve CSV labels such as '001' and 'NA'. Blank fields are missing.
                 If the table contains other outcomes, supply a predictor schema or omit them.
@@ -215,8 +217,9 @@ class DragonEnsembleTrainer:
             Self: The fitted trainer. A successful refit replaces the previous run.
 
         Raises:
-            ValueError: If columns are duplicated, a required predictor or the target
-                is missing, or the target appears in the predictor schema.
+            ValueError: If CSV validation fails, the CSV has no data rows, columns
+                are duplicated, a required predictor or the target is missing, or
+                the target appears in the predictor schema.
         """
         if not isinstance(target, str) or not target:
             raise _invalid("target must be a single, nonempty column name.")

@@ -1,7 +1,8 @@
 import random
 from math import isfinite
 import json
-from typing import Union, Optional, Callable, Any
+from typing import Union, Optional, Any
+from collections.abc import Callable
 from pathlib import Path
 from PIL import Image
 
@@ -372,7 +373,7 @@ class DragonDatasetObjectDetection(_BaseVisionDataset):
         _LOGGER.info(f"Data split into: \n- Training: {len(self._train_dataset)} images \n- Validation: {len(self._val_dataset)} images")
 
     # The abstract maker accepts task-specific keywords. Expose only the detection parameters.
-    def configure_transforms(self,  # pyright: ignore[reportIncompatibleMethodOverride]
+    def configure_transforms(self,
                              mean: Optional[tuple[float, ...]] = None,
                              std: Optional[tuple[float, ...]] = None,
                              random_horizontal_flip_probability: float = 0.5,

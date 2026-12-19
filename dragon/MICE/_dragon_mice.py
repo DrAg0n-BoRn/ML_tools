@@ -51,7 +51,8 @@ class DragonMICE:
             random_state (int): Seed for reproducibility of the MICE imputation process.
 
         Raises:
-            ValueError: If the original CSV header contains duplicate names.
+            ValueError: If the CSV has blank or duplicate column names, malformed
+                records or no data rows.
             TypeError: If the input or schema has an unsupported type.
         """
         # Validation
@@ -67,16 +68,7 @@ class DragonMICE:
             self._df = input_df_or_path.copy()
             self._df_name = "unnamed_dataset"
         elif isinstance(input_df_or_path, (str, Path)):
-            path = make_fullpath(input_df_or_path, enforce="file")
-            # Read the header as data before pandas can rename duplicate columns.
-            header = pd.read_csv(path, header=None, nrows=1, dtype=str, na_filter=False).iloc[0]
-            duplicates = header[header.duplicated()].unique().tolist()
-            if duplicates:
-                message = f"Duplicate column names in CSV header '{path.name}': {duplicates}"
-                _LOGGER.error(message)
-                raise ValueError(message)
-
-            self._df, self._df_name = load_dataframe(df_path=path, kind="pandas")
+            self._df, self._df_name = load_dataframe(input_df_or_path, kind="pandas")
         else:
             _LOGGER.error("Input must be a pandas DataFrame, string, or pathlib.Path.")
             raise TypeError()
@@ -375,7 +367,7 @@ def get_convergence_diagnostic(kernel: mf.ImputationKernel, imputed_dataset_name
             plt.savefig(save_path, bbox_inches='tight', format="svg")
             plt.close()
             
-    _LOGGER.info(f"📉 MICE Convergence diagnostics complete.")
+    _LOGGER.info("📉 MICE Convergence diagnostics complete.")
 
 
 # Imputed distributions
@@ -462,4 +454,4 @@ def get_imputed_distributions(kernel: mf.ImputationKernel, df_name: str, root_di
             fig = kernel.plot_imputed_distributions(variables=[feature])
             _process_figure(fig, feature)
 
-    _LOGGER.info(f"📊 MICE Imputed distributions complete.")
+    _LOGGER.info("📊 MICE Imputed distributions complete.")

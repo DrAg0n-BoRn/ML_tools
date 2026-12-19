@@ -96,7 +96,7 @@ def build_optimizer_params(model: nn.Module, weight_decay: float = 0.01, verbose
         no_decay_elements = sum(p.numel() for p in no_decay_params)
         
         if weight_decay == 0.0:
-            _LOGGER.info(f"Weight decay is 0.0. No parameters will have weight decay applied.")
+            _LOGGER.info("Weight decay is 0.0. No parameters will have weight decay applied.")
         else:
             _LOGGER.info(
                 f"Weight decay {weight_decay} applied:\n"

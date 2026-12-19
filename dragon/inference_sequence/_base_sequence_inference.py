@@ -349,11 +349,11 @@ class _BaseSequenceInferenceHandler(_CoreInferenceHandler, _ScalerMixin, ABC):
                     forward_map = self.schema.categorical_mappings[target]
                     reverse_map = {v: k for k, v in forward_map.items()}
                     
-                    def remap_value(x):
+                    def remap_value(x, labels=reverse_map):
                         if isinstance(x, (list, np.ndarray)):
-                            return [reverse_map.get(int(i), int(i)) for i in x]
+                            return [labels.get(int(i), int(i)) for i in x]
                         if pd.notna(x):
-                            return reverse_map.get(int(x), int(x))
+                            return labels.get(int(x), int(x))
                         return x
                         
                     df[target] = df[target].apply(remap_value)

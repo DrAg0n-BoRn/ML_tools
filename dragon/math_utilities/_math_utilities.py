@@ -1,7 +1,8 @@
 import pandas as pd
 import numpy as np
 import math
-from typing import Union, Sequence, Optional
+from typing import Union, Optional
+from collections.abc import Sequence
 
 from .._core import get_logger
 
@@ -220,7 +221,7 @@ def discretize_categorical_values(
         raise ValueError()
 
     if not isinstance(categorical_info, dict) or not categorical_info:
-        _LOGGER.error(f"'categorical_info' is not a dictionary, or is empty.")
+        _LOGGER.error("'categorical_info' is not a dictionary, or is empty.")
         raise ValueError()
 
     _, total_features = working_array.shape

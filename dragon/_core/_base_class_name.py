@@ -1,4 +1,5 @@
-from typing import Any, Callable
+from typing import Any
+from collections.abc import Callable
 
 class _classproperty:
     """Descriptor that evaluates a method as a property on a class."""

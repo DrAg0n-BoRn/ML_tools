@@ -6,7 +6,7 @@ from typing import Union, Literal
 
 from ..path_manager import make_fullpath
 from .._core import get_logger
-from ..utilities import load_dataframe_header
+from ..utilities import load_dataframe, load_dataframe_header
 
 
 _LOGGER = get_logger("Translation Tools")
@@ -50,7 +50,9 @@ def translate_dataframe_columns(
         The source of the translation mapping:
         - Dict: {'original_name': 'new_name'}
         - JSON path: File containing a single JSON object (dict).
-        - CSV path: File with two columns.
+        - CSV path: File with two uniquely named columns. Both columns are read
+          as literal text. Blank entries are skipped. Repeated source names must
+          have the same nonblank translation. A header alone represents an empty mapping.
     direction : Literal["A_to_B", "B_to_A"]
         Specifies the structure of the provided mapper relative to the DataFrame.
     verbose : int
@@ -102,7 +104,7 @@ def translate_dataframe_columns(
             resulting_df = df.rename(translation_map, strict=False)
     except Exception as e:
         _LOGGER.error(f"Failed to rename columns: {e}")
-        raise e
+        raise
     else:
         if verbose >= 2:
             _LOGGER.info(f"Successfully translated {len(common_cols)} columns.")
@@ -123,7 +125,7 @@ def create_translation_template(
     Parameters
     ----------
     df_or_path : [DataFrame | str | Path]
-        The DataFrame or path to a CSV file to extract column names from.
+        DataFrame or CSV path. Only the CSV header is read. Blank or duplicate column names in it raise ValueError.
     save_path : [str | Path]
         The destination directory for the .json template.
     """
@@ -155,7 +157,7 @@ def create_translation_template(
             _LOGGER.info(f"Translation template created at '{out_path.name}' with {len(columns)} entries.")
     except Exception as e:
         _LOGGER.error(f"Failed to save template: {e}")
-        raise e
+        raise
 
 
 def audit_column_translation(
@@ -174,7 +176,7 @@ def audit_column_translation(
     Parameters
     ----------
     df_or_path : [DataFrame | str | Path]
-        The target dataset to audit.
+        DataFrame or CSV path. Only the CSV header is read. Blank or duplicate column names in it raise ValueError.
     mapper : [Dict | str | Path]
         The translation source.
     direction : ["A_to_B" | "B_to_A"]
@@ -254,27 +256,21 @@ def _load_translation_mapping(
                 raw_map = content
 
         elif path.suffix.lower() == ".csv":
-            # Load CSV using pandas for robustness
-            try:
-                df_map = pd.read_csv(path)
-                
-                # STRICT VALIDATION: Must be exactly 2 columns
-                if df_map.shape[1] != 2:
-                    _LOGGER.error(f"CSV file '{path.name}' must have exactly 2 columns for mapping. Found {df_map.shape[1]}.")
-                    raise ValueError()
-                
-                key_col = df_map.columns[0]
-                val_col = df_map.columns[1]
-                
-                # Convert to dictionary (drop NaNs to be safe)
-                raw_map = {
-                    str(k): str(v)
-                    for k, v in df_map.dropna(subset=[key_col, val_col]).set_index(key_col)[val_col].to_dict().items()
-                }
-                
-            except Exception as e:
-                _LOGGER.error(f"Error reading CSV mapping file: {e}")
-                raise e
+            df_map, _ = load_dataframe(path, all_strings=True, empty_as_nan=False,
+                                       verbose=False, allow_header_only=True)
+            if df_map.shape[1] != 2:
+                message = f"CSV file '{path.name}' must have exactly 2 columns for mapping. Found {df_map.shape[1]}."
+                _LOGGER.error(message)
+                raise ValueError(message)
+
+            for key, value in df_map.itertuples(index=False, name=None):
+                if not key.strip() or not value.strip():
+                    continue
+                if key in raw_map and raw_map[key] != value:
+                    message = f"Conflicting translations for '{key}' in CSV file '{path}'."
+                    _LOGGER.error(message)
+                    raise ValueError(message)
+                raw_map[key] = value
         else:
             _LOGGER.error(f"Unsupported file extension for mapping source: {path.suffix}")
             raise ValueError()

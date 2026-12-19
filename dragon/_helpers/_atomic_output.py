@@ -4,7 +4,8 @@ from contextlib import contextmanager
 import os
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from typing import Generator, Optional
+from typing import Optional
+from collections.abc import Generator
 
 from .._core import get_logger
 

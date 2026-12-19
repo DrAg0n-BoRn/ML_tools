@@ -25,6 +25,7 @@ from ..configuration import (FormatRegressionMetrics,
 
 from ..keys._keys import PyTorchLogKeys, DatasetKeys, MLTaskKeys, DragonTrainerKeys, ScalerKeys
 from .._core import get_logger
+from .._torch_helpers import _format_regression_output_and_target
 
 from ._base_trainer import _BaseDragonTrainer
 
@@ -87,7 +88,7 @@ class DragonTrainer(_BaseDragonTrainer):
         <br>
 
         ### **Note about Loss Function (Criterion):**
-            - **Regression & Multi-Target Regression:** Use `nn.MSELoss`, `nn.L1Loss`, or `nn.HuberLoss`. The model must output exactly as many raw logits as there are continuous targets (e.g., `[N, 1]` for single, `[N, T]` for multi-target).
+            - **Regression & Multi-Target Regression:** Use `nn.MSELoss`, `nn.L1Loss`, or `nn.HuberLoss`. A single target accepts `[N]` or `[N, 1]` for either predictions or labels. Multiple targets require matching `[N, T]` shapes. Mismatched batch sizes or target counts raise `ValueError` before the training or validation loss.
             - **Binary Classification (Single-Label):** `nn.BCEWithLogitsLoss` is standard. The model should output a single unnormalized logit per sample (`[N, 1]`).
             - **Multi-Class Classification:** `nn.CrossEntropyLoss` is the standard choice. It expects raw, unnormalized logits for each class (`[N, C]`).
             - **Multi-Label Binary Classification:** `nn.BCEWithLogitsLoss` is correct as it treats each class as an independent Bernoulli trial. The model should output one logit per binary target (`[N, C]`).
@@ -144,18 +145,22 @@ class DragonTrainer(_BaseDragonTrainer):
             shuffle=shuffle
         )
     
-    def _format_output_and_target(self, output: torch.Tensor, target: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Formats the outputs and targets strictly for the criterion."""
-        # Strict type enforcement for loss functions
+    def _format_output_and_target(
+        self,
+        output: torch.Tensor,
+        target: torch.Tensor,
+        batch_size: Optional[int] = None
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Align regression shapes or format classification labels before computing the loss."""
+        if self.kind in (MLTaskKeys.REGRESSION, MLTaskKeys.MULTITARGET_REGRESSION):
+            return _format_regression_output_and_target(output, target, self.kind, batch_size)
+
         if self.kind in MLTaskKeys.ALL_BINARY_TASKS:
             target = target.float()
         elif self.kind == MLTaskKeys.MULTICLASS_CLASSIFICATION:
             target = target.long()
-        elif self.kind in [MLTaskKeys.REGRESSION, MLTaskKeys.MULTITARGET_REGRESSION]:
-            target = target.float()
 
-        # Shape mismatch handling
-        if self.kind in [MLTaskKeys.REGRESSION, MLTaskKeys.BINARY_CLASSIFICATION]:
+        if self.kind == MLTaskKeys.BINARY_CLASSIFICATION:
             if output.ndim == 2 and output.shape[1] == 1 and target.ndim == 1:
                 output = output.squeeze(1)
                 
@@ -167,9 +172,10 @@ class DragonTrainer(_BaseDragonTrainer):
         total_samples = 0
         
         for batch_idx, (features, target) in enumerate(self.train_loader): # type: ignore
+            batch_size = features.size(0)
             batch_logs = {
                 PyTorchLogKeys.BATCH_INDEX: batch_idx, 
-                PyTorchLogKeys.BATCH_SIZE: features.size(0)
+                PyTorchLogKeys.BATCH_SIZE: batch_size
             }
             self._callbacks_hook('on_batch_begin', batch_idx, logs=batch_logs)
 
@@ -178,7 +184,7 @@ class DragonTrainer(_BaseDragonTrainer):
             
             output = self.model(features)
             
-            output, target = self._format_output_and_target(output, target)
+            output, target = self._format_output_and_target(output, target, batch_size)
             
             loss = self.criterion(output, target)
             
@@ -186,7 +192,6 @@ class DragonTrainer(_BaseDragonTrainer):
             self.optimizer.step()
 
             batch_loss = loss.item()
-            batch_size = features.size(0)
             running_loss += batch_loss * batch_size 
             total_samples += batch_size 
             
@@ -212,7 +217,7 @@ class DragonTrainer(_BaseDragonTrainer):
                 
                 output = self.model(features)
                 
-                output, target = self._format_output_and_target(output, target)
+                output, target = self._format_output_and_target(output, target, features.size(0))
                 
                 loss = self.criterion(output, target)
                 
@@ -254,14 +259,18 @@ class DragonTrainer(_BaseDragonTrainer):
                         original_out_shape = output.shape
                         original_target_shape = target.shape
                         
-                        if output.ndim == 1: output = output.reshape(-1, 1)
-                        if target.ndim == 1: target = target.reshape(-1, 1)
+                        if output.ndim == 1:
+                            output = output.reshape(-1, 1)
+                        if target.ndim == 1:
+                            target = target.reshape(-1, 1)
                             
                         output = target_scaler.inverse_transform(output)
                         target = target_scaler.inverse_transform(target)
                         
-                        if len(original_out_shape) == 1: output = output.flatten()
-                        if len(original_target_shape) == 1: target = target.flatten()
+                        if len(original_out_shape) == 1:
+                            output = output.flatten()
+                        if len(original_target_shape) == 1:
+                            target = target.flatten()
 
                     y_pred_batch = output.cpu().numpy()
                     y_true_batch = target.cpu().numpy()
@@ -420,9 +429,12 @@ class DragonTrainer(_BaseDragonTrainer):
         
         all_preds, all_probs, all_true = [], [], []
         for y_pred_b, y_prob_b, y_true_b in self._predict_for_eval(eval_loader):
-            if y_pred_b is not None: all_preds.append(y_pred_b)
-            if y_prob_b is not None: all_probs.append(y_prob_b)
-            if y_true_b is not None: all_true.append(y_true_b)
+            if y_pred_b is not None:
+                all_preds.append(y_pred_b)
+            if y_prob_b is not None:
+                all_probs.append(y_prob_b)
+            if y_true_b is not None:
+                all_true.append(y_true_b)
 
         if not all_true:
             _LOGGER.error("Evaluation failed: No data was processed.")

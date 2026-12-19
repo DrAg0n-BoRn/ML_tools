@@ -9,7 +9,7 @@ from ..schema._schema_validation import _reorganize_columns_to_schema
 
 from ..path_manager import make_fullpath, list_csv_paths, sanitize_filename
 from .._core import get_logger
-from .._helpers import atomic_output
+from .._helpers import _validate_csv, atomic_output
 
 
 _LOGGER = get_logger("Dataframe Save/Load")
@@ -28,10 +28,12 @@ __all__ = [
 ]
 
 
-def _validate_csv_columns(path: Path, use_columns: list[str]) -> list[str]:
-    header_df = pd.read_csv(path, nrows=0, encoding='utf-8')
-    header_columns = set(header_df.columns)
-    
+def _validate_csv_columns(path: Path, header: tuple[str, ...], use_columns: Optional[list[str]]) -> Optional[list[str]]:
+    """Select the requested columns from the validated CSV header."""
+    if not use_columns:
+        return None
+
+    header_columns = set(header)
     valid_cols = [col for col in use_columns if col in header_columns]
     missing_cols = [col for col in use_columns if col not in header_columns]
     
@@ -55,19 +57,34 @@ def load_dataframe(
     kind: Literal["pandas"] = "pandas",
     all_strings: bool = False,
     empty_as_nan: bool = True,
-    verbose: bool = True
+    verbose: bool = True,
+    allow_header_only: bool = False
 ) -> tuple[pd.DataFrame, str]:
     ... # for overload stubs
 
-# Overload 2: When kind='polars'
+# Polars with use_columns supplied, including a positional kind.
 @overload
 def load_dataframe(
-    df_path: Union[str, Path], 
-    use_columns: Optional[list[str]] = None,
-    kind: Literal["polars"] = "polars",
+    df_path: Union[str, Path],
+    use_columns: Optional[list[str]],
+    kind: Literal["polars"],
     all_strings: bool = False,
     empty_as_nan: bool = True,
-    verbose: bool = True
+    verbose: bool = True,
+    allow_header_only: bool = False
+) -> tuple[pl.DataFrame, str]:
+    ...
+
+# When use_columns is omitted, kind must be supplied by name.
+@overload
+def load_dataframe(
+    df_path: Union[str, Path],
+    *,
+    kind: Literal["polars"],
+    all_strings: bool = False,
+    empty_as_nan: bool = True,
+    verbose: bool = True,
+    allow_header_only: bool = False
 ) -> tuple[pl.DataFrame, str]:
     ... # for overload stubs
 
@@ -77,19 +94,27 @@ def load_dataframe(
     kind: Literal["pandas", "polars"] = "pandas",
     all_strings: bool = False,
     empty_as_nan: bool = True,
-    verbose: bool = True
+    verbose: bool = True,
+    allow_header_only: bool = False
 ) -> Union[tuple[pd.DataFrame, str], tuple[pl.DataFrame, str]]:
     """
-    Load a CSV file into a DataFrame and extract its base name.
+    Validate a UTF-8 CSV file and return its DataFrame and file stem.
 
-    Can load data as either a pandas or a polars DataFrame. Allows for loading all
-    columns or a subset of columns as string types to prevent type inference errors.
+    Before pandas or Polars loads any columns, check the original header for
+    blank or duplicate names and every record for the expected field count.
+    NUL bytes in names or values raise ValueError.
+    Blank lines before the header are ignored. After the header, a blank
+    record represents one empty field in a single-column file and raises
+    ValueError in a multicolumn file, even when selecting only one column.
+    Empty fields and quoted commas or line breaks are valid. Keep the final
+    delimiter when the last field is empty. Validation uses csv.field_size_limit().
 
     Args:
         df_path (str, Path): 
             The path to the CSV file.
         use_columns (list[str] | None):
-            If provided, only these columns will be loaded from the CSV.
+            Load only these columns. None or an empty list loads all columns.
+            Missing names are ignored with a warning if any requested column exists.
         kind ("pandas", "polars"): 
             The type of DataFrame to load. Defaults to "pandas".
         all_strings (bool): 
@@ -97,6 +122,11 @@ def load_dataframe(
             ETL tasks and to avoid type-inference errors.
         empty_as_nan (bool):
             If True, converts empty strings to NaN (for pandas) or Null (for polars).
+            With all_strings=True and empty_as_nan=False, pandas preserves empty
+            strings and literal text such as "NA" and "NULL".
+        verbose (bool): Log the loaded file name and shape.
+        allow_header_only (bool): If True, a valid header with no data rows
+            returns an empty DataFrame. A file without a header always raises.
     Returns:
         (Tuple[DataFrame, str]):
             A tuple containing the loaded DataFrame (either pandas or polars)
@@ -104,26 +134,34 @@ def load_dataframe(
             
     Raises:
         FileNotFoundError: If the file does not exist at the given path.
-        ValueError: If the DataFrame is empty, an invalid 'kind' is provided, or a column in 'use_columns' is not found in the file.
+        ValueError: If CSV validation fails, kind is invalid, none of the requested
+            columns exist or the file has no data rows and allow_header_only is False.
     """
     path = make_fullpath(df_path, enforce="file")
     
     df_name = path.stem
     
-    if not use_columns:
-        use_columns = None  # Ensure it's None for the loading functions
+    validation = _validate_csv(path)
+    if validation.error is not None:
+        _LOGGER.error(validation.error)
+        raise ValueError(validation.error)
+
+    use_columns = _validate_csv_columns(path, validation.header, use_columns)
 
     try:
-        if use_columns is not None:
-            use_columns = _validate_csv_columns(path, use_columns)
-        
         if kind == "pandas":
-            pd_kwargs: dict[str,Any] = {'encoding': 'utf-8'}
+            pd_kwargs: dict[str, Any] = {
+                'encoding': 'utf-8',
+                'skiprows': validation.leading_blank_lines,
+                'skip_blank_lines': validation.skip_blank_lines,
+            }
             
             if use_columns is not None: 
                 pd_kwargs['usecols'] = use_columns
             if all_strings:
                 pd_kwargs['dtype'] = str
+                if not empty_as_nan:
+                    pd_kwargs['keep_default_na'] = False
                 
             df_pandas: pd.DataFrame = pd.read_csv(path, **pd_kwargs)
             
@@ -172,7 +210,7 @@ def load_dataframe(
         raise
 
     # This check works for both pandas and polars DataFrames
-    if df.shape[0] == 0:
+    if df.shape[0] == 0 and not allow_header_only:
         message = f"DataFrame '{df_name}' loaded from '{path}' is empty."
         _LOGGER.error(message)
         raise ValueError(message)
@@ -185,29 +223,31 @@ def load_dataframe(
 
 def load_dataframe_header(df_path: Union[str, Path], verbose: int = 3) -> tuple[str, ...]:
     """
-    Loads the header of a CSV file and returns the column names as a tuple of strings.
-    
+    Read the first nonempty record of an uncompressed UTF-8 CSV file as its header.
+
+    A header alone is valid. Quoted commas and line breaks are supported.
+    Data rows are not parsed or validated. Use load_dataframe() to check the
+    entire file. Each header field must fit within csv.field_size_limit().
+
     Args:
         df_path (str, Path): The path to the CSV file.
-        verbose (int): Logs the loaded header information.
+        verbose (int): Log the column count at level 2 and the names at level 3 or higher.
 
     Returns:
-        tuple[str, ...]: A tuple of column names.
+        tuple[str, ...]: Original column names in file order, preserving case and whitespace.
+
+    Raises:
+        FileNotFoundError: If the file does not exist.
+        ValueError: If the header is missing, unreadable or malformed, or if a
+            column name is blank or duplicated.
     """
     path = make_fullpath(df_path, enforce="file")
-    try:
-        header_df = pd.read_csv(path, nrows=0, encoding='utf-8')
-    except Exception as e:
-        _LOGGER.error(f"Failed to load header from '{path}': {e}")
-        raise
-    
-    header_tuple = tuple(str(col) for col in header_df.columns)
-    
-    if not header_tuple:
-        if verbose >= 1:
-            _LOGGER.warning(f"No columns found in the CSV file '{path}'. The header is empty.")
-        return tuple()  # Return an empty tuple if no columns are found
-    
+    result = _validate_csv(path, header_only=True)
+    if not result.ok:
+        _LOGGER.error(result.error)
+        raise ValueError(result.error)
+
+    header_tuple = result.header
     if verbose >= 3:
         # format one column per line for better readability
         header_str = '\n\t'.join(header_tuple)
@@ -341,8 +381,10 @@ def load_dataframe_with_schema(
     verbose: int = 3
 ) -> tuple[pd.DataFrame, str]:
     """
-    Loads a CSV file with unique column names and returns its features in schema order.
+    Loads a validated CSV file and returns its features in schema order.
 
+    Blank records after the header are preserved in single-column files
+    and rejected in multicolumn files.
     All columns outside the schema are dropped unless explicitly listed in
     extra_cols. Include target columns in extra_cols to retain them.
 
@@ -350,7 +392,8 @@ def load_dataframe_with_schema(
         df_path (str | Path): Path to the CSV file.
         schema (FeatureSchema): Required features and their output order.
         all_strings (bool): Read all columns as strings.
-        empty_as_nan (bool): Convert whitespace-only strings to NaN.
+        empty_as_nan (bool): Convert whitespace-only strings to NaN. Set to False
+            with all_strings=True to preserve empty strings and literal missing-value tokens.
         extra_cols (list[str] | None): Additional required columns to keep after
             the features, in the specified order. If None, only features are kept.
         order (Literal["strict", "first", "any"]): For N features, "strict" (default)
@@ -364,28 +407,16 @@ def load_dataframe_with_schema(
 
     Raises:
         FileNotFoundError: If the file does not exist.
-        ValueError: If a required column is missing, names are invalid or
-            duplicated, or the input violates the selected feature order.
+        ValueError: If CSV validation fails, a required column is missing, names
+            are invalid or duplicated, or the input violates the selected feature order.
     """
-    try:
-        path = make_fullpath(df_path, enforce="file")
-        # Read the header as data before pandas can rename duplicate columns.
-        header = pd.read_csv(path, header=None, nrows=1, dtype=str, na_filter=False).iloc[0]
-        duplicates = header[header.duplicated()].unique().tolist()
-        if duplicates:
-            raise ValueError(f"Duplicate column names in CSV header: {duplicates}")
-
-        df, df_name = load_dataframe(
-            df_path=path,
-            use_columns=None,
-            kind="pandas",
-            all_strings=all_strings,
-            empty_as_nan=empty_as_nan,
-            verbose=verbose >= 2
-        )
-    except Exception as e:
-        _LOGGER.error(f"Failed during initial load for schema validation: {e}")
-        raise
+    df, df_name = load_dataframe(
+        df_path=df_path,
+        kind="pandas",
+        all_strings=all_strings,
+        empty_as_nan=empty_as_nan,
+        verbose=verbose >= 2
+    )
 
     df_validated = _reorganize_columns_to_schema(
         df=df,
@@ -435,7 +466,10 @@ def save_dataframe_filename(df: Union[pd.DataFrame, pl.DataFrame],
                             empty_as_nan: bool=True,
                             verbose: int=3) -> None:
     """
-    Saves a pandas or polars DataFrame to a CSV file.
+    Save a pandas or Polars DataFrame to a CSV file.
+
+    Validate the temporary CSV before publishing it. If validation fails,
+    raise ValueError and leave any existing destination unchanged.
 
     Args:
         df (Union[pd.DataFrame, pl.DataFrame]): 
@@ -483,9 +517,6 @@ def save_dataframe_filename(df: Union[pd.DataFrame, pl.DataFrame],
                 df_to_save = df
         else:
             df_to_save = df
-        # Save
-        with atomic_output(output_path, overwrite=True) as temporary:
-            df_to_save.to_csv(temporary, index=False, encoding='utf-8')
     elif isinstance(df, pl.DataFrame):
         if empty_as_nan:
             # Transform empty strings to Null
@@ -497,13 +528,22 @@ def save_dataframe_filename(df: Union[pd.DataFrame, pl.DataFrame],
             )
         else:
             df_to_save = df
-        # Save
-        with atomic_output(output_path, overwrite=True) as temporary:
-            df_to_save.write_csv(temporary)
     else:
         # This error handles cases where an unsupported type is passed
         _LOGGER.error(f"Unsupported DataFrame type: {type(df)}. Must be pandas or polars.")
         raise TypeError()
+
+    with atomic_output(output_path, overwrite=True) as temporary:
+        if isinstance(df_to_save, pd.DataFrame):
+            df_to_save.to_csv(temporary, index=False, encoding='utf-8')
+        else:
+            df_to_save.write_csv(temporary)
+
+        result = _validate_csv(temporary)
+        if result.error is not None:
+            message = result.error.replace(str(temporary), str(output_path))
+            _LOGGER.error(message)
+            raise ValueError(message)
     
     if verbose >= 2:
         _LOGGER.info(f"💾 Saved dataset: '{filename}' with shape: {df_to_save.shape}")

@@ -93,9 +93,8 @@ def get_size(path: Union[str, Path], human_readable: bool = True, print_result: 
             else:
                 return final_result
         size_bytes /= 1024.0
-    else:
-        _LOGGER.warning("Size exceeds Yottabytes.")
-        return None
+    _LOGGER.warning("Size exceeds Yottabytes.")
+    return None
 
 
 def find_duplicate_files(directory: Union[str, Path], verbose: bool=True) -> dict[str, tuple[Path, ...]]:

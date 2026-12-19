@@ -1,7 +1,6 @@
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
-import seaborn as sns
 import torch
 import shap
 from pathlib import Path
@@ -24,6 +23,7 @@ __all__ = [
 
 
 DPI_value = _EvaluationConfig.DPI
+_CPU_DEVICE = torch.device('cpu')
 
 
 def shap_summary_plot(model, 
@@ -31,7 +31,7 @@ def shap_summary_plot(model,
                       instances_to_explain: Union[torch.Tensor,np.ndarray], 
                       feature_names: Optional[list[str]], 
                       save_dir: Union[str, Path],
-                      device: torch.device = torch.device('cpu'),
+                      device: torch.device = _CPU_DEVICE,
                       explainer_type: Literal['deep', 'kernel'] = 'kernel',
                       *,
                       plot_n_best: Optional[int] = 20):
@@ -282,7 +282,7 @@ def multi_target_shap_summary_plot(
     feature_names: list[str],
     target_names: list[str],
     save_dir: Union[str, Path],
-    device: torch.device = torch.device('cpu'),
+    device: torch.device = _CPU_DEVICE,
     explainer_type: Literal['deep', 'kernel'] = 'kernel',
     *,
     plot_n_best: Optional[int] = 20

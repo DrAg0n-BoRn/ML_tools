@@ -277,5 +277,5 @@ class _BaseVisionDataset(ABC):
         pass
 
     @abstractmethod
-    def configure_transforms(self, **kwargs) -> None:
+    def configure_transforms(self, *args: Any, **kwargs: Any) -> None:
         pass

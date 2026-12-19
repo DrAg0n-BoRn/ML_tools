@@ -94,7 +94,7 @@ class FinalizedFileHandler:
             
         if self._model_state_dict is None:
             _LOGGER.error("Error loading the model state dictionary from the file provided.")
-            raise IOError()
+            raise OSError()
     
     @property
     def is_bundle(self) -> bool:
@@ -251,7 +251,7 @@ class FinalizedFileHandler:
             popped_keys = [PyTorchCheckpointKeys.MODEL_STATE, PyTorchCheckpointKeys.TASK]
             all_keys = popped_keys + list(self._metadata.keys())
             
-            _LOGGER.info(f"Keys found in Dragon-ML FinalizedFile:\n" + "\n".join(f"  - {k}" for k in all_keys))
+            _LOGGER.info("Keys found in Dragon-ML FinalizedFile:\n" + "\n".join(f"  - {k}" for k in all_keys))
         else:
             # If it's just a raw state dict, nothing was popped
-            _LOGGER.info(f"Keys found in raw state dictionary:\n" + "\n".join(f"  - {k}" for k in self._metadata.keys()))
+            _LOGGER.info("Keys found in raw state dictionary:\n" + "\n".join(f"  - {k}" for k in self._metadata.keys()))

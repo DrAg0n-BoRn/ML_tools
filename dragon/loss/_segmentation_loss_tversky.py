@@ -112,7 +112,8 @@ class FocalTverskyLoss(nn.Module, ClassNameMixin):
         Args:
             alpha (float): Weight of false positives.
             beta (float): Weight of false negatives.
-            gamma (float): Focal parameter to down-weight easy examples. Rule of thumb: gamma > 1 focuses more on hard examples.
+            gamma (float): Focal exponent. Values above one focus more on hard examples.
+                For exponents between zero and one, zero losses retain zero gradient.
             score_classes (list[int] | None): Unique class IDs to score before the
                 focal transformation. None scores all output channels.
             ignore_pixel_value (int | None): Ground-truth value to exclude from every
@@ -132,7 +133,13 @@ class FocalTverskyLoss(nn.Module, ClassNameMixin):
     def forward(self, logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
         tversky_loss_unreduced = self.tversky(logits, targets)
         
-        focal_tversky_loss = tversky_loss_unreduced ** self.gamma
+        if 0 < self.gamma < 1:
+            # Avoid the singular derivative of a fractional power at zero.
+            zero_loss = tversky_loss_unreduced == 0
+            safe_loss = tversky_loss_unreduced.masked_fill(zero_loss, 1.0)
+            focal_tversky_loss = (safe_loss ** self.gamma).masked_fill(zero_loss, 0.0)
+        else:
+            focal_tversky_loss = tversky_loss_unreduced ** self.gamma
 
         loss = _apply_reduction(focal_tversky_loss, self.reduction)
         return loss

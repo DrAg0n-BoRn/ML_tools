@@ -1,5 +1,5 @@
 import pandas as pd
-from pandas.api.types import is_numeric_dtype, is_object_dtype, is_string_dtype
+from pandas.api.types import infer_dtype, is_bool_dtype, is_numeric_dtype, is_object_dtype, is_string_dtype
 import numpy as np
 from typing import Any, Optional, Union
 import re
@@ -364,7 +364,7 @@ def encode_classification_target(
     
     except Exception as e:
         _LOGGER.error(f"Failed to save class map JSON. Error: {e}")
-        raise IOError()
+        raise OSError()
 
     return df_encoded, class_map
 
@@ -520,6 +520,13 @@ def reconstruct_one_hot(
     return new_df
 
 
+def _map_binary_labels(column: pd.Series, negative: Any, positive: Any) -> pd.Series:
+    """Match the key type to the column because pandas distinguishes Boolean and numeric indexes."""
+    if is_bool_dtype(column.dtype) or (is_object_dtype(column.dtype) and infer_dtype(column) == "boolean"):
+        return column.map({False: negative, True: positive})
+    return column.map({0: negative, 1: positive})
+
+
 def reconstruct_binary(
     df: pd.DataFrame,
     reconstruction_map: dict[str, tuple[str, Any, Any]],
@@ -527,7 +534,7 @@ def reconstruct_binary(
     verbose: bool = True
 ) -> pd.DataFrame:
     """
-    Reconstructs new categorical columns from existing binary (0/1) columns.
+    Reconstructs categorical columns from Boolean or numeric binary (0/1) columns.
 
     Used to reverse a binary encoding by mapping 0 and 1 back to
     descriptive categorical labels.
@@ -597,8 +604,7 @@ def reconstruct_binary(
             _LOGGER.warning(f"New column '{new_col_name}' already exists and will be overwritten.")
 
         # --- 2. Reconstruction ---
-        mapping_dict = {0: label_for_0, 1: label_for_1}
-        new_df[new_col_name] = new_df[source_col].map(mapping_dict)
+        new_df[new_col_name] = _map_binary_labels(new_df[source_col], label_for_0, label_for_1)
 
         # --- 3. Logging/Tracking ---
         # Only mark source for dropping if it's NOT the same as the new column
@@ -629,8 +635,8 @@ def reconstruct_multibinary(
     verbose: bool = True
 ) -> tuple[pd.DataFrame, list[str]]:
     """
-    Identifies binary columns matching a regex pattern and converts their numeric 
-    values (0/1) into categorical string labels (e.g., "No"/"Yes").
+    Converts Boolean or numeric binary (0/1) columns matching a regex pattern
+    into categorical string labels (e.g., "No"/"Yes").
 
     This allows mass-labeling of binary features so they are treated as proper 
     categorical variables with meaningful keys during subsequent encoding steps.
@@ -662,25 +668,12 @@ def reconstruct_multibinary(
         _LOGGER.warning(f"No columns found matching pattern '{pattern}'. Returning original DataFrame.")
         return new_df, list()
 
-    # 2. Define robust mapping (handles ints, floats, and booleans)
-    # Note: Any value not in this map will become NaN
-    mapping_dict = {
-        0: neg_label, 
-        0.0: neg_label, 
-        False: neg_label,
-        1: pos_label, 
-        1.0: pos_label, 
-        True: pos_label
-    }
-
+    # 2. Apply labels to each matching column.
     converted_count = 0
-    
-    # 3. Apply mapping
     for col in target_columns:
-        # Check if column is numeric or object or string before attempting map to avoid destroying existing strings
-        if is_numeric_dtype(new_df[col]) or is_object_dtype(new_df[col]) or is_string_dtype(new_df[col]):
-            # We cast to object implicitly by mapping to strings
-            new_df[col] = new_df[col].map(mapping_dict)
+        column = new_df[col]
+        if is_bool_dtype(column.dtype) or is_numeric_dtype(column) or is_object_dtype(column) or is_string_dtype(column):
+            new_df[col] = _map_binary_labels(column, neg_label, pos_label)
             converted_count += 1
 
     if verbose:

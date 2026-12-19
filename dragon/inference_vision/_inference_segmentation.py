@@ -2,7 +2,8 @@ import torch
 from torch import nn
 import numpy as np
 from pathlib import Path
-from typing import Union, Literal, Any, Optional, Callable
+from typing import Union, Literal, Any, Optional
+from collections.abc import Callable
 from PIL import Image
 
 from ..ML_finalize_handler import FinalizedFileHandler
@@ -401,11 +402,12 @@ class DragonSegmentationInference(_BaseVisionInferenceHandler):
                     block = probabilities[:, row:row + 256]
                     block /= counts[None]
                     labels[row:row + 256] = self._labels_from_probabilities(block)
+                    del counts, block
                 labels.flush()
                 probabilities.flush()
                 # Close the temporary memory map before its directory is removed (Windows).
-                del counts, coverage
-            del labels, block, probabilities
+                del coverage
+            del labels, probabilities
             prediction = {PyTorchInferenceKeys.LABELS: np.load(label_path, mmap_mode="r", allow_pickle=False),
                           PyTorchInferenceKeys.PROBABILITIES: np.load(probability_path, mmap_mode="r", allow_pickle=False)}
             entry = {"labels": f"sources/{source_id}_labels.npy", "probabilities": f"sources/{source_id}_probabilities.npy"}

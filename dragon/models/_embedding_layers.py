@@ -233,7 +233,8 @@ class Embedding2dLayer(nn.Module):
         # 4. NLP Embedding Projection
         if self.nlp_embedding_dim > 0:
             self.nlp_proj = nn.Linear(self.nlp_embedding_dim, self.embedding_dim)
-            if initialization: init_weights(self.nlp_proj.weight)
+            if initialization:
+                init_weights(self.nlp_proj.weight)
 
         # 5. Batch Norm
         if batch_norm_continuous_input:
@@ -248,7 +249,8 @@ class Embedding2dLayer(nn.Module):
         # Apply initialization to layers
         if initialization:
             for m in self.cat_embedding_layers:
-                if isinstance(m, nn.Embedding): init_weights(m.weight)
+                if isinstance(m, nn.Embedding):
+                    init_weights(m.weight)
                 elif isinstance(m, SharedEmbeddings):
                     init_weights(m.embed.weight)
                     init_weights(m.shared_embed)

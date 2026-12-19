@@ -2,7 +2,6 @@ import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
 from matplotlib.axes import Axes
-import seaborn as sns
 from pathlib import Path
 from typing import Union, Optional
 

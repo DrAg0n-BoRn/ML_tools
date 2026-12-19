@@ -1,5 +1,5 @@
 import polars as pl
-from typing import Optional
+from typing import ClassVar, Optional
 
 from .._core import get_logger
 
@@ -20,7 +20,7 @@ class DateFeatureExtractor:
     or it can parse string columns if a format is provided.
     """
 
-    ALLOWED_FEATURES = {
+    ALLOWED_FEATURES: ClassVar[set[str]] = {
         'year', 'month', 'day', 'hour', 'minute', 'second', 'millisecond',
         'microsecond', 'nanosecond', 'ordinal_day', 'weekday', 'week', 'timestamp'
     }

@@ -2,7 +2,7 @@ import torch
 from torch.utils.data import Dataset
 import pandas
 import numpy
-from typing import Union, Optional
+from typing import Union, Optional, Self
 from abc import ABC
 from pathlib import Path
 from sklearn.model_selection import train_test_split
@@ -21,6 +21,7 @@ _LOGGER = get_logger("DragonDataset")
 
 __all__ = [
     "_BaseDatasetMaker",
+    "_BaseTabularDataset",
     "_PytorchDataset",
 ]
 
@@ -123,7 +124,7 @@ class _PytorchDataset(Dataset):
 
 
 # --- Abstract Base Class ---
-class _BaseDatasetMaker(ABC):
+class _BaseDatasetMaker[DatasetType: Dataset, ClassValue](ABC):
     """
     Abstract base class for dataset makers. Contains shared logic.
     """
@@ -133,9 +134,9 @@ class _BaseDatasetMaker(ABC):
     _PREPROCESSING_MAX_ROWS = 8192
 
     def __init__(self):
-        self._train_ds: Optional[_PytorchDataset] = None
-        self._val_ds: Optional[_PytorchDataset] = None
-        self._test_ds: Optional[_PytorchDataset] = None
+        self._train_ds: Optional[DatasetType] = None
+        self._val_ds: Optional[DatasetType] = None
+        self._test_ds: Optional[DatasetType] = None
         
         self.schema: Optional[FeatureSchema] = None
         self.feature_scaler: Optional[DragonScaler] = None
@@ -151,7 +152,7 @@ class _BaseDatasetMaker(ABC):
         self._y_train_shape = (0,)
         self._y_val_shape = (0,)
         self._y_test_shape = (0,)
-        self.class_map: dict[str, int] = dict()
+        self.class_map: dict[str, ClassValue] = dict()
         self.classes: list[str] = list()
         self.validation_split: float = 0.0
         self.test_split: float = 0.0
@@ -380,7 +381,7 @@ class _BaseDatasetMaker(ABC):
                     setattr(ds, "last_dataset_sequence", getattr(self, "last_dataset_sequence"))
 
     @property
-    def train_dataset(self) -> Dataset:
+    def train_dataset(self) -> DatasetType:
         """  
         Returns the training dataset.
         """
@@ -390,7 +391,7 @@ class _BaseDatasetMaker(ABC):
         return self._train_ds
     
     @property
-    def validation_dataset(self) -> Dataset:
+    def validation_dataset(self) -> DatasetType:
         """  
         Returns the validation dataset.
         """
@@ -400,7 +401,7 @@ class _BaseDatasetMaker(ABC):
         return self._val_ds
 
     @property
-    def test_dataset(self) -> Dataset:
+    def test_dataset(self) -> DatasetType:
         """
         Returns the test dataset.
         """
@@ -538,7 +539,7 @@ class _BaseDatasetMaker(ABC):
             verbose (bool): Whether to print log messages.
         """
         if not self.class_map:
-            _LOGGER.warning(f"No class_map defined. Skipping.")
+            _LOGGER.warning("No class_map defined. Skipping.")
             return
         
         log_name = f"Class_to_Index_{self.id}" if self.id else "Class_to_Index"
@@ -566,6 +567,10 @@ class _BaseDatasetMaker(ABC):
         if self.class_map and len(self.class_map) > 0:
             self.save_class_map(directory=directory, verbose=verbose)
             
+
+class _BaseTabularDataset(_BaseDatasetMaker[_PytorchDataset, int]):
+    """Shared bundle handling for single-target and multitarget tabular datasets."""
+
     def save_dataset_bundle(self, directory: Union[str, Path], verbose: bool=True) -> None:
         """
         Saves the train, validation, and test sets along with all metadata 
@@ -596,16 +601,16 @@ class _BaseDatasetMaker(ABC):
         bundle = {
             SchemaKeys.SCHEMA_DICT: self.schema.to_dict() if self.schema is not None else None,
             DatasetKeys.TRAIN_SUBSET: {
-                "features": self.train_dataset.features if self._train_ds else None, # type: ignore
-                "labels": self.train_dataset.labels if self._train_ds else None  # type: ignore
+                "features": self.train_dataset.features if self._train_ds else None,
+                "labels": self.train_dataset.labels if self._train_ds else None
             },
             DatasetKeys.VALIDATION_SUBSET: {
-                "features": self.validation_dataset.features if self._val_ds else None,  # type: ignore
-                "labels": self.validation_dataset.labels if self._val_ds else None  # type: ignore
+                "features": self.validation_dataset.features if self._val_ds else None,
+                "labels": self.validation_dataset.labels if self._val_ds else None
             },
             DatasetKeys.TEST_SUBSET: {
-                "features": self.test_dataset.features if self._test_ds else None,  # type: ignore
-                "labels": self.test_dataset.labels if self._test_ds else None  # type: ignore
+                "features": self.test_dataset.features if self._test_ds else None,
+                "labels": self.test_dataset.labels if self._test_ds else None
             },
             DatasetKeys.FEATURE_NAMES: self.feature_names,
             DatasetKeys.TARGET_NAMES: self.target_names,
@@ -662,7 +667,7 @@ class _BaseDatasetMaker(ABC):
 
 
     @classmethod
-    def from_bundle(cls, filepath: Union[str, Path], verbose: bool = True):
+    def from_bundle(cls, filepath: Union[str, Path], verbose: bool = True) -> Self:
         """
         Alternative constructor to instantiate a dataset object from a saved bundle.
         

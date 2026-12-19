@@ -5,6 +5,7 @@ from pathlib import Path
 import matplotlib.pyplot as plt
 from matplotlib import colormaps as matplotcolormaps
 import matplotlib.ticker as ticker
+from matplotlib.patches import Rectangle
 import seaborn as sns
 from pandas.api.types import is_numeric_dtype, is_object_dtype, is_bool_dtype
 
@@ -128,7 +129,7 @@ def plot_value_distributions(
                         ax.set_ylim(top=100)
                     elif mode == "count":
                         # Find the highest histogram bar
-                        max_bar_height = max([p.get_height() for p in ax.patches], default=0) # type: ignore
+                        max_bar_height = max((p.get_height() for p in ax.patches if isinstance(p, Rectangle)), default=0)
                         # If the KDE line pushes the axis more than 10% above the highest bar, clamp it
                         if max_bar_height > 0 and ax.get_ylim()[1] > max_bar_height * 1.1:
                             ax.set_ylim(top=max_bar_height * 1.1)
@@ -163,7 +164,7 @@ def plot_value_distributions(
                     temp_series = temp_series.astype(str)
                     
                     # Wrap the class names for better visualization
-                    temp_series = temp_series.apply(lambda x: wrap_text(x))
+                    temp_series = temp_series.apply(wrap_text)
                     
                     # Get category order by frequency
                     order = temp_series.value_counts().index
@@ -338,13 +339,14 @@ def plot_value_distributions_multi(
                     if mode == "percentage" and ax.get_ylim()[1] > 100:
                         ax.set_ylim(top=100)
                     elif mode == "count":
-                        max_bar_height = max([p.get_height() for p in ax.patches], default=0)
+                        max_bar_height = max((p.get_height() for p in ax.patches if isinstance(p, Rectangle)), default=0)
                         if max_bar_height > 0 and ax.get_ylim()[1] > max_bar_height * 1.1:
                             ax.set_ylim(top=max_bar_height * 1.1)
                     
                     
-                    if ax.get_legend() is not None:
-                        ax.get_legend().set_title(None)
+                    legend = ax.get_legend()
+                    if legend is not None:
+                        legend.set_title(None)
                     
                     # plt.title(f"Distribution of '{col_name}' (Continuous)")
                     plt.xlabel(col_name)
@@ -371,7 +373,7 @@ def plot_value_distributions_multi(
                     plot_data[col_name] = plot_data[col_name].astype(str)
                     
                     # Wrap the class names for better visualization
-                    plot_data[col_name] = plot_data[col_name].apply(lambda x: wrap_text(x))
+                    plot_data[col_name] = plot_data[col_name].apply(wrap_text)
                     
                     # Get category order by total frequency across all datasets
                     order = plot_data[col_name].value_counts().index
@@ -401,8 +403,9 @@ def plot_value_distributions_multi(
                         )
                         plt.ylabel("Count")
 
-                    if ax.get_legend() is not None:
-                        ax.get_legend().set_title(None)
+                    legend = ax.get_legend()
+                    if legend is not None:
+                        legend.set_title(None)
                     
                     # plt.title(f"Distribution of '{col_name}' (Categorical)")
                     plt.xlabel(col_name)
@@ -887,7 +890,7 @@ def plot_categorical_vs_target(
                 temp_df[feature_name] = temp_df[feature_name].astype(str)
                 
                 # Wrap the class names for better visualization
-                temp_df[feature_name] = temp_df[feature_name].apply(lambda x: wrap_text(x))
+                temp_df[feature_name] = temp_df[feature_name].apply(wrap_text)
                 
                 # Get category order
                 order = temp_df[feature_name].value_counts().index.tolist()
@@ -897,7 +900,7 @@ def plot_categorical_vs_target(
                 
                 # 5. Create the plot
                 # Dynamic figure width based on number of categories
-                plt.figure(figsize=(max(10, n_unique * 0.8), 10))
+                plt.figure(figsize=(max(10, len(order) * 0.8), 10))
                 
                 sns.boxplot(
                             x=feature_name, 
@@ -971,7 +974,7 @@ def plot_correlation_heatmap(df: pd.DataFrame,
         _LOGGER.warning(f"Not enough numeric columns found ({num_features}). Heatmap requires at least 2.")
         return
     if method not in ["pearson", "kendall", "spearman"]:
-        _LOGGER.error(f"'method' must be pearson, kendall, or spearman.")
+        _LOGGER.error("'method' must be pearson, kendall, or spearman.")
         raise ValueError()
     if cmap not in matplotcolormaps:
         _LOGGER.error(f"Invalid colormap '{cmap}' provided.")
@@ -981,7 +984,7 @@ def plot_correlation_heatmap(df: pd.DataFrame,
     numeric_df = numeric_df.astype(float)
     
     # Wrap long feature names for better visualization on the axes
-    numeric_df = numeric_df.rename(columns=lambda x: wrap_text(x))
+    numeric_df = numeric_df.rename(columns=wrap_text)
     
     corr = numeric_df.corr(method=method)
 

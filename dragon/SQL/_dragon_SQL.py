@@ -18,6 +18,11 @@ __all__ = [
 ]
 
 
+def _quote_identifier(name: str) -> str:
+    """Quote a SQLite table, column or index name, doubling embedded double quotes."""
+    return '"' + str(name).replace('"', '""') + '"'
+
+
 class _DragonSQLConnection(sqlite3.Connection):
     """Keeps pandas transaction calls inside the enclosing DragonSQL transaction."""
 
@@ -66,6 +71,12 @@ class DragonSQL:
     This class abstracts the underlying sqlite3 connection and cursor management,
     providing simple methods to execute queries, create tables, and handle data
     insertion and retrieval using pandas DataFrames.
+
+    Pass table and column names without SQL quoting. Table names still use
+    `sanitize_filename()`, so `mean score` refers to `mean_score`. Generated SQL
+    quotes identifiers such as `order` and `yield-strength` and preserves column
+    names containing double quotes. Queries supplied to `query_to_dataframe()`
+    and `execute_sql()` are executed as written.
 
     Changes are committed when the context exits successfully. If an exception
     escapes the context, pending changes are rolled back, including table creation
@@ -143,8 +154,8 @@ class DragonSQL:
         table_name : str
             The name of the table to create.
         schema : Dict[str, str]
-            A dictionary where keys are column names and values are their SQL data types
-            (e.g., {"id": "INTEGER PRIMARY KEY", "name": "TEXT NOT NULL"}).
+            Keys are unquoted column names. Values are SQL type and constraint
+            definitions, e.g. {"id": "INTEGER PRIMARY KEY", "name": "TEXT NOT NULL"}.
         if_not_exists : bool, default=True
             If True, adds "IF NOT EXISTS" to the SQL statement to prevent errors
             if the table already exists.
@@ -153,12 +164,11 @@ class DragonSQL:
             _LOGGER.error("Database connection is not open.")
             raise sqlite3.Error()
         
-        sanitized_table_name = sanitize_filename(table_name)
-
-        columns_def = ", ".join([f'"{col_name}" {col_type}' for col_name, col_type in schema.items()])
+        quoted_table = _quote_identifier(sanitize_filename(table_name))
+        columns_def = ", ".join(f"{_quote_identifier(name)} {definition}" for name, definition in schema.items())
         exists_clause = "IF NOT EXISTS" if if_not_exists else ""
         
-        query = f"CREATE TABLE {exists_clause} {sanitized_table_name} ({columns_def})"
+        query = f"CREATE TABLE {exists_clause} {quoted_table} ({columns_def})"
         
         _LOGGER.info(f"➡️ Executing: {query}")
         self.cursor.execute(query)
@@ -179,13 +189,12 @@ class DragonSQL:
             _LOGGER.error("Database connection is not open.")
             raise sqlite3.Error()
         
-        sanitized_table_name = sanitize_filename(table_name)
-
-        columns = ', '.join(f'"{k}"' for k in data.keys())
+        quoted_table = _quote_identifier(sanitize_filename(table_name))
+        columns = ', '.join(_quote_identifier(name) for name in data)
         placeholders = ', '.join(['?'] * len(data))
         values = list(data.values())
         
-        query = f'INSERT INTO "{sanitized_table_name}" ({columns}) VALUES ({placeholders})'
+        query = f"INSERT INTO {quoted_table} ({columns}) VALUES ({placeholders})"
         
         self.cursor.execute(query, values)
 
@@ -274,11 +283,11 @@ class DragonSQL:
                 raise ValueError()
             values_to_insert.append(tuple(row[name] for name in column_names))
 
-        quoted_columns = ['"' + str(name).replace('"', '""') + '"' for name in column_names]
-        columns = ', '.join(quoted_columns)
+        quoted_table = _quote_identifier(sanitized_table_name)
+        columns = ', '.join(_quote_identifier(name) for name in column_names)
         placeholders = ', '.join(['?'] * len(column_names))
 
-        query = f'INSERT INTO "{sanitized_table_name}" ({columns}) VALUES ({placeholders})'
+        query = f"INSERT INTO {quoted_table} ({columns}) VALUES ({placeholders})"
         
         try:
             with self.conn._write_savepoint():
@@ -295,7 +304,8 @@ class DragonSQL:
         Table creation, replacement, and row insertion participate in the current
         DragonSQL transaction. If this call fails, its changes are rolled back.
         Earlier pending work can still be committed if the error is handled inside
-        the context. Pandas handles column types and missing-value conversion.
+        the context. Pandas handles identifier quoting, column types and
+        missing-value conversion.
 
         Parameters
         ----------
@@ -350,10 +360,8 @@ class DragonSQL:
             _LOGGER.error("Database connection is not open.")
             raise sqlite3.Error()
         
-        sanitized_table_name = sanitize_filename(table_name)
-            
-        # PRAGMA is a special SQL command in SQLite for database metadata
-        return pd.read_sql_query(f'PRAGMA table_info("{sanitized_table_name}");', self.conn)
+        quoted_table = _quote_identifier(sanitize_filename(table_name))
+        return pd.read_sql_query(f"PRAGMA table_info({quoted_table})", self.conn)
 
     def create_index(self, table_name: str, column_name: str, unique: bool = False):
         """
@@ -375,10 +383,12 @@ class DragonSQL:
         
         sanitized_table_name = sanitize_filename(table_name)
 
-        index_name = f"idx_{sanitized_table_name}_{column_name}"
+        quoted_table = _quote_identifier(sanitized_table_name)
+        quoted_column = _quote_identifier(column_name)
+        quoted_index = _quote_identifier(f"idx_{sanitized_table_name}_{column_name}")
         unique_clause = "UNIQUE" if unique else ""
         
-        query = f'CREATE {unique_clause} INDEX IF NOT EXISTS "{index_name}" ON "{sanitized_table_name}" ("{column_name}")'
+        query = f"CREATE {unique_clause} INDEX IF NOT EXISTS {quoted_index} ON {quoted_table} ({quoted_column})"
         
         _LOGGER.info(f"➡️ Executing: {query}")
         self.cursor.execute(query)

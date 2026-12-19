@@ -1,6 +1,6 @@
-import torch
 import torch.nn as nn
-from typing import Union, Iterable
+from typing import Union
+from collections.abc import Iterable
 
 from .._core import get_logger
 

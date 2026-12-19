@@ -314,9 +314,9 @@ class DragonDataFrameCleaner:
         # 3. Collect Results
         try:
             return final_lf.collect(engine="streaming")
-        except Exception as e:
+        except Exception:
             _LOGGER.error("An error occurred during the cleaning process.")
-            raise e
+            raise
     
     def load_clean_save(self, 
                         input_filepath: Union[str,Path], 

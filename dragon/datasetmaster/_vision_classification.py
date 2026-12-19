@@ -1,5 +1,6 @@
 import inspect
-from typing import Union, Optional, Callable, Any
+from typing import Union, Optional, Any
+from collections.abc import Callable
 from pathlib import Path
 import json
 
@@ -30,11 +31,11 @@ class _DatasetTransformer(Dataset):
     Internal wrapper class to apply a specific transform pipeline to any
     dataset (e.g., a full ImageFolder or a Subset).
     """
-    def __init__(self, dataset: Dataset, transform: Optional[transforms.Compose] = None, class_map: dict[str,int]=dict()):
+    def __init__(self, dataset: Dataset, transform: Optional[transforms.Compose] = None, class_map: Optional[dict[str, int]] = None):
         self.dataset = dataset
         self.transform = transform
-        self.class_map = class_map
-        self.classes = list(class_map.keys())
+        self.class_map = {} if class_map is None else class_map
+        self.classes = list(self.class_map)
         
         # --- Propagate attributes for inspection ---
         # For ImageFolder
@@ -314,7 +315,7 @@ class DragonDatasetImageClassification(_BaseVisionDataset):
             raise RuntimeError()
         
         if (mean is None and std is not None) or (mean is not None and std is None):
-            _LOGGER.error(f"'mean' and 'std' must be both None or both defined, but only one was provided.")
+            _LOGGER.error("'mean' and 'std' must be both None or both defined, but only one was provided.")
             raise ValueError()
         
         # --- Capture configuration for the recipe ---

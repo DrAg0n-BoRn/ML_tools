@@ -99,7 +99,7 @@ class DragonScaler:
         # Unbiased estimator (divide by n-1)
         if n_total < 2:
             if verbose >= 1:
-                _LOGGER.warning(f"Only one sample found. Standard deviation set to 1.")
+                _LOGGER.warning("Only one sample found. Standard deviation set to 1.")
             std = torch.ones_like(mean_global) # type: ignore
         else:
             variance = m2_global / (n_total - 1)

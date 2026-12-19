@@ -26,8 +26,10 @@ class DragonInferenceHandler(_CoreInferenceHandler, _ClassificationMixin, _Scale
     """
     Handles loading a PyTorch model's state dictionary and performing inference for tabular data.
     """
-    _finalized_tasks = (MLTaskKeys.REGRESSION, MLTaskKeys.MULTITARGET_REGRESSION,
-                        MLTaskKeys.BINARY_CLASSIFICATION, MLTaskKeys.MULTICLASS_CLASSIFICATION,
+    _finalized_tasks = (MLTaskKeys.REGRESSION,
+                        MLTaskKeys.MULTITARGET_REGRESSION,
+                        MLTaskKeys.BINARY_CLASSIFICATION,
+                        MLTaskKeys.MULTICLASS_CLASSIFICATION,
                         MLTaskKeys.MULTILABEL_BINARY_CLASSIFICATION)
 
     def __init__(self,
@@ -74,17 +76,10 @@ class DragonInferenceHandler(_CoreInferenceHandler, _ClassificationMixin, _Scale
             distribution_mode = saved_distribution_mode
         
         # --- Validation of resolved task ---
-        valid_tasks = [
-            MLTaskKeys.REGRESSION,
-            MLTaskKeys.BINARY_CLASSIFICATION, 
-            MLTaskKeys.MULTICLASS_CLASSIFICATION,
-            MLTaskKeys.MULTITARGET_REGRESSION,
-            MLTaskKeys.MULTILABEL_BINARY_CLASSIFICATION
-        ]
-        
-        if self.task not in valid_tasks:
-            _LOGGER.error(f"'task' recognized as '{self.task}', but this inference handler only supports: {valid_tasks}.")
-            raise ValueError()
+        if self.task not in self._finalized_tasks:
+            message = f"Task '{self.task}' is unsupported by {type(self).__name__}. Supported tasks: {self._finalized_tasks}."
+            _LOGGER.error(message)
+            raise ValueError(message)
         
         self._distribution_mode = distribution_mode if distribution_mode is not None else False
         if self._distribution_mode and self.task not in [MLTaskKeys.REGRESSION, MLTaskKeys.MULTITARGET_REGRESSION]:
@@ -116,16 +111,20 @@ class DragonInferenceHandler(_CoreInferenceHandler, _ClassificationMixin, _Scale
     
     def set_target_ids(self, target_names: list[str], force_overwrite: bool=False):
         """
-        Assigns the provided list of strings as the target variable names.
-        
-        If target IDs have already been set, this method will log a warning.
+        Copies the target names in model output order. Editing the caller's list
+        afterwards leaves the handler's target IDs unchanged.
+
+        If target IDs have already been set, this method logs a warning.
+
+        After changing the names or their order, rebuild any DragonChainInference
+        that uses this handler before predicting again.
 
         Args:
             target_names (list[str]): A list of target names.
             force_overwrite (bool): If True, allows the method to overwrite previously set target IDs.
         """
         if self._target_ids_set:
-            warning_message = "Target IDs was previously set."
+            warning_message = "Target IDs were previously set."
             if not force_overwrite:
                 warning_message += " Use `force_overwrite=True` to overwrite."
                 _LOGGER.warning(warning_message)
@@ -134,7 +133,7 @@ class DragonInferenceHandler(_CoreInferenceHandler, _ClassificationMixin, _Scale
                 warning_message += " Overwriting..."
                 _LOGGER.warning(warning_message)
 
-        self.target_ids = target_names
+        self.target_ids = list(target_names)
         self._target_ids_set = True
         _LOGGER.info("Target IDs set.")
 
@@ -142,9 +141,10 @@ class DragonInferenceHandler(_CoreInferenceHandler, _ClassificationMixin, _Scale
         """
         Runs inference on a batch of samples without requiring target IDs.
 
-        Standard single-target regression requires model output of shape (N,)
-        or (N, 1). In distribution mode, the model must return a tensor of
-        shape (N, 2 * T) for N samples and T targets. The first T columns
+        Standard regression requires one output row per input sample. For a
+        single target the shape must be (N,) or (N, 1). In distribution mode,
+        the model must return a tensor of shape (N, 2 * T) for N samples
+        and T targets. The first T columns
         contain means and the remaining T columns contain variance logits.
         Single-target regression requires T = 1. For multitarget distribution
         regression, T must match the number of target IDs when supplied.
@@ -159,8 +159,8 @@ class DragonInferenceHandler(_CoreInferenceHandler, _ClassificationMixin, _Scale
                 regression or (N, T) for multitarget regression.
 
         Raises:
-            ValueError: If the input is not 2D or the model output for single-target
-                regression or distribution mode does not match the required shape.
+            ValueError: If the input is not 2D or the regression output does not
+                match the input batch size or the required shape.
         """
         if features.ndim != 2:
             _LOGGER.error("Input for batch prediction must be a 2D array or tensor.")
@@ -211,15 +211,21 @@ class DragonInferenceHandler(_CoreInferenceHandler, _ClassificationMixin, _Scale
             # STANDARD MODE LOGIC
             # ==========================================
             else:
-                if self.task == MLTaskKeys.REGRESSION:
+                if self.task in (MLTaskKeys.REGRESSION, MLTaskKeys.MULTITARGET_REGRESSION):
                     if not isinstance(output, torch.Tensor):
-                        message = f"Single-target regression requires one output tensor, received {type(output).__name__}."
+                        message = f"Regression requires one output tensor, received {type(output).__name__}."
                         _LOGGER.error(message)
                         raise ValueError(message)
 
                     batch_size = features.shape[0]
-                    if output.shape not in ((batch_size,), (batch_size, 1)):
-                        message = (f"Single-target regression requires one prediction per sample. "
+                    if self.task == MLTaskKeys.REGRESSION:
+                        if output.shape not in ((batch_size,), (batch_size, 1)):
+                            message = (f"Single-target regression requires one prediction per sample. "
+                                       f"Received output shape {tuple(output.shape)} for a batch of {batch_size}.")
+                            _LOGGER.error(message)
+                            raise ValueError(message)
+                    elif output.ndim == 0 or output.shape[0] != batch_size:
+                        message = (f"Multitarget regression requires one output row per sample. "
                                    f"Received output shape {tuple(output.shape)} for a batch of {batch_size}.")
                         _LOGGER.error(message)
                         raise ValueError(message)

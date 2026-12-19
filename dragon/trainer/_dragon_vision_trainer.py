@@ -397,9 +397,12 @@ class DragonVisionTrainer(_BaseDragonTrainer):
         
         all_preds, all_probs, all_true = [], [], []
         for y_pred_b, y_prob_b, y_true_b in self._predict_for_eval(eval_loader):
-            if y_pred_b is not None: all_preds.append(y_pred_b)
-            if y_prob_b is not None: all_probs.append(y_prob_b)
-            if y_true_b is not None: all_true.append(y_true_b)
+            if y_pred_b is not None:
+                all_preds.append(y_pred_b)
+            if y_prob_b is not None:
+                all_probs.append(y_prob_b)
+            if y_true_b is not None:
+                all_true.append(y_true_b)
 
         if not all_true:
             _LOGGER.error("Evaluation failed: No data was processed.")

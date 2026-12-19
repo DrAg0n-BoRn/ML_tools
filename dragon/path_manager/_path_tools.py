@@ -178,7 +178,7 @@ def list_files_by_extension(
         msg = f"No '.{normalized_ext}' files found in directory: '{dir_path}'."
         if raise_on_empty:
             _LOGGER.error(msg)
-            raise IOError()
+            raise OSError()
         else:
             if verbose:
                 _LOGGER.warning(msg)
@@ -253,7 +253,7 @@ def list_files_by_extension_global(
         msg = f"No '.{normalized_ext}' files found in directory tree: '{dir_path}' (depth={depth})."
         if raise_on_empty:
             _LOGGER.error(msg)
-            raise IOError()
+            raise OSError()
         else:
             if verbose >= 1:
                 _LOGGER.warning(msg)
@@ -298,7 +298,7 @@ def list_subdirectories(
         msg = f"No subdirectories found inside '{root_path}'"
         if raise_on_empty:
             _LOGGER.error(msg)
-            raise IOError()
+            raise OSError()
         else:
             if verbose:
                 _LOGGER.warning(msg)

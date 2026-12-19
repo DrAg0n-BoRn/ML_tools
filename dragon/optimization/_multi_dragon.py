@@ -308,7 +308,7 @@ class DragonParetoOptimizer:
                 if name in pareto_df.columns:
                     inv_map = {v: k for k, v in mapping.items()}
                     pareto_df[name] = pareto_df[name].apply(
-                        lambda x: inv_map.get(int(x), x) if not pd.isna(x) else x
+                        lambda x, labels=inv_map: labels.get(int(x), x) if not pd.isna(x) else x
                     )
         
         # --- Store DataFrame ---
@@ -332,6 +332,9 @@ class DragonParetoOptimizer:
 
         Args:
             csv_if_exists (str): Behavior if CSV file exists ('fail', 'replace', 'append').
+                Each 'append' call validates the entire existing CSV before writing
+                the Pareto front in the file's column order. A malformed file or
+                incompatible header raises ValueError and leaves the file unchanged.
             save_to_sql (bool): If True, also writes the results to a SQLite database in the save_dir.
             sql_table_name (str, optional): Specific table name for SQL. If None, uses the solutions filename.
             sql_if_exists (str): Behavior if SQL table exists ('fail', 'replace', 'append').
@@ -721,7 +724,7 @@ class DragonParetoOptimizer:
         ax.set_xlabel(x_name, labelpad=15)
         ax.set_ylabel(y_name, labelpad=15)
         ax.set_zlabel(z_name, labelpad=15)
-        ax.set_title(f"3D Pareto Front", fontsize=14, pad=15)
+        ax.set_title("3D Pareto Front", fontsize=14, pad=15)
         
         # Colorbar
         cbar = plt.colorbar(sc, ax=ax, pad=0.1, shrink=0.6)
@@ -735,7 +738,7 @@ class DragonParetoOptimizer:
         sub_dir_path.mkdir(parents=True, exist_ok=True)
         
         # Save Standard View
-        plt.savefig(sub_dir_path / f"Pareto_3D.svg", bbox_inches='tight')
+        plt.savefig(sub_dir_path / "Pareto_3D.svg", bbox_inches='tight')
         plt.close()
         
         # --- 2. Interactive Plotly Plot ---
@@ -745,14 +748,14 @@ class DragonParetoOptimizer:
             y=y_name, 
             z=z_name,
             color=hue_name,
-            title=f"Interactive 3D Pareto Front",
+            title="Interactive 3D Pareto Front",
             labels={x_name: x_name, y_name: y_name, z_name: z_name, hue_name: hue_name},
             opacity=0.8
         )
         
         fig_html.update_traces(marker=dict(size=5, line=dict(width=1, color='DarkSlateGrey')))
         
-        html_path = sub_dir_path / f"Pareto_3D_Interactive.html"
+        html_path = sub_dir_path / "Pareto_3D_Interactive.html"
         fig_html.write_html(str(html_path))
 
     def _plot_optimization_history(self, history_df: pd.DataFrame, save_dir: Path):

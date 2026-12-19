@@ -247,7 +247,7 @@ class DragonAutoencoderTrainer(_BaseDragonTrainer):
                  format_configuration: Optional[FormatAutoencoderMetrics]):
         
         self._load_model_state_wrapper(model_checkpoint)
-        eval_loader, dataset_for_artifacts = self._prepare_eval_data(data, self.validation_dataset)
+        eval_loader, _ = self._prepare_eval_data(data, self.validation_dataset)
         
         self.model.eval()
         self.model.to(self.device)

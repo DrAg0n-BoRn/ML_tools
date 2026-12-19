@@ -203,7 +203,7 @@ class DragonPathManager:
         mode_text = "Bundled Mode" if self._is_bundled else "Standard Mode"
         
         print(f"\n{'-'*80}")
-        print(f" 🐉 DragonPathManager Status Report")
+        print(" 🐉 DragonPathManager Status Report")
         print(f"    Context: {mode_icon} {mode_text}")
         print(f"    Root:    {self.ROOT}")
         print(f"{'-'*80}")
@@ -280,7 +280,7 @@ class DragonPathManager:
             _LOGGER.error(f"'{type(self).__name__}' object has no attribute or path key '{sanitized_name}'")
             raise AttributeError()
     
-    def __setattr__(self, name: str, value: Union[str, Path, bool, dict, str, int, tuple]):
+    def __setattr__(self, name: str, value: Union[str, Path, bool, dict, int, tuple]):
         """Allows attribute-style setting of paths, e.g., PM.data = 'path/to/data'."""
         # Check for internal attributes, which are set directly on the object.
         if name.startswith('_'):

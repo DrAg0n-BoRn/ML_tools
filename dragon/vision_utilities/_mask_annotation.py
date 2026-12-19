@@ -19,7 +19,7 @@ __all__ = [
 ]
 
 
-LABEL_STUDIO_PATTERN = re.compile(r"^(.*?)-tag-(.*?)(?:-\d+)?\.png$")
+LABEL_STUDIO_PATTERN = re.compile(r"^(.*?)-tag-(.*?)(?:-(\d+))?\.png$")
 
 
 def _generate_color_palette() -> list[int]:
@@ -52,7 +52,13 @@ def _group_label_masks(input_files: list[Path],
     for file_path in input_files:
         match = LABEL_STUDIO_PATTERN.match(file_path.name)
         if match:
-            base_task, label_name = match.groups()
+            base_task, label_name, index = match.groups()
+            if index is not None and f"{label_name}-{index}" in class_map:
+                message = (f"Ambiguous mask filename '{file_path.name}'. The suffix '-{index}' is reserved "
+                           f"for a mask index. Use '{label_name}_{index}' in the filename and class map "
+                           "if the number is part of the label.")
+                _LOGGER.error(message)
+                raise ValueError(message)
             if label_name not in class_map:
                 message = f"Label '{label_name}' from '{file_path.name}' not found in class_map."
                 _LOGGER.error(message)
@@ -79,8 +85,10 @@ def merge_masks(input_dir: Union[Path, str],
     Reads individual segmentation mask images from a directory, groups them by their base 
     task name, merges them into a single 2D array per task, and saves the output.
     
-    The function uses a regular expression to parse filenames in the format 
-    `<base_task>-tag-<label_name>[-<optional_index>].png`. 
+    Filenames follow `<base_task>-tag-<label_name>[-<optional_index>].png`.
+    A trailing hyphen and digits denote a mask index. Use `Area_1` for a label
+    ending in a number. If `Area-1` is declared, a file ending in `-tag-Area-1.png`
+    is ambiguous and raises ValueError before any masks are written.
     
     Unannotated pixels retain ID 0. Use the class name mapped to 0 in `class_map`
     to identify those pixels. A Background mask is optional.
@@ -141,8 +149,10 @@ def merge_masks_with_inferred_class(
     Merges individual segmentation masks into a single image, initializing the base 
     canvas with an inferred class ID and carving out specific regions.
     
-    The function uses a regular expression to parse filenames in the format 
-    `<base_task>-tag-<label_name>[-<optional_index>].png`. 
+    Filenames follow `<base_task>-tag-<label_name>[-<optional_index>].png`.
+    A trailing hyphen and digits denote a mask index. Use `Area_1` for a label
+    ending in a number. If `Area-1` is declared, a file ending in `-tag-Area-1.png`
+    is ambiguous and raises ValueError before any masks are written.
 
     The canvas starts with the inferred class ID. Masks are applied in the
     insertion order of `class_map`, including Background. At each pixel, the

@@ -1,5 +1,5 @@
 import torch
-from typing import Any
+from typing import Any, Optional
 
 from ._base_mlp_attention import _BaseMLP, _BaseAttention, _AttentionLayer, _MultiHeadAttentionLayer
 
@@ -16,14 +16,13 @@ class DragonMLP(_BaseMLP):
     Creates a versatile Multilayer Perceptron (MLP) for regression or classification tasks.
     """
     def __init__(self, in_features: int, out_targets: int,
-                 hidden_layers: list[int] = [256, 128], drop_out: float = 0.2) -> None:
+                 hidden_layers: Optional[list[int]] = None, drop_out: float = 0.2) -> None:
         """
         Args:
             in_features (int): The number of input features (e.g., columns in your data).
             out_targets (int): The number of output targets. For regression, this is
                 typically 1. For classification, it's the number of classes.
-            hidden_layers (list[int]): A list where each integer represents the
-                number of neurons in a hidden layer.
+            hidden_layers (list[int] | None): Neurons per hidden layer. Defaults to [256, 128].
             drop_out (float): The dropout probability for neurons in each hidden
                 layer. Must be between 0.0 and 1.0.
                 
@@ -61,14 +60,13 @@ class DragonAttentionMLP(_BaseAttention):
     In inference mode use `forward_attention()` to get a tuple with `(output, attention_weights)`
     """
     def __init__(self, in_features: int, out_targets: int,
-                 hidden_layers: list[int] = [256, 128], drop_out: float = 0.2) -> None:
+                 hidden_layers: Optional[list[int]] = None, drop_out: float = 0.2) -> None:
         """
         Args:
             in_features (int): The number of input features (e.g., columns in your data).
             out_targets (int): The number of output targets. For regression, this is
                 typically 1. For classification, it's the number of classes.
-            hidden_layers (list[int]): A list where each integer represents the
-                number of neurons in a hidden layer.
+            hidden_layers (list[int] | None): Neurons per hidden layer. Defaults to [256, 128].
             drop_out (float): The dropout probability for neurons in each hidden
                 layer. Must be between 0.0 and 1.0.
         """
@@ -99,13 +97,13 @@ class DragonMultiHeadAttentionNet(_BaseAttention):
     In inference mode use `forward_attention()` to get a tuple with `(output, attention_weights)`.
     """
     def __init__(self, in_features: int, out_targets: int,
-                 hidden_layers: list[int] = [256, 128], drop_out: float = 0.2,
+                 hidden_layers: Optional[list[int]] = None, drop_out: float = 0.2,
                  num_heads: int = 4, attention_dropout: float = 0.1) -> None:
         """
         Args:
             in_features (int): The number of input features.
             out_targets (int): The number of output targets.
-            hidden_layers (list[int]): A list of neuron counts for each hidden layer.
+            hidden_layers (list[int] | None): Neurons per hidden layer. Defaults to [256, 128].
             drop_out (float): The dropout probability for the MLP layers.
             num_heads (int): The number of attention heads.
             attention_dropout (float): Dropout probability in the attention layer.

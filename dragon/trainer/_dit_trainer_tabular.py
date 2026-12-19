@@ -106,7 +106,7 @@ class DragonTabularDiTTrainer(_BaseDragonTrainer):
         """
         x_1: The embedded ground truth tokens [batch_size, num_features, embed_dim]
         """
-        batch_size, num_features, embed_dim = x_1.shape
+        batch_size, _, _ = x_1.shape
         # 1. Sample noise x_0 from standard normal distribution with the same shape as x_1
         x_0 = torch.randn_like(x_1, device=self.device)
         
@@ -346,8 +346,11 @@ class DragonTabularDiTTrainer(_BaseDragonTrainer):
                 t_steps = torch.linspace(0.0, 1.0, num_steps + 1, device=self.device)
                 
                 curr_targets = None
+                mask = None
                 if self.is_guided and all_targets_tensor is not None:
                     curr_targets = all_targets_tensor[i:end_idx].to(self.device)
+                    # Use full conditioning for both evaluations of each Heun step.
+                    mask = torch.zeros((curr_batch_size, 1), device=self.device, dtype=torch.bool)
                 
                 for step in range(num_steps):
                     t_val = t_steps[step]
@@ -357,8 +360,6 @@ class DragonTabularDiTTrainer(_BaseDragonTrainer):
                     t_tensor = torch.full((curr_batch_size, 1, 1), t_val.item(), device=self.device)
                     
                     if self.is_guided and curr_targets is not None:
-                        # Full conditional generation (mask = False)
-                        mask = torch.zeros((curr_batch_size, 1), device=self.device, dtype=torch.bool)
                         v_pred = self.model(x_t, t_tensor, curr_targets, mask)
                     else:
                         v_pred = self.model(x_t, t_tensor)

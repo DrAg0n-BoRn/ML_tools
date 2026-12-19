@@ -1,4 +1,5 @@
-from typing import Optional, Union, Callable
+from typing import Optional, Union
+from collections.abc import Callable
 from pathlib import Path
 import torch
 import torch.distributed as dist
@@ -13,7 +14,7 @@ from ..configuration import DragonDDPConfig
 from ..keys._keys import PyTorchLogKeys, DDPKeys
 from .._core import get_logger
 
-from ._base_parallel_trainer import _BaseParallelTrainer
+from ._base_parallel_trainer import _BaseParallelTrainer, _cleanup_on_init_error
 
 
 _LOGGER = get_logger("Parallel Detection Trainer")
@@ -30,7 +31,8 @@ class DragonDetectionTrainerDDP(_BaseParallelTrainer):
     should be performed using the standard DragonDetectionTrainer by loading 
     the saved checkpoints.
     """
-    def __init__(self, 
+    @_cleanup_on_init_error
+    def __init__(self,
                  model: nn.Module,
                  train_dataset: Dataset,
                  validation_dataset: Dataset,

@@ -172,9 +172,9 @@ def _cleaner_core(df_in: pl.DataFrame, all_lowercase: bool) -> pl.DataFrame:
         else:
             df_final = df_cleaned
 
-    except Exception as e:
-        _LOGGER.error(f"An error occurred during the cleaning process.")
-        raise e
+    except Exception:
+        _LOGGER.error("An error occurred during the cleaning process.")
+        raise
     else:
         return df_final
 
@@ -222,7 +222,7 @@ def basic_clean(input_filepath: Union[str,Path], output_filepath: Union[str,Path
     # Save cleaned dataframe
     save_dataframe_filename(df=df_final, save_dir=output_path.parent, filename=output_path.name)
     
-    _LOGGER.info(f"Data successfully cleaned.")
+    _LOGGER.info("Data successfully cleaned.")
     
 
 def basic_clean_drop(input_filepath: Union[str,Path], 
@@ -287,7 +287,7 @@ def basic_clean_drop(input_filepath: Union[str,Path],
     # Save cleaned dataframe
     save_dataframe_filename(df=df_final, save_dir=output_path.parent, filename=output_path.name)
     
-    _LOGGER.info(f"Data successfully cleaned.")
+    _LOGGER.info("Data successfully cleaned.")
 
 
 ########## EXTRACT and CLEAN ##########

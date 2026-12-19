@@ -7,7 +7,10 @@ from ..optimization_tools import create_optimization_bounds, load_continuous_bou
 from ..inference import DragonInferenceHandler
 from ..schema import FeatureSchema
 from ..configuration import DragonOptimizerConfig
+from ..SQL import DragonSQL
+from ..SQL._dragon_SQL import _quote_identifier
 from ..data_exploration import plot_value_distributions, plot_pairgrid_continuous_vs_target
+from ..utilities import load_dataframe
 
 from ..path_manager import make_fullpath, sanitize_filename
 from .._core import get_logger
@@ -148,11 +151,15 @@ class DragonOptimizer:
         """
         Runs the evolutionary optimization process using the pre-configured settings.
 
-        The `feature_names` are automatically pulled from the `FeatureSchema`
-        provided during initialization.
+        Each repetition saves one solution in the configured format. CSV output
+        validates the full file before the first append and the header on later
+        repetitions. SQLite-only runs leave existing results CSV files untouched.
 
         Args:
-            plots_and_log (bool): If True, generates convergence and distribution plots.
+            plots_and_log (bool): If True, save the first repetition's evolution
+                log as a separate CSV and plot convergence. Distribution and
+                correlation plots use all accumulated solutions in the target
+                table for 'sqlite' or the results CSV for 'csv' and 'both'.
 
         Returns:
             Optional[dict]: A dictionary with the best result if repetitions is 1, otherwise None.
@@ -166,7 +173,7 @@ class DragonOptimizer:
             inference_handler_to_pass = None
         
         # Call the existing run function, passing info from the schema
-        result_dict, log_df, csv_path = run_optimization(
+        result_dict, log_df, result_path = run_optimization(
             problem=self.problem,
             searcher_factory=self.searcher_factory,
             num_generations=self.config.generations,
@@ -186,60 +193,54 @@ class DragonOptimizer:
         )
 
         if plots_and_log:
-            self._generate_plots(log_df, csv_path)
+            self._generate_plots(log_df, result_path)
             
         return result_dict
 
-    def _generate_plots(self, log_df: Optional[pd.DataFrame], csv_path: Path):
-        """Orchestrates the generation of visualizations for the single-target optimizer."""
+    def _generate_plots(self, log_df: Optional[pd.DataFrame], result_path: Path):
+        """Plot the first search history and all saved solutions from this run's result destination."""
         save_dir = make_fullpath(self.config.save_directory, make=True, enforce="directory")
         plot_dir = make_fullpath(save_dir / ParetoOptimizationKeys.OPTIMIZATION_PLOTS_DIR, make=True, enforce="directory")
-        
-        # _LOGGER.info("Generating optimization visualization plots...")
 
-        # 1. Convergence History Plot
         if log_df is not None and not log_df.empty:
             self._plot_optimization_history(log_df, plot_dir)
 
-        # Ensure the CSV exists before attempting distribution plots (especially relevant for repetitions > 1)
-        if csv_path.exists():
-            try:
-                df_results = pd.read_csv(csv_path)
-                
-                # PairGrid and Distribution plots are most useful when we have a surface of solutions
-                if len(df_results) > 1:
-                    # 2. Input Feature Distributions (Histograms/KDEs)
-                    plot_value_distributions(
-                        df=df_results,
-                        save_dir=plot_dir,
-                        treat_as_categorical=list(self.schema.categorical_feature_names)
-                    )
-                    
-                    # 3. PairGrid: Top Continuous Features vs Target
-                    continuous_cols = [c for c in self.schema.continuous_feature_names if c in df_results.columns]
-                    
-                    if continuous_cols and self.target_name in df_results.columns:
-                        df_continuous = df_results[continuous_cols]
-                        # Double brackets to keep it as a DataFrame rather than a Series
-                        df_targets = df_results[[self.target_name]] 
-                        
-                        plot_pairgrid_continuous_vs_target(
-                            df_continuous=df_continuous,
-                            df_targets=df_targets,
-                            save_dir=plot_dir,
-                            verbose=2
-                        )
-                    else:
-                        _LOGGER.debug("Skipping PairGrid plot: No continuous features found in results.")
-                else:
-                    _LOGGER.debug("Skipping distribution/correlation plots: Requires repetitions > 1.")
+        if not result_path.is_file():
+            _LOGGER.warning(f"Skipping distribution plots. Results file '{result_path}' is missing.")
+            return
 
-            except Exception as e:
-                _LOGGER.error(f"Failed to load or plot result distributions from CSV: {e}")
+        try:
+            if result_path.suffix == ".db":
+                quoted_table = _quote_identifier(sanitize_filename(self.target_name))
+                with DragonSQL(result_path) as db_manager:
+                    df_results = db_manager.query_to_dataframe(f"SELECT * FROM {quoted_table}")
+            else:
+                df_results, _ = load_dataframe(result_path, empty_as_nan=False, verbose=False, allow_header_only=True)
+
+            if len(df_results) < 2:
+                _LOGGER.debug("Skipping distribution and correlation plots. At least two saved solutions are required.")
+                return
+
+            plot_value_distributions(
+                df=df_results,
+                save_dir=plot_dir,
+                treat_as_categorical=list(self.schema.categorical_feature_names)
+            )
+
+            continuous_cols = [c for c in self.schema.continuous_feature_names if c in df_results.columns]
+            if continuous_cols and self.target_name in df_results.columns:
+                plot_pairgrid_continuous_vs_target(
+                    df_continuous=df_results[continuous_cols],
+                    df_targets=df_results[[self.target_name]],
+                    save_dir=plot_dir,
+                    verbose=2
+                )
+        except Exception as e:
+            _LOGGER.error(f"Failed to load or plot result distributions from '{result_path}': {e}")
     
     def _plot_optimization_history(self, log_df: pd.DataFrame, save_dir: Path):
         """Generates convergence plots (Best/Mean/Median/Worst) over generations."""
-        fig, ax = plt.subplots(figsize=self.config.plot_size, dpi=ParetoOptimizationKeys.DPI)
+        _, ax = plt.subplots(figsize=self.config.plot_size, dpi=ParetoOptimizationKeys.DPI)
         
         # Extract the 1D data directly rather than using it as a column key
         x_data = log_df['iter'] if 'iter' in log_df.columns else log_df.index

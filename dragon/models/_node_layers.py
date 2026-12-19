@@ -157,7 +157,8 @@ class DenseODSTBlock(nn.Sequential):
         self.max_features, self.flatten_output = max_features, flatten_output
         self.input_dropout = input_dropout
 
-    def forward(self, x):
+    def forward(self, input: torch.Tensor) -> torch.Tensor:
+        x = input
         initial_features = x.shape[-1]
         for layer in self:
             layer_inp = x

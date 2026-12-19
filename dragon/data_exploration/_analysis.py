@@ -1,7 +1,6 @@
 import pandas as pd
 from typing import Optional, Union
 from pathlib import Path
-import numpy as np
 import re
 import matplotlib.pyplot as plt
 import matplotlib.colors as mcolors
@@ -230,7 +229,7 @@ def check_class_balance(
                 
                 bars = plt.barh(summary.index, summary['Positive_Percentage'], color=color, edgecolor='black', alpha=0.7)
                 
-                plt.title(f"Multi-label Binary Class Balance")
+                plt.title("Multi-label Binary Class Balance")
                 plt.xlabel("Positive Class Percentage (%)")
                 plt.xlim(0, 100)
                 plt.grid(axis='x', linestyle='--', alpha=0.5)

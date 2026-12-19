@@ -3,7 +3,8 @@ from torch import nn
 import numpy as np
 from numbers import Real
 from pathlib import Path
-from typing import Union, Any, Optional, Callable
+from typing import Union, Any, Optional
+from collections.abc import Callable
 from PIL import Image, ImageDraw
 
 from ..ML_finalize_handler import FinalizedFileHandler

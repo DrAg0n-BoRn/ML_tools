@@ -105,7 +105,7 @@ def dit_generation_metrics(
     # 4. Global Multivariate Projections (PCA)
     # ==========================================
     if real_num is not None and gen_num is not None and num_target_names is not None and len(num_target_names) > 1:
-        overall_report_lines.append(f"\n[Global Projection: PCA]")
+        overall_report_lines.append("\n[Global Projection: PCA]")
         _plot_pca_projection(real_num, gen_num, save_dir_path, format_config)
         overall_report_lines.append("- PCA 2D projection plot generated.")
 
@@ -113,7 +113,7 @@ def dit_generation_metrics(
     # 5. Global Categorical Associations (Cramer's V)
     # ==========================================
     if real_cat_list is not None and gen_cat_list is not None and cat_target_names is not None and len(cat_target_names) > 1:
-        overall_report_lines.append(f"\n[Global Categorical Associations: Cramer's V]")
+        overall_report_lines.append("\n[Global Categorical Associations: Cramer's V]")
         _plot_cramers_v_heatmap(real_cat_list, gen_cat_list, cat_target_names, save_dir_path, format_config)
         overall_report_lines.append("- Cramer's V difference heatmap generated.")
 
@@ -123,7 +123,7 @@ def dit_generation_metrics(
     has_num = real_num is not None and gen_num is not None and len(real_num) > 0
     has_cat = real_cat_list is not None and gen_cat_list is not None and len(real_cat_list) > 0
     if has_num or has_cat:
-        overall_report_lines.append(f"\n[Global Realism: Discriminator ROC]")
+        overall_report_lines.append("\n[Global Realism: Discriminator ROC]")
         auc_score = _plot_discriminator_roc(real_num, gen_num, real_cat_list, gen_cat_list, save_dir_path, format_config)
         overall_report_lines.append("- Discriminator ROC curve generated (target ideal AUC is ~0.50).")
         if auc_score is not None:
@@ -426,7 +426,7 @@ def _evaluate_numerical_correlations(
             num_target_names is not None and len(num_target_names) > 1):
         return report_lines, global_metrics
         
-    report_lines.append(f"\n[Multivariate Relationships: Numerical Features]")
+    report_lines.append("\n[Multivariate Relationships: Numerical Features]")
     
     wrapped_num_names = [wrap_text(name, width=format_config.wrap_text_width) for name in num_target_names]
     

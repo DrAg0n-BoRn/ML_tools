@@ -68,7 +68,7 @@ def _worker_plot_pairgrid(
             return {"target": target, "status": "skipped", "reason": f"insufficient_data (n={len(plot_df)})"}
 
         # Format column names
-        plot_df = plot_df.rename(columns=lambda x: wrap_text(x))
+        plot_df = plot_df.rename(columns=wrap_text)
 
         # Generate colormap safely inside the worker process
         custom_cmap = sns.light_palette(validated_color, as_cmap=True)

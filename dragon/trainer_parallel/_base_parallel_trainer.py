@@ -1,6 +1,8 @@
 import os
 from abc import ABC, abstractmethod
-from typing import Optional, Union, Any, NoReturn
+from functools import wraps
+from typing import cast, Optional, Union, Any, NoReturn, Concatenate, ParamSpec, TypeVar
+from collections.abc import Callable
 from pathlib import Path
 import torch
 import torch.distributed as dist
@@ -30,12 +32,36 @@ __all__ = [
 ]
 
 
+_Trainer = TypeVar("_Trainer", bound="_BaseParallelTrainer")
+_Params = ParamSpec("_Params")
+
+
+def _cleanup_on_init_error(
+    initialize: Callable[Concatenate[_Trainer, _Params], None]
+) -> Callable[Concatenate[_Trainer, _Params], None]:
+    """Cover the full constructor, including task setup after the base constructor."""
+    @wraps(initialize)
+    def guarded(self: _Trainer, *args: _Params.args, **kwargs: _Params.kwargs) -> None:
+        try:
+            initialize(self, *args, **kwargs)
+        except BaseException:
+            if getattr(self, "_owns_process_group", False):
+                self._cleanup_ddp(failed=True)
+            raise
+
+    return guarded
+
+
 class _BaseParallelTrainer(ABC):
     """
     Abstract base class for Distributed Data Parallel (DDP) training.
     
     Handles process group setup, DistributedSampler creation, DDP model wrapping,
     metric synchronization across GPUs, and unified callback execution.
+
+    The caller retains ownership of an existing process group. If the trainer
+    creates the group, it releases it on initialization failure or when fit()
+    exits, including early stopping and exceptions.
     """
     def __init__(self, 
                  model: nn.Module, 
@@ -68,12 +94,13 @@ class _BaseParallelTrainer(ABC):
             _LOGGER.error("CUDA is not available. DDP requires CUDA-enabled GPUs.")
             raise RuntimeError()
         
+        self._training_completed = False
         self._setup_ddp()
         
         # DDP specific attributes
-        self.local_rank = int(os.environ.get("LOCAL_RANK", 0))
-        self.global_rank = int(os.environ.get("RANK", 0))
-        self.world_size = int(os.environ.get("WORLD_SIZE", 1))
+        self.local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+        self.global_rank = int(os.environ.get("RANK", "0"))
+        self.world_size = int(os.environ.get("WORLD_SIZE", "1"))
         
         # If there is only one process, DDP is not needed
         if self.world_size < 2:
@@ -101,7 +128,8 @@ class _BaseParallelTrainer(ABC):
                     state[k] = v.to(self.device)
         
         self.training_directory_root = make_fullpath(save_dir, make=True, enforce="directory")
-        self.criterion: Optional[Union[nn.Module, dict[str, nn.Module]]] = None
+        # Let each trainer specialize the loss type after validating its configuration.
+        self.criterion = cast(Optional[Union[nn.Module, dict[str, nn.Module]]], None)
         
         self.train_dataset = train_dataset
         self.validation_dataset = validation_dataset
@@ -123,7 +151,7 @@ class _BaseParallelTrainer(ABC):
         # Dataloader workers logic
         cpu_count = os.cpu_count()
         if cpu_count is not None:
-            local_world_size = int(os.environ.get("LOCAL_WORLD_SIZE", self.world_size))
+            local_world_size = int(os.environ.get("LOCAL_WORLD_SIZE", str(self.world_size)))
             safe_max_workers = max(1, cpu_count // local_world_size)
         else:
             safe_max_workers = 2
@@ -184,15 +212,30 @@ class _BaseParallelTrainer(ABC):
 
         self._set_trainer_on_callbacks()
 
-    def _setup_ddp(self):
-        """Initializes the distributed process group."""
+    def _setup_ddp(self) -> None:
+        """Reuse the caller's default process group or create one for this trainer."""
+        self._owns_process_group = False
+        self._owned_group: Optional[dist.ProcessGroup] = None
         if not dist.is_initialized():
             dist.init_process_group(backend="nccl")
+            self._owned_group = dist.group.WORLD
+            self._owns_process_group = True
 
-    def _cleanup_ddp(self):
-        """Destroys the distributed process group."""
-        if dist.is_initialized():
-            dist.destroy_process_group()
+    def _cleanup_ddp(self, failed: bool = False) -> None:
+        """Release only the trainer's group and preserve any earlier exception."""
+        if not self._owns_process_group:
+            return
+
+        self._owns_process_group = False
+        try:
+            if dist.is_initialized() and dist.group.WORLD is self._owned_group:
+                dist.destroy_process_group()
+        except Exception:
+            _LOGGER.exception("Failed to shut down the DDP process group.")
+            if not failed:
+                raise
+        finally:
+            self._owned_group = None
 
     def is_main_process(self) -> bool:
         """Returns True if the current process is rank 0."""
@@ -502,6 +545,10 @@ class _BaseParallelTrainer(ABC):
             use_torch_compile: bool = False):
         """
         Orchestrates the DDP training loop.
+
+        A process group created by the trainer is released on success or failure.
+        If the caller initialized the group, the caller remains responsible for
+        shutting it down after all distributed work is complete.
         
         Args:
             epochs (int): Total number of epochs to train.
@@ -514,6 +561,17 @@ class _BaseParallelTrainer(ABC):
                 or requested validation has no samples globally. Empty local validation partitions
                 are allowed when other ranks have valid samples.
         """
+        self._training_completed = False
+        failed = True
+        try:
+            self._fit(epochs, batch_size, shuffle, use_torch_compile)
+            failed = False
+        finally:
+            self._cleanup_ddp(failed=failed)
+        self._training_completed = True
+
+    def _fit(self, epochs: int, batch_size: int, shuffle: bool, use_torch_compile: bool) -> None:
+        """Prepare the loaders and run the distributed training and validation steps."""
         self.epochs = epochs
         self._create_dataloaders(batch_size, shuffle)
         
@@ -525,7 +583,14 @@ class _BaseParallelTrainer(ABC):
 
         if use_torch_compile:
             self._compile_model()
+        try:
+            self._run_epochs(train_loader)
+        finally:
+            if use_torch_compile:
+                self._decompile_model()
 
+    def _run_epochs(self, train_loader: DataLoader) -> None:
+        """Run callbacks and synchronized epochs until completion or early stopping."""
         self.stop_training = False
         self._callbacks_hook('on_train_begin')
         
@@ -562,29 +627,25 @@ class _BaseParallelTrainer(ABC):
             dist.barrier()
 
         self._callbacks_hook('on_train_end')
-        
-        if use_torch_compile:
-            self._decompile_model()
-            
-        self._cleanup_ddp()
     
     def plot_training_history(self, skip_first_epoch: bool = True) -> dict[str, Any]:
         """
-        Plots the training and validation metrics history if available.
+        Plot history on rank zero after a successful fit, including early stopping.
+        A caller-managed process group may remain active while plotting.
         
         Args:
             skip_first_epoch (bool): If True, skips the first epoch in the plot to avoid skewing due to initialization effects.
             
         Returns:
-            dict[str, Any]: The training history dictionary.
+            dict[str, Any]: The training history, or an empty dictionary if this
+                rank cannot plot, the latest fit did not complete or history is empty.
         """
         # Strictly restrict plotting and warnings to the main process
         if not self.is_main_process():
             return dict()
             
-        # confirm that the DDP has ended and that the history is available
-        if dist.is_initialized():
-            _LOGGER.warning("DDP process group is still active. Ensure fit() has completed before plotting history.")
+        if not self._training_completed:
+            _LOGGER.warning("Complete fit() successfully before plotting training history.")
             return dict()
         
         if not self.history:

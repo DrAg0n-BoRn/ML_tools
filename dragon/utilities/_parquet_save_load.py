@@ -36,12 +36,23 @@ def load_parquet_dataframe(
 ) -> tuple[pd.DataFrame, str]:
     ...
 
-# Overload 2: When kind='polars'
+# Polars with use_columns supplied, including a positional kind.
 @overload
 def load_parquet_dataframe(
-    df_path: Union[str, Path], 
-    use_columns: Optional[list[str]] = None,
-    kind: Literal["polars"] = "polars",
+    df_path: Union[str, Path],
+    use_columns: Optional[list[str]],
+    kind: Literal["polars"],
+    empty_as_nan: bool = True,
+    verbose: bool = True
+) -> tuple[pl.DataFrame, str]:
+    ...
+
+# When use_columns is omitted, kind must be supplied by name.
+@overload
+def load_parquet_dataframe(
+    df_path: Union[str, Path],
+    *,
+    kind: Literal["polars"],
     empty_as_nan: bool = True,
     verbose: bool = True
 ) -> tuple[pl.DataFrame, str]:

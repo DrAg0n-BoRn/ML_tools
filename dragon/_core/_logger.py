@@ -1,5 +1,6 @@
 import logging
 import sys
+from collections.abc import MutableMapping
 from typing import Optional, Union, Any
 
 # Step 1: Conditionally import colorlog
@@ -67,9 +68,9 @@ class _ContextAdapter(logging.LoggerAdapter):
     """
     Wraps the logger to automatically prepend the context name to the message.
     """
-    def process(self, msg: Any, kwargs: dict[str, Any]) -> tuple[Any, dict[str, Any]]:
+    def process(self, msg: Any, kwargs: MutableMapping[str, Any]) -> tuple[str, MutableMapping[str, Any]]:
         # Retrieve the context name from the extra dict passed during init
-        context = self.extra.get('context_name', 'Unknown') # type: ignore
+        context = (self.extra or {}).get('context_name', 'Unknown')
         return f"[{context}] {msg}", kwargs
 
 

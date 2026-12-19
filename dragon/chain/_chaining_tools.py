@@ -89,7 +89,7 @@ def _prepare_augmentation_inputs(
 
         # Select columns per batch without copying the entire dataset for every model.
         if result.needs_reordering or result.unexpected_cols:
-            selectors.append(features.columns.get_indexer(result.ordered_cols))
+            selectors.append(features.columns.get_indexer(pd.Index(result.ordered_cols)))
         else:
             selectors.append(slice(None))
 
@@ -268,7 +268,7 @@ def augment_dataset_with_predictions_multi(
     total_samples = len(X)
     num_batches = ceil(total_samples / batch_size)
     
-    _LOGGER.info(f"Starting multi-model augmentation. Processing {total_samples} samples with {len(handlers)} models.")
+    _LOGGER.info(f"Starting multi-model augmentation. Processing {total_samples} samples in {num_batches} batches per model with {len(handlers)} models.")
 
     # --- 3. Inference Loop (Model by Model) ---
     # We iterate models, then batches. This is safer for VRAM than loading all models and iterating batches once.

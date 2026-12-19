@@ -1,3 +1,5 @@
+from typing import ClassVar
+
 
 class _EvaluationConfig:
     """Set config values for evaluation modules."""
@@ -35,4 +37,4 @@ class _OneHotOtherPlaceholder:
     """Used internally by GUI_tools."""
     OTHER_GUI = "OTHER"
     OTHER_MODEL = "one hot OTHER placeholder"
-    OTHER_DICT = {OTHER_GUI: OTHER_MODEL}
+    OTHER_DICT: ClassVar[dict[str, str]] = {OTHER_GUI: OTHER_MODEL}

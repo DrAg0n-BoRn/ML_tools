@@ -5,13 +5,15 @@ import evotorch
 from evotorch.algorithms import SNES, CEM, GeneticAlgorithm
 from evotorch.logging import PandasLogger
 from evotorch.operators import SimulatedBinaryCrossOver, GaussianMutation
-from typing import Literal, Union, Optional, Any, Callable
+from typing import Literal, Union, Optional, Any
+from collections.abc import Callable
 from pathlib import Path
 from tqdm.auto import trange
 from contextlib import nullcontext
 from functools import partial
 
 from ..SQL import DragonSQL
+from ..configuration._config_optimization import _validate_optimization_run
 from ..utilities import save_dataframe_filename
 from ..inference import DragonInferenceHandler
 
@@ -218,131 +220,93 @@ def run_optimization(
     inference_handler: Optional[DragonInferenceHandler] = None
 ) -> tuple[Optional[dict], Optional[pd.DataFrame], Path]:
     """
-    Runs the evolutionary optimization process, with support for multiple repetitions.
-    
+    Run independent searches and save each best solution in the requested format.
+
+    'csv' appends to the target CSV, 'sqlite' inserts into the target table in
+    Optimization.db, and 'both' writes both destinations. SQLite changes are
+    committed after each repetition. For CSV output, the first append validates
+    the entire existing file and later appends validate only the header.
+
+    When verbose=True, the first repetition's evolution log is also saved as
+    a separate CSV under EvolutionLogs, regardless of the result format.
+
     Returns:
-        tuple: tuple[Optional[dict], Optional[pd.DataFrame], Path]
-            - A dictionary with the best solution (if repetitions=1).
-            - A DataFrame containing the optimization logs (if verbose=True).
-            - The path to the CSV file where results are saved.
+        tuple: The best solution dictionary for one repetition or None for multiple
+            repetitions, the first evolution log DataFrame or None, and the results
+            path. The path points to Optimization.db for 'sqlite' and to the target
+            CSV for 'csv' and 'both'.
+
+    Raises:
+        ValueError: If save_format is invalid, repetitions is not a positive
+            integer, or the existing results CSV fails validation.
     """
-    # --- 1. Setup Paths and Feature Names ---
+    _validate_optimization_run(save_format, repetitions)
+
     save_path = make_fullpath(save_dir, make=True, enforce="directory")
-    
-    sanitized_target_name = sanitize_filename(target_name)
-    if not sanitized_target_name.endswith(".csv"):
-        sanitized_target_name = sanitized_target_name + ".csv"
-    
-    csv_path = save_path / sanitized_target_name
+    csv_name = sanitize_filename(target_name)
+    if not csv_name.endswith(".csv"):
+        csv_name += ".csv"
+    csv_path = save_path / csv_name
     db_path = save_path / "Optimization.db"
-    db_table_name = target_name
-    
-    # Use problem's solution_length to create default names if none provided
+    result_path = db_path if save_format == "sqlite" else csv_path
+
     if feature_names is None:
-        feat_len = problem.solution_length
-        feature_names = [f"feature_{i}" for i in range(feat_len)] # type: ignore
-    
-    # Default to the single target if no list provided
+        feature_names = [f"feature_{i}" for i in range(problem.solution_length)] # type: ignore
     if all_target_names is None:
         all_target_names = [target_name]
-    
-    log_df = None
-    
-    # --- 2. Run Optimization ---
-    # --- SINGLE RUN LOGIC ---
-    if repetitions <= 1:
-        _LOGGER.info(f"🤖 Starting optimization for {num_generations} generations...")
-        
-        result_dict, pandas_logger = _run_single_optimization_rep(
-            searcher_factory=searcher_factory,
-            num_generations=num_generations,
-            feature_names=feature_names,
-            target_name=target_name,
-            categorical_map=categorical_map,
-            discretize_start_at_zero=discretize_start_at_zero,
-            attach_logger=verbose,
-            all_target_names=all_target_names,
-            inference_handler=inference_handler
-        )
-        
-        # Single run defaults to CSV, pass mappings for reverse mapping
-        _save_result(
-            result_dict=result_dict, 
-            save_format='csv', 
-            csv_path=csv_path,
-            categorical_mappings=categorical_mappings
-        )
-        
-        if pandas_logger:
-            log_df = _handle_pandas_log(pandas_logger, save_path=save_path, target_name=target_name)
-        
-        _LOGGER.info(f"Optimization complete. Best solution saved to '{csv_path.name}'")
-        return result_dict, log_df, csv_path
 
-    # --- MULTIPLE REPETITIONS LOGIC ---
-    else:
-        _LOGGER.info(f"🏁 Starting optimal solution space analysis with {repetitions} repetitions...")
-        
-        first_run_logger = None # To store the logger from the first rep
-        db_context = DragonSQL(db_path) if save_format in ['sqlite', 'both'] else nullcontext()
-        
-        with db_context as db_manager:
-            # --- Setup Database Schema (if applicable) ---
-            if db_manager:
-                schema = {}
-                categorical_cols = set(categorical_mappings.keys()) if categorical_mappings else set()
-                
-                # Features
-                for name in feature_names:
-                    schema[name] = "TEXT" if name in categorical_cols else "REAL"
-                    
-                # Targets
-                for t_name in all_target_names:
-                    schema[t_name] = "REAL"
-                
-                db_manager.create_table(db_table_name, schema)
-            
-            # --- Repetitions Loop ---
-            print("")
-            for i in trange(repetitions, desc="Repetitions"):
-                
-                # Only attach a logger for the first repetition if verbose
-                attach_logger = verbose and (i == 0)
-                
-                result_dict, pandas_logger = _run_single_optimization_rep(
-                    searcher_factory=searcher_factory,
-                    num_generations=num_generations,
-                    feature_names=feature_names,
-                    target_name=target_name,
-                    categorical_map=categorical_map,
-                    discretize_start_at_zero=discretize_start_at_zero,
-                    attach_logger=attach_logger,
-                    all_target_names=all_target_names,
-                    inference_handler=inference_handler
-                )
-                
-                if pandas_logger:
-                    first_run_logger = pandas_logger
-                
-                # Save each result incrementally
-                _save_result(
-                    result_dict=result_dict, 
-                    save_format=save_format, 
-                    csv_path=csv_path, 
-                    db_manager=db_manager, 
-                    db_table_name=db_table_name, 
-                    categorical_mappings=categorical_mappings
-                )
-                
-                # Commit safely after every repetition to prevent data loss on crash
-                if db_manager:
-                    db_manager.commit()
-                
-        if first_run_logger:
-            log_df = _handle_pandas_log(first_run_logger, save_path=save_path, target_name=target_name)      
-        
-        _LOGGER.info(f"Optimal solution space complete. Results saved to '{save_path}'")
-        return None, log_df, csv_path
+    best_result = None
+    first_run_logger = None
+    db_context = DragonSQL(db_path) if save_format in ("sqlite", "both") else nullcontext()
+    with db_context as db_manager:
+        if db_manager is not None:
+            categorical_cols = categorical_mappings or {}
+            schema = {name: "TEXT" if name in categorical_cols else "REAL" for name in feature_names}
+            schema.update({name: "REAL" for name in all_target_names})
+            db_manager.create_table(target_name, schema)
+
+        if repetitions == 1:
+            _LOGGER.info(f"🤖 Starting optimization for {num_generations} generations...")
+            runs = range(1)
+        else:
+            _LOGGER.info(f"🏁 Starting optimal solution space analysis with {repetitions} repetitions...")
+            runs = trange(repetitions, desc="Repetitions")
+
+        for i in runs:
+            result_dict, pandas_logger = _run_single_optimization_rep(
+                searcher_factory=searcher_factory,
+                num_generations=num_generations,
+                feature_names=feature_names,
+                target_name=target_name,
+                categorical_map=categorical_map,
+                discretize_start_at_zero=discretize_start_at_zero,
+                attach_logger=verbose and i == 0,
+                all_target_names=all_target_names,
+                inference_handler=inference_handler
+            )
+            if i == 0:
+                first_run_logger = pandas_logger
+            if repetitions == 1:
+                best_result = result_dict
+
+            _save_result(
+                result_dict=result_dict,
+                save_format=save_format,
+                csv_path=csv_path,
+                db_manager=db_manager,
+                db_table_name=target_name,
+                categorical_mappings=categorical_mappings,
+                validate_header_only=i > 0
+            )
+            if db_manager is not None:
+                db_manager.commit()
+
+    log_df = None
+    if first_run_logger is not None:
+        log_df = _handle_pandas_log(first_run_logger, save_path=save_path, target_name=target_name)
+
+    _LOGGER.info(f"Optimization complete. Results saved to '{save_path}' with save_format='{save_format}'.")
+    return best_result, log_df, result_path
 
 
 def _handle_pandas_log(logger: PandasLogger, save_path: Path, target_name: str) -> pd.DataFrame:
@@ -436,13 +400,16 @@ def _save_result(
         csv_path: Path,
         db_manager: Optional[DragonSQL] = None,
         db_table_name: Optional[str] = None,
-        categorical_mappings: Optional[dict[str, dict[str, int]]] = None
+        categorical_mappings: Optional[dict[str, dict[str, int]]] = None,
+        validate_header_only: bool = False
     ):
     """
     Private helper to handle saving a single result to CSV, SQLite, or both.
     
     If `categorical_mappings` is provided, it will reverse-map integer values
     to their string representations before saving.
+    Set validate_header_only=True only after the first successful CSV write
+    in this run. This flag has no effect on SQLite output.
     """
     # --- Reverse Mapping Logic ---
     # Create a copy to hold the values to be saved
@@ -464,14 +431,14 @@ def _save_result(
                 # Update the dictionary that will be saved
                 save_dict[feature_name] = string_value
     
-    # Save to CSV
+    # Keep the insert pending until any requested CSV append also succeeds.
+    if save_format in ('sqlite', 'both'):
+        if db_manager is None or not db_table_name:
+            message = "SQLite output requires an open database and a table name."
+            _LOGGER.error(message)
+            raise ValueError(message)
+        db_manager.insert_row(db_table_name, save_dict)
+
     if save_format in ['csv', 'both']:
         df_row = pd.DataFrame([save_dict])
-        _append_results(df_row, csv_path)
-
-    # Save to SQLite
-    if save_format in ['sqlite', 'both']:
-        if db_manager and db_table_name:
-            db_manager.insert_row(db_table_name, save_dict)
-        else:
-            _LOGGER.warning("SQLite saving requested but db_manager or table_name not provided.")
+        _append_results(df_row, csv_path, validate_header_only=validate_header_only)

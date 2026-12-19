@@ -218,11 +218,11 @@ class _CoreInferenceHandler(ABC):
         return torch.device(device_lower)
 
     @abstractmethod
-    def predict_batch(self, inputs: Union[np.ndarray, torch.Tensor, list[torch.Tensor]]) -> dict[str, Any]:
-        """Core batch prediction method. Must be implemented by subclasses."""
+    def predict_batch(self, inputs: torch.Tensor, /) -> dict[str, Any]:
+        """All handlers accept a batch tensor. Subclasses may accept additional input formats."""
         pass
 
     @abstractmethod
-    def predict(self, single_input: Union[np.ndarray, torch.Tensor]) -> dict[str, Any]:
-        """Core single-sample prediction method. Must be implemented by subclasses."""
+    def predict(self, single_input: torch.Tensor, /) -> dict[str, Any]:
+        """All handlers accept a single tensor. Subclasses may accept additional input formats."""
         pass

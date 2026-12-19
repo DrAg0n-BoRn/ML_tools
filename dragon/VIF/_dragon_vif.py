@@ -47,23 +47,15 @@ class DragonVIF:
             dataset_name (str | None): A custom name for the dataset. Defaults to the loaded filename or 'Unnamed_Dataset'.
 
         Raises:
-            ValueError: If the original CSV header contains duplicate names.
+            ValueError: If the CSV has blank or duplicate column names, malformed
+                records or no data rows.
         """
         self.schema = schema
         self.dataset_name = dataset_name or "Unnamed_Dataset"
         self.vif_results: Optional[pd.DataFrame] = None
         
         if isinstance(df_or_path, (str, Path)):
-            path = make_fullpath(df_or_path, enforce="file")
-            # Read the header as data before pandas can rename duplicate columns.
-            header = pd.read_csv(path, header=None, nrows=1, dtype=str, na_filter=False).iloc[0]
-            duplicates = header[header.duplicated()].unique().tolist()
-            if duplicates:
-                message = f"Duplicate column names in CSV header '{path.name}': {duplicates}"
-                _LOGGER.error(message)
-                raise ValueError(message)
-
-            self.df, loaded_name = load_dataframe(path, kind="pandas", verbose=False)
+            self.df, loaded_name = load_dataframe(df_or_path, kind="pandas", verbose=False)
             if dataset_name is None:
                 self.dataset_name = loaded_name
         else:
@@ -81,6 +73,8 @@ class DragonVIF:
 
         Only schema features selected by the filters below must be present.
         Selected columns are processed in schema order. Other columns are ignored.
+        Each dummy column is grouped by its source feature, even when another
+        feature has the same name as a generated dummy column.
         Results are stored in `self.vif_results` for plotting or dropping features.
 
         Args:
@@ -139,16 +133,25 @@ class DragonVIF:
         cat_cols = [c for c in self.schema.categorical_feature_names if c in available_cols]
         cont_cols = [c for c in self.schema.continuous_feature_names if c in available_cols]
         
-        if cat_cols:
-            X_design = pd.get_dummies(X, columns=cat_cols, drop_first=True, dtype=float)
-        else:
-            X_design = X.astype(float)
-            
-        variances = X_design.var()
-        constant_cols = variances[variances == 0].index
-        if len(constant_cols) > 0:
-            _LOGGER.warning(f"Dropping constant columns from VIF calculation: {list(constant_cols)}")
-            X_design = X_design.drop(columns=constant_cols)
+        # Track the source of each column independently of its generated label.
+        sources = [name for name in available_cols if name not in cat_cols]
+        blocks = [X[sources].astype(float)]
+        for feature in cat_cols:
+            dummies = pd.get_dummies(X[feature], drop_first=True, dtype=float)
+            blocks.append(dummies)
+            sources.extend([feature] * dummies.shape[1])
+
+        X_design = pd.concat(blocks, axis=1, ignore_index=True)
+        constant = X_design.var() == 0
+        if constant.any():
+            dropped = [name for name, drop in zip(sources, constant) if drop]
+            sources = [name for name, drop in zip(sources, constant) if not drop]
+            _LOGGER.warning(f"Dropping constant columns from VIF calculation: {dropped}")
+            X_design = X_design.loc[:, ~constant]
+
+        positions: dict[str, list[int]] = {name: [] for name in available_cols}
+        for idx, source in enumerate(sources):
+            positions[source].append(idx)
         
         # Standardize the design matrix to have mean 0 and variance 1
         X_std = (X_design - X_design.mean()) / X_design.std(ddof=1)
@@ -171,32 +174,23 @@ class DragonVIF:
         else:
             C = R
 
-        design_cols = X_design.columns.tolist()
         results = []
         
         for feature in available_cols:
+            idx_list = positions[feature]
             if feature in cont_cols or feature in embeddings:
                 feature_type = "Embedding" if feature in embeddings else "Continuous"
                 vif = np.inf
-                if feature not in constant_cols:
-                    idx = design_cols.index(feature)
+                if idx_list:
+                    idx = idx_list[0]
                     if idx not in dependent:
                         vif = max(1.0, C[idx, idx])
                 results.append({"feature": feature, "VIF": vif, "type": feature_type})
 
             elif feature in cat_cols:
-                dummy_cols = [c for c in design_cols if str(c).startswith(f"{feature}_")]
-                
-                # Prevent substring collisions from overlapping categorical feature names
-                other_cats = [other for other in cat_cols if other.startswith(f"{feature}_") and other != feature]
-                for other in other_cats:
-                    dummy_cols = [c for c in dummy_cols if not str(c).startswith(f"{other}_")]
-                
-                if not dummy_cols:
-                     results.append({"feature": feature, "VIF": 1.0, "type": "Categorical"})
-                     continue
-                     
-                idx_list = [design_cols.index(c) for c in dummy_cols]
+                if not idx_list:
+                    results.append({"feature": feature, "VIF": 1.0, "type": "Categorical"})
+                    continue
                 
                 if dependent.intersection(idx_list):
                     results.append({"feature": feature, "VIF": np.inf, "type": "Categorical"})
@@ -258,9 +252,12 @@ class DragonVIF:
             return
 
         def vif_color(v: float) -> str:
-            if v >= 10: return "red"
-            elif v >= 5: return "gold"
-            else: return "green"
+            if v >= 10:
+                return "red"
+            elif v >= 5:
+                return "gold"
+            else:
+                return "green"
 
         plot_data["color"] = plot_data["VIF"].apply(vif_color)
 

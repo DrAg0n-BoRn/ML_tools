@@ -1,4 +1,4 @@
-from typing import Literal, Union, Optional, Any, NoReturn
+from typing import cast, Literal, Union, Optional, Any, NoReturn
 from pathlib import Path
 from torch.utils.data import DataLoader, Dataset
 import torch
@@ -54,7 +54,8 @@ class _BaseDragonTrainer(ABC):
         self.device = self._validate_device(device)
         self.dataloader_workers = dataloader_workers
         self.training_directory_root = make_fullpath(save_dir, make=True, enforce="directory")
-        self.criterion: Optional[Union[nn.Module, dict[str, nn.Module]]] = None
+        # Let each trainer specialize the loss type after validating its configuration.
+        self.criterion = cast(Optional[Union[nn.Module, dict[str, nn.Module]]], None)
         
         # move model to device
         self.model.to(self.device)
@@ -334,11 +335,11 @@ class _BaseDragonTrainer(ABC):
                     scheduler_name = self.scheduler.__class__.__name__
                     if verbose >= 3:
                         _LOGGER.info(f"Restored LR scheduler state for: {scheduler_name}")
-                except Exception as e:
+                except Exception:
                     # Loading failed, likely a mismatch
                     scheduler_name = self.scheduler.__class__.__name__
                     _LOGGER.error(f"Failed to load scheduler state for '{scheduler_name}'. A different scheduler type might have been used.")
-                    raise e
+                    raise
 
             elif scheduler_object_exists and not scheduler_state_exists:
                 # Case 2: Scheduler provided, but no state in checkpoint.

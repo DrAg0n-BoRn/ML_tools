@@ -9,7 +9,7 @@ from ..schema._schema_validation import _resolve_schema_columns
 from .._core import get_logger
 from ..keys._keys import MLTaskKeys
 
-from ._base_datasetmaster import _BaseDatasetMaker, _PytorchDataset
+from ._base_datasetmaster import _BaseTabularDataset, _PytorchDataset
 
 
 _LOGGER = get_logger("DragonDataset")
@@ -22,7 +22,7 @@ __all__ = [
 
 
 # Single target dataset
-class DragonDataset(_BaseDatasetMaker):
+class DragonDataset(_BaseTabularDataset):
     """
     Prepares numerical features in schema order and infers a single target.
 
@@ -86,7 +86,7 @@ class DragonDataset(_BaseDatasetMaker):
             _LOGGER.error(f"The sum of validation_size ({validation_size}) and test_size ({test_size}) must be less than 1.0.")
             raise ValueError()
         elif validation_size < 0.0 or test_size < 0.0:
-            _LOGGER.error(f"Split sizes cannot be negative.")
+            _LOGGER.error("Split sizes cannot be negative.")
             raise ValueError()
         
         self.validation_split = validation_size
@@ -197,11 +197,11 @@ class DragonDataset(_BaseDatasetMaker):
 
     def set_class_map(self, class_map: dict[str, int], force_overwrite: bool=False) -> None:
         if self.kind not in [MLTaskKeys.BINARY_CLASSIFICATION, MLTaskKeys.MULTICLASS_CLASSIFICATION]:
-            _LOGGER.warning(f"Class Map is for classifications tasks only.")
+            _LOGGER.warning("Class Map is for classifications tasks only.")
             return
         
         if self.class_map:
-            warning_message = f"Class map was previously set."
+            warning_message = "Class map was previously set."
             if not force_overwrite:
                 warning_message += " Use `force_overwrite=True` to set new values."
                 _LOGGER.warning(warning_message)
@@ -220,16 +220,19 @@ class DragonDataset(_BaseDatasetMaker):
         else:
             self.classes = class_list
         
-        if self._train_ds: self._train_ds._classes, self._train_ds._class_map = class_list, class_map # type: ignore
-        if self._val_ds: self._val_ds._classes, self._val_ds._class_map = class_list, class_map # type: ignore
-        if self._test_ds: self._test_ds._classes, self._test_ds._class_map = class_list, class_map # type: ignore
+        if self._train_ds:
+            self._train_ds._classes, self._train_ds._class_map = class_list, class_map
+        if self._val_ds:
+            self._val_ds._classes, self._val_ds._class_map = class_list, class_map
+        if self._test_ds:
+            self._test_ds._classes, self._test_ds._class_map = class_list, class_map
             
         _LOGGER.info(f"Class map set for dataset '{self.id}' and its subsets:\n{class_map}")
     
     @property
     def number_of_classes(self) -> int:
         if self.kind not in [MLTaskKeys.BINARY_CLASSIFICATION, MLTaskKeys.MULTICLASS_CLASSIFICATION]:
-            _LOGGER.warning(f"Number of classes is only applicable for classification tasks.")
+            _LOGGER.warning("Number of classes is only applicable for classification tasks.")
             return 0
         return len(self.class_map)
 
@@ -241,14 +244,17 @@ class DragonDataset(_BaseDatasetMaker):
         s += f"  Feature Scaler: {'Fitted' if self.feature_scaler else 'None'}\n"
         s += f"  Target Scaler: {'Fitted' if self.target_scaler else 'None'}\n"
         
-        if self._train_ds: s += f"  Train Samples: {len(self._train_ds)}\n" # type: ignore
-        if self._val_ds: s += f"  Validation Samples: {len(self._val_ds)}\n" # type: ignore
-        if self._test_ds: s += f"  Test Samples: {len(self._test_ds)}\n" # type: ignore
+        if self._train_ds:
+            s += f"  Train Samples: {len(self._train_ds)}\n"
+        if self._val_ds:
+            s += f"  Validation Samples: {len(self._val_ds)}\n"
+        if self._test_ds:
+            s += f"  Test Samples: {len(self._test_ds)}\n"
         return s
 
 
 # --- Multi-Target Class ---
-class DragonDatasetMulti(_BaseDatasetMaker):
+class DragonDatasetMulti(_BaseTabularDataset):
     """
     Prepares numerical data for multitarget regression or multilabel classification.
 
@@ -310,7 +316,7 @@ class DragonDatasetMulti(_BaseDatasetMaker):
             _LOGGER.error(f"The sum of validation_size ({validation_size}) and test_size ({test_size}) must be less than 1.0.")
             raise ValueError()
         elif validation_size < 0.0 or test_size < 0.0:
-            _LOGGER.error(f"Split sizes cannot be negative.")
+            _LOGGER.error("Split sizes cannot be negative.")
             raise ValueError()
 
         if kind not in [MLTaskKeys.MULTITARGET_REGRESSION, MLTaskKeys.MULTILABEL_BINARY_CLASSIFICATION]:
@@ -409,8 +415,11 @@ class DragonDatasetMulti(_BaseDatasetMaker):
         s += f"  Feature Scaler: {'Fitted' if self.feature_scaler else 'None'}\n"
         s += f"  Target Scaler: {'Fitted' if self.target_scaler else 'None'}\n"
         
-        if self._train_ds: s += f"  Train Samples: {len(self._train_ds)}\n" # type: ignore
-        if self._val_ds: s += f"  Validation Samples: {len(self._val_ds)}\n" # type: ignore
-        if self._test_ds: s += f"  Test Samples: {len(self._test_ds)}\n" # type: ignore
+        if self._train_ds:
+            s += f"  Train Samples: {len(self._train_ds)}\n"
+        if self._val_ds:
+            s += f"  Validation Samples: {len(self._val_ds)}\n"
+        if self._test_ds:
+            s += f"  Test Samples: {len(self._test_ds)}\n"
         return s
 

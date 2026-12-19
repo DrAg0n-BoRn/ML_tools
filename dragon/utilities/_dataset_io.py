@@ -1,6 +1,7 @@
 import pandas as pd
 from pathlib import Path
-from typing import Union, Iterator
+from typing import Union
+from collections.abc import Iterator
 
 from .._dataset_preparation import _iter_target_subsets
 
@@ -38,6 +39,9 @@ def distribute_dataset_by_target(
 
     Yields:
         The target name and a DataFrame with the features followed by that target.
+
+    Raises:
+        ValueError: If any feature or target column name is duplicated.
     """
     if isinstance(df_or_path, (str, Path)):
         df, _ = load_dataframe(df_or_path)
@@ -55,13 +59,13 @@ def _plan_dataset_outputs(
     target_columns: list[str],
     safe_mode: bool
 ) -> list[tuple[Path, dict[str, str]]]:
-    """Check all output names for collisions before writing the first CSV file."""
+    """Skip files with invalid headers and check output names for collisions before writing."""
     all_dir_paths: list[Path] = []
     for directory in list_of_dirs:
         dir_path = make_fullpath(directory)
         if not dir_path.is_dir():
             _LOGGER.error(f"'{directory}' is not a directory.")
-            raise IOError()
+            raise OSError()
         all_dir_paths.append(dir_path)
 
     jobs: list[tuple[Path, dict[str, str]]] = []
@@ -102,6 +106,7 @@ def train_dataset_orchestrator(list_of_dirs: list[Union[str, Path]],
     Saves single-target CSV datasets from multiple source directories.
 
     Each file follows the row selection rules of distribute_dataset_by_target().
+    Files with invalid headers, including blank or duplicate column names, are logged and skipped.
     Missing target columns and subsets with no observed target values are skipped.
     Duplicate output names raise ValueError before any files are written.
 

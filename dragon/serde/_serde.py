@@ -1,6 +1,6 @@
 import joblib
 from joblib.externals.loky.process_executor import TerminatedWorkerError
-from typing import Any, Union, TypeVar, get_origin, Type, Optional
+from typing import Any, Union, TypeVar, get_origin, Optional
 from pathlib import Path
 
 from ..path_manager import make_fullpath, sanitize_filename
@@ -40,10 +40,10 @@ def serialize_object_filename(obj: Any, save_dir: Union[str,Path], filename: str
     
     try:
         full_path = Path(save_dir) / sanitize_filename(filename)
-    except (IOError, OSError, TypeError) as e:
+    except (OSError, TypeError) as e:
         _LOGGER.error(f"Failed to construct save path from dir='{save_dir}' and filename='{filename}'. Error: {e}")
         if raise_on_error:
-            raise e
+            raise
         return None
     
     # call serialize_object with the fully constructed path.
@@ -81,10 +81,10 @@ def _write_joblib(obj: Any, file_path: Path, *, verbose: bool, raise_on_error: b
         with atomic_output(file_path, overwrite=True, suffix=".joblib") as temporary:
             joblib.dump(obj, temporary)
 
-    except (IOError, OSError, TypeError, TerminatedWorkerError) as e:
+    except (OSError, TypeError, TerminatedWorkerError) as e:
         _LOGGER.error(f"Failed to serialize object of type '{type(obj)}' to '{file_path}'. Error: {e}")
         if raise_on_error:
-            raise e
+            raise
         return None
     else:
         if verbose:
@@ -101,7 +101,7 @@ T = TypeVar('T')
 
 def deserialize_object(
     filepath: Union[str, Path],
-    expected_type: Optional[Type[T]] = None,
+    expected_type: Optional[type[T]] = None,
     verbose: bool = True,
     ) -> T:
     """
@@ -109,7 +109,7 @@ def deserialize_object(
 
     Parameters:
         filepath (str | Path): Full path to the serialized .joblib file.
-        expected_type (Type[T] | None): The expected type of the object.
+        expected_type (type[T] | None): The expected type of the object.
             If provided, the function raises a TypeError if the loaded object
             is not an instance of this type. It correctly handles generics
             like `list[str]` by checking the base type (e.g., `list`).
@@ -123,9 +123,9 @@ def deserialize_object(
     
     try:
         obj = joblib.load(true_filepath)
-    except (IOError, OSError, EOFError, TypeError, ValueError) as e:
+    except (OSError, EOFError, TypeError, ValueError):
         _LOGGER.error(f"Failed to deserialize object from '{true_filepath}'.")
-        raise e
+        raise
     else:
         # --- Type Validation Step ---
         if expected_type:

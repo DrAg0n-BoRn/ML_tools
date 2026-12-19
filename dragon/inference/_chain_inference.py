@@ -2,7 +2,9 @@ import torch
 import numpy as np
 from typing import Union, Any
 
-from ..keys._keys import MLTaskKeys, PyTorchInferenceKeys
+from ..schema._schema_validation import _resolve_schema_columns
+
+from ..keys._keys import ChainKeys, MLTaskKeys, PyTorchInferenceKeys
 from .._core import get_logger
 
 from ._dragon_inference import DragonInferenceHandler
@@ -21,9 +23,15 @@ class DragonChainInference:
     """
     Orchestrates a sequential chain of DragonInferenceHandlers.
     
-    Each handler's predictions are appended to the features passed to the
-    next handler. Target IDs must be unique within each handler and across
-    the entire chain because each ID identifies one prediction in the result.
+    Supply inputs in the first handler's training order. Each prediction becomes
+    a feature named `pred_<target_id>` for later handlers. Each handler receives
+    its saved features in training order, including any earlier predictions it
+    uses. Handlers without saved names receive all available columns in order.
+    If the first handler has no saved names, the entire chain uses positional inputs.
+
+    Target IDs must be unique across the chain. The chain copies the handler
+    list and records each handler's target IDs and feature order. Rebuild it
+    after changing a handler's target IDs or input layout.
     """
     def __init__(self, handlers: list[DragonInferenceHandler]):
         """
@@ -31,25 +39,25 @@ class DragonChainInference:
             handlers (list[DragonInferenceHandler]): Inference handlers in execution order.
 
         Raises:
-            ValueError: If the chain is empty or a target ID repeats within or across handlers.
+            ValueError: If the chain is empty, a target ID repeats within or across
+                handlers, or a required feature is missing, invalid or ambiguous.
             AttributeError: If a handler's `target_ids` is None.
         """
         if not handlers:
             _LOGGER.error("Initialization failed: handlers list is empty.")
             raise ValueError()
         
-        self.handlers = handlers
-        self._validate_chain()
-        
-        # process target ids internally
-        all_ids = []
-        for h in self.handlers:
-            if h.target_ids:
-                all_ids.extend(h.target_ids)
-        self._all_target_ids = all_ids
+        self.handlers = list(handlers)
+        self._target_ids_by_handler = self._validate_chain()
+        self._feature_names: list[list[str] | None] = []
+        for handler in self.handlers:
+            names = getattr(handler, "feature_names", None)
+            self._feature_names.append(list(names) if names is not None else None)
+        self._feature_indices = self._resolve_feature_indices()
 
-    def _validate_chain(self) -> None:
-        """Require each handler to set target IDs and reject repeated IDs anywhere in the chain."""
+    def _validate_chain(self) -> list[list[str]]:
+        """Validate uniqueness across the chain and copy each handler's target IDs in order."""
+        target_ids: list[list[str]] = []
         seen_targets: set[str] = set()
         for i, h in enumerate(self.handlers):
             if h.target_ids is None:
@@ -63,47 +71,110 @@ class DragonChainInference:
                     _LOGGER.error(message)
                     raise ValueError(message)
                 seen_targets.add(tid)
+            target_ids.append(list(h.target_ids))
+
+        return target_ids
+
+    def _resolve_feature_indices(self) -> list[list[int] | None]:
+        """Resolve each handler's input columns once. None keeps the full input in order."""
+        selectors: list[list[int] | None] = [None] * len(self.handlers)
+        first_names = self._feature_names[0]
+        if first_names is None:
+            return selectors
+
+        available = first_names.copy()
+        for i, required in enumerate(self._feature_names):
+            if required is not None:
+                result = _resolve_schema_columns(available, required, order="any")
+                if not result.ordered_cols:
+                    message = f"Handler at index {i} must declare at least one feature with a nonempty string name."
+                    _LOGGER.error(message)
+                    raise ValueError(message)
+
+                if result.duplicate_cols:
+                    message = f"Duplicate feature names for handler at index {i}: {result.duplicate_cols}"
+                    _LOGGER.error(message)
+                    raise ValueError(message)
+
+                if result.missing_cols:
+                    message = f"Missing required features for handler at index {i}: {result.missing_cols}"
+                    _LOGGER.error(message)
+                    raise ValueError(message)
+
+                if result.needs_reordering or result.unexpected_cols:
+                    positions = {name: idx for idx, name in enumerate(available)}
+                    selectors[i] = [positions[name] for name in result.ordered_cols]
+
+            available.extend(f"{ChainKeys.CHAIN_PREDICTION_PREFIX}{tid}" for tid in self._target_ids_by_handler[i])
+
+        return selectors
+
+    def _validate_handler_layout(self) -> None:
+        """Check every handler before using the saved input positions and output names."""
+        if len(self.handlers) != len(self._target_ids_by_handler):
+            message = "The number of handlers changed. Rebuild the chain before predicting."
+            _LOGGER.error(message)
+            raise ValueError(message)
+
+        for i, handler in enumerate(self.handlers):
+            if handler.target_ids != self._target_ids_by_handler[i]:
+                message = f"Target IDs changed for handler at index {i}. Rebuild the chain before predicting."
+                _LOGGER.error(message)
+                raise ValueError(message)
+
+            if getattr(handler, "feature_names", None) != self._feature_names[i]:
+                message = f"Feature names changed for handler at index {i}. Rebuild the chain before predicting."
+                _LOGGER.error(message)
+                raise ValueError(message)
 
     @property
     def target_ids(self) -> list[str]:
-        """Returns the unique target IDs in chain order."""
-        return self._all_target_ids
+        """Returns a fresh list of the validated target IDs in chain order."""
+        return [tid for ids in self._target_ids_by_handler for tid in ids]
 
     def predict_batch(self, features: Union[np.ndarray, torch.Tensor]) -> dict[str, torch.Tensor]:
         """
         Runs the inference chain on a batch of features.
 
-        Each handler must return one prediction or label column per target ID,
-        in the declared order. The chain checks this before storing the results
-        or passing them to the next handler.
+        Before running the first model, the chain verifies that each handler
+        still has its original target IDs and feature order. Each handler must
+        return one prediction or label column per target ID in the declared order.
 
         Args:
-            features (np.ndarray | torch.Tensor): A batch of samples (2D) or a single sample (1D).
+            features (np.ndarray | torch.Tensor): A batch of samples (2D) or a single
+                sample (1D) in the first handler's training order.
 
         Returns:
             dict[str, torch.Tensor]: One prediction tensor per target ID in chain order.
 
         Raises:
-            ValueError: If a handler's output does not contain one column per target ID.
+            ValueError: If a handler's target IDs or feature order changed, the
+                input shape is incompatible with the first handler, or a handler's
+                output does not contain one column per target ID.
         """
-        # We perform operations on CPU or let the handlers manage device transfer internally.
-        # To maintain the "growing tensor", we keep current_features as the object to pass.
-        # Note: DragonInferenceHandler accepts numpy or torch, so we can pass the output 
-        # of one (torch) directly to the next.
-        
-        # Ensure input is 2D
-        if isinstance(features, np.ndarray) and features.ndim == 1:
+        self._validate_handler_layout()
+        if features.ndim == 1:
             features = features.reshape(1, -1)
-        elif isinstance(features, torch.Tensor) and features.ndim == 1:
-            features = features.unsqueeze(0)
+
+        if features.ndim != 2:
+            message = f"Expected a 1D sample or a 2D batch. Got shape {tuple(features.shape)}."
+            _LOGGER.error(message)
+            raise ValueError(message)
+
+        first_names = self._feature_names[0]
+        if first_names is not None and features.shape[1] != len(first_names):
+            message = f"The first handler expects {len(first_names)} features. Received {features.shape[1]}."
+            _LOGGER.error(message)
+            raise ValueError(message)
 
         current_features = features
         results: dict[str, torch.Tensor] = {}
 
         for i, handler in enumerate(self.handlers):
-            # 1. Predict
-            # We assume handler handles device movement internally via _preprocess_input
-            output_dict = handler.predict_batch(current_features)
+            # 1. Select this handler's inputs and keep all columns available for later handlers.
+            indices = self._feature_indices[i]
+            handler_features = current_features if indices is None else current_features[:, indices]
+            output_dict = handler.predict_batch(handler_features)
             
             # 2. Extract the "primary" result for chaining
             # Classification -> Labels, Regression -> Predictions
@@ -118,7 +189,7 @@ class DragonChainInference:
             else:
                 step_output_reshaped = step_output
 
-            target_ids = handler.target_ids or []
+            target_ids = self._target_ids_by_handler[i]
             if step_output_reshaped.ndim != 2 or step_output_reshaped.shape[1] != len(target_ids):
                 message = (f"Handler at index {i} returned output shape {tuple(step_output_reshaped.shape)} "
                            f"for {len(target_ids)} target IDs. Expected one output column per target ID.")

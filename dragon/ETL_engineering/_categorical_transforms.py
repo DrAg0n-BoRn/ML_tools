@@ -33,9 +33,9 @@ class BinaryTransformer:
         Must supply a list of keywords for either the 'true' case (1) or the 'false' case (0), but not both.
 
         Args:
-            true_keywords (List[str] | None):
+            true_keywords (list[str] | None):
                 If a string contains any of these keywords, the output is 1, otherwise 0.
-            false_keywords (List[str] | None):
+            false_keywords (list[str] | None):
                 If a string contains any of these keywords, the output is 0, otherwise 1.
             case_insensitive (bool):
                 If True, matching ignores case.
@@ -52,11 +52,12 @@ class BinaryTransformer:
             raise ValueError()
 
         # --- Configuration ---
-        self.keywords: List[str] = true_keywords if true_keywords is not None else false_keywords # type: ignore
-        if not self.keywords:
+        keywords = true_keywords if true_keywords is not None else false_keywords
+        if not keywords:
             _LOGGER.error("Keyword list cannot be empty.")
             raise ValueError()
 
+        self.keywords: list[str] = keywords
         self.mode: str = "true_mode" if true_keywords is not None else "false_mode"
         self.use_regex = use_regex
 

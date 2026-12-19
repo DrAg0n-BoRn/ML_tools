@@ -4,7 +4,7 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
-## [Unreleased]
+## [29.2.0] 2026-12-19
 
 ### Changed
 
@@ -20,7 +20,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 - utilities
     - `load_dataframe_with_schema()`, `save_dataframe_with_schema()`, `load_parquet_with_schema()` and `save_parquet_with_schema()` now require features first in schema order by default (`order="strict"`). Use `order="first"` for the previous first-N ordering rule or `order="any"` for features anywhere in the input.
     - These four functions now drop every column outside the schema unless explicitly listed in `extra_cols`. Pass `extra_cols=["Y"]` on both save and load to retain a target named `Y`. Declared columns are required and follow the features in the requested order. Both loaders now accept `verbose`, defaulting to `3`.
-    - Schema-aware CSV and Parquet operations reject duplicate column names. `load_dataframe_with_schema()` checks the original CSV header before pandas can rename duplicates.
+    - Schema-aware CSV and Parquet operations reject duplicate column names. `load_dataframe()` now checks the entire UTF-8 CSV before pandas or Polars selects any columns. Blank or duplicate column names, invalid quoting and inconsistent field counts raise `ValueError`. Column selection reuses the validated header.
+    - `load_dataframe()` still requires data rows by default. Translation mappings and optimizer plots use `allow_header_only=True` to accept empty templates and skip plots when there are no results.
     - Separated per-target dataset preparation from CSV processing and DataFrame merges. Keep importing `distribute_dataset_by_target()`, `train_dataset_orchestrator()` and `train_dataset_yielder()` from `dragon.utilities`. The private `dragon.utilities._utility_tools` module now contains only the merge functions.
     - Documented how the dataset helpers handle missing values. `distribute_dataset_by_target()` drops rows missing the current target, `train_dataset_orchestrator()` skips empty subsets, and `train_dataset_yielder()` retains every row.
 
@@ -67,18 +68,30 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- SQL, optimization
+    - `DragonSQL` now quotes table, column and index names consistently when creating tables, inserting rows, reading schemas and creating indexes. Tables such as `order`, `yield-strength` and `2026_runs` and columns such as `a"b` work without manual quoting. Existing table-name normalization is unchanged.
+    - `DragonOptimizer` uses the same quoting rules when reading saved SQLite results for plots. Existing databases require no migration.
+
 - path_manager, utilities, serde
     - `safe_move()` rejects identical paths and overlapping directory trees. When overwriting, it stages the replacement before removing the previous copy.
     - `find_duplicate_files()` compares file contents by hash and keeps separate duplicate groups even when filenames match. `make_fullpath()` respects `enforce` when creating dotted directories and files without extensions.
     - CSV, Parquet, and joblib writers now publish completed files atomically, preserving the previous file if writing fails.
 
 - utilities
+    - CSV readers now preserve blank records after the header in single-column files, including missing values written by Polars. In multicolumn files, a blank record raises `ValueError` with the line number. Use explicit empty fields such as `,` for a two-column row. Leading blank lines and line breaks inside quoted fields remain valid.
+    - CSV validation now rejects NUL bytes in column names and values before a reader can silently truncate them. Header-only checks still stop after the header.
+    - With `all_strings=True` and `empty_as_nan=False`, `load_dataframe()` and `load_dataframe_with_schema()` now preserve empty strings and literal text such as `NA`, `NULL` and `001` in pandas.
+    - `save_dataframe_filename()` and its wrappers validate the temporary CSV before replacing the destination. If validation fails, the previous file stays intact. This adds one sequential read per save.
+    - `distribute_dataset_by_target()` and `train_dataset_yielder()` now reject duplicate feature or target names in DataFrames before yielding any results.
+    - `load_dataframe_header()` now uses Python's `csv` reader to validate the original header. Blank or duplicate column names raise `ValueError`. Translation templates, translation audits and dataset output planning share this check. A header alone is valid and data rows are skipped. Use uncompressed UTF-8 CSV files because the reader no longer infers compression from the filename.
+    - `load_dataframe_with_schema()`, `DragonMICE`, `DragonVIF` and `DragonImputationEvaluator` now share CSV validation through `load_dataframe()`. This prevents pandas from silently using excess fields as an index and shifting values into the wrong columns. An empty final field still requires a trailing comma.
     - `merge_dataframes_horizontal()` handles unequal lengths when the longest DataFrame comes after the first. `train_dataset_orchestrator()` checks for filename collisions across directories before writing and skips empty target subsets.
     - `merge_dataframes_horizontal()` now raises `ValueError` before aligning rows if column names repeat within a DataFrame or overlap across inputs. The error lists the conflicting names.
     - `merge_dataframes_vertical()` now rejects duplicate column names in each input before merging, in both strict and non-strict modes. The error identifies the DataFrame and repeated names.
 
 - translation
     - Blank translations leave column names unchanged. Duplicate output names and ambiguous reverse mappings now raise an error.
+    - CSV mappings preserve both columns as text. Repeated identical mappings are accepted. Conflicting translations for the same source name raise `ValueError` in either direction.
 
 - ETL_cleaning, outlier_detection
     - `DragonFaultyEntryManager.apply_fix()` updates the DataFrame and active entry IDs together. A failed assignment leaves both unchanged. Entry fixes and outlier replacement preserve fractional values in integer columns.
@@ -88,8 +101,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
     - `MolecularFormulaTransformer` now uses an explicit `Float64` schema for all 118 elements. Elements first appearing after the first 100 rows previously disappeared or received a quantity of zero. With `drop_empty_columns=True`, recipes that specify output names may need additional names in periodic table order.
     - `AutoDummifier` distinguishes missing values from the literal category `"null"` in both `drop_first` modes.
     - Wildcard imports now include `binarize_single_text_column()`, `binarize_text_columns()`, and `binarize_merge_text_columns()`.
+    - Text binarization now validates CSV headers and record lengths before Polars loads the file. Short rows raise `ValueError`. Selected labels such as `"001"` keep their spelling and other columns retain type inference.
 
 - data_exploration, schema
+    - `plot_categorical_vs_target()` now sizes each chart using its displayed categories. Previously, the last column checked determined the width of every chart.
+    - `reconstruct_binary()` and `reconstruct_multibinary()` now map Boolean columns to their requested labels. Plain Boolean values could previously become missing labels in pandas.
     - Categorical encoding reserves a unique label for missing values. Feature and target encoders reject distinct values that produce the same string label. Explicit class orders must list each class exactly once.
     - `finalize_feature_schema()` requires unique, nonempty feature names and retains only mappings for selected features. Schema errors identify missing or overlapping columns. `extract_embedding_features()` preserves the row index when no embeddings are defined.
     - `validate_schema_match()` allows extra columns by default wherever the selected order permits them and rejects them when `allow_extra_cols=False`. Duplicate column names now fail validation in every mode.
@@ -102,6 +118,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
     - `DragonDatasetSequenceAutoregressive` and `DragonDatasetSequenceExogenous` now reject duplicate names in the DataFrame, schema or `targets` before splitting. Duplicate columns could silently shift labels to the wrong feature. Both datasets still ignore columns outside the schema and now warn when `verbose >= 1`.
 
 - chain, models
+    - `DragonMLP`, `DragonAttentionMLP` and `DragonMultiHeadAttentionNet` now keep independent lists of hidden layer sizes. Omitting `hidden_layers` or passing `None` selects the same default architecture of `[256, 128]`.
     - `augment_dataset_with_predictions()` and `augment_dataset_with_predictions_multi()` now select each model's saved features in training order before inference. Shuffled columns could previously change predictions silently. Unused columns remain in the output, and handlers without saved feature names retain positional input order.
     - Both chain augmentation functions reject missing required features or targets, duplicate input or target names, and prediction names that would overwrite existing columns or other predictions. All models in a multi-model call use the original dataset.
     - `derive_next_step_schema()` now uses the same prediction name checks as both augmentation functions. It rejects repeated prediction names and collisions with existing features before they can overwrite categorical mappings.
@@ -110,12 +127,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
     - Tabular embedding layers report the feature name for invalid category codes. `DragonNodeModel` checks tree thresholds before prediction. Call `data_aware_initialization()` on the training split or load initialized weights.
 
 - ensemble_training
+    - `DragonEnsembleTrainer.fit()` now validates the entire uncompressed UTF-8 CSV before pandas loads it. Blank or duplicate column names and malformed records raise `ValueError`, preventing excess fields from shifting predictors and targets. Raw category and class label handling is unchanged.
     - With a supplied schema, `DragonEnsembleTrainer.fit()` now checks all required predictors and the target before splitting the data. Missing columns are reported before split errors can obscure them. Predictors still follow schema order and extra columns are ignored.
 
+- GUI_sequence
+    - `DragonSequenceGUI.predict()` and `forecast()` now validate the structure of each entire uncompressed UTF-8 CSV. Blank or duplicate column names and malformed records raise `ValueError`, even outside the selected window. History is still read in chunks and only the first `n_steps` future rows are used.
+
 - inference
+    - In standard multitarget regression, `DragonInferenceHandler.predict_batch()` now checks for one output row per input sample before inverse scaling. This also protects the final handler in a chain.
     - `DragonInferenceHandler.predict_batch()` now checks multitarget distribution outputs against the target ID count before splitting or inverse scaling. Without IDs, each sample must still have an equal, nonzero number of means and variance logits. Previously, scaling could silently reuse one variance for multiple targets.
     - `DragonInferenceHandler.predict_batch()` now checks single-target regression outputs before splitting, inverse scaling or flattening them. Each sample must have one prediction in standard mode or one mean and one variance logit in distribution mode. Extra outputs could previously appear as additional samples or be silently discarded.
     - `DragonInferenceHandler.quick_predict()` now rejects empty or duplicate target ID lists, mismatched prediction, label or variance counts, and generated variance keys that would overwrite a target's prediction.
+    - `DragonChainInference` now selects each handler's saved features in training order, including earlier `pred_<target_id>` columns. Previously, a different feature order could silently change predictions. Pass the initial inputs in the first handler's training order. Handlers without saved feature names retain positional input. If the first handler has no saved names, the entire chain uses positional input.
+    - `DragonInferenceHandler.set_target_ids()` and `DragonChainInference` now copy the supplied lists. Editing the original lists or the list returned by `chain.target_ids` no longer changes prediction labels. If a handler's target IDs or feature order change, prediction raises `ValueError` before any model runs. Rebuild the chain after making those changes.
     - `DragonChainInference` now raises `ValueError` at initialization if a target ID repeats within or across handlers. Previously, the last prediction for a repeated ID overwrote earlier results after a warning.
     - `DragonChainInference.predict_batch()` now raises `ValueError` if a handler's prediction or label count differs from its target ID count. Previously, a mismatch could silently drop outputs or raise `IndexError`.
     - `DragonChainInference.predict()` and `predict_numpy()` now reject batches before running the chain. Previously, they silently returned only the first row's predictions. Use `predict_batch()` or `predict_batch_numpy()` for multiple samples.
@@ -125,9 +149,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
     - `decode_predictions()` now returns a single row for scalar predictions from `predict()` and `predict_numpy()` in both sequence-to-value handlers.
 
 - loss
+    - `FocalTverskyLoss` now gives zero loss terms a zero gradient when `0 < gamma < 1`. Fully ignored masks previously produced NaN gradients.
     - `DiceLoss`, `GeneralizedDiceLoss`, `TverskyLoss` and `FocalTverskyLoss` now restore the single channel when both binary logits and masks have shape `[N, H, W]`. Both vision trainers keep their existing input shapes for weighted BCE and custom losses.
 
 - trainer, trainer_parallel, callbacks, ML_utilities
+    - All five DDP trainers now release process groups they create if initialization fails or when `fit()` exits, including early stopping and exceptions. Callers that initialize their own group retain responsibility for shutting it down.
+    - On rank zero, `plot_training_history()` now works after a successful or early-stopped DDP run even while a caller's group remains active. It skips plotting before, during or after a failed run.
+    - `DragonTrainer` and `DragonTrainerDDP` now align single-target regression predictions and labels shaped `[N]` or `[N, 1]` before computing training and validation losses. Previously, broadcasting could compare each prediction with every label in the batch. Mismatched batch sizes and target counts now raise `ValueError`. Multiple targets require matching `[N, T]` shapes.
     - `DragonDistributionTrainer` and `DragonDistributionTrainerDDP` now check for one mean and one variance logit per target before computing the loss. The check uses the batch's target tensor and works with standard PyTorch datasets. The same check runs during evaluation.
     - Both sequence trainers check for missing output heads and mismatched label widths before computing losses.
     - `DragonScheduler` now directs users of `ReduceLROnPlateau` to `DragonPlateauScheduler`. `validate_torch_device()` accepts uppercase device names such as `"CPU"`.
@@ -141,6 +169,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
     - Both MICE workflows verify the row count and index of each completed dataset. `DragonImputationEvaluator` logs skipped features and returns an empty report with the expected columns when no comparisons are possible.
     - `DragonImputationEvaluator` now aligns imputed columns to the original order and still requires identical row indices in the same order. It rejects missing or unexpected columns, duplicate names in either DataFrame or CSV header, and categorical declarations that refer to absent columns.
     - `DragonVIF.compute_vif()` flags linearly dependent predictors, scores requested embeddings, and returns an empty result with the expected columns when no predictors qualify.
+    - `DragonVIF.compute_vif()` now tracks the source of each dummy column. Features such as `city_size` and `city_B` no longer get grouped with the categorical feature `city`.
     - `DragonVIF.compute_vif()` now raises `ValueError` for missing selected features and duplicate column names. Excluded features may be absent. `DragonVIF` checks CSV headers before pandas can rename duplicates.
 
 - evaluation, evaluation_captum
@@ -155,11 +184,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
     - Guided and unguided generation require a positive integer step count. `DragonDiTGuidedGenerator.generate_multi()` excludes the endpoint for ascending and descending decimal ranges and rejects steps that cannot advance toward it.
 
 - optimization, optimization_tools
-    - Continuous bounds must be finite and ordered. Equal endpoints are allowed. Appending optimization results to CSV now matches columns by name, rejects incompatible headers, and writes a header for an empty file.
+    - Continuous bounds must be finite and ordered. Equal endpoints are allowed.
+    - `run_optimization()` and `DragonOptimizer.run()` now honor `save_format` for every repetition count. Each repetition saves one solution. The third item returned by `run_optimization()` is now the path to `Optimization.db` for `"sqlite"`. It remains the results CSV path for `"csv"` and `"both"`.
+    - Distribution and correlation plots now read accumulated solutions from the target's SQLite table for `"sqlite"` and from the results CSV for `"csv"` and `"both"`. An unrelated CSV can no longer affect SQLite-only runs. The optional first-repetition log remains a separate CSV under `EvolutionLogs`.
+    - `DragonOptimizerConfig` and `run_optimization()` now reject unsupported formats and require a positive integer for `repetitions` before a search starts.
+    - Optimization CSV appends now reject blank names, NUL bytes in names and names that become duplicates in CSV, even on the first write to a new or empty file.
+    - Each optimization run validates the entire existing results CSV before its first append. Later repetitions check only the header. Each call to `DragonParetoOptimizer.save_solutions()` with `csv_if_exists="append"` checks the full file. Failed checks raise `ValueError` before writing. Appends match columns by name and write a header for new or empty files.
 
 - vision_transformers, vision_utilities
     - Offline augmentation validates recipes and image encoders before processing and uses the TIFF encoder for `save_format="TIF"`. Augmentation and mask counting reject duplicate filename stems to prevent results from overwriting one another.
     - `merge_masks()` and `merge_masks_with_inferred_class()` now apply masks in `class_map` insertion order, including Background. The last matching label at each pixel takes precedence regardless of file order or class ID.
+    - Both mask mergers now reject ambiguous filenames before writing any masks. A trailing `-1` denotes a mask index. Use `Area_1` in the filename and class map when the number belongs to the label.
 
 ### Deprecated
 

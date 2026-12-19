@@ -1,6 +1,7 @@
 from copy import deepcopy
 import json
-from typing import Any, Callable, Literal, NoReturn, Optional, TypeAlias, Union
+from typing import Any, Literal, NoReturn, Optional, TypeAlias, Union
+from collections.abc import Callable
 import numpy as np
 from PIL import Image
 import torch

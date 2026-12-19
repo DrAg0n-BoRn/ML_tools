@@ -120,7 +120,7 @@ def save_unique_values(csv_path_or_df: Union[str, Path, pl.DataFrame],
                     if add_value_separator:
                         f.write("-" * 30 + "\n")
                         
-        except IOError:
+        except OSError:
             _LOGGER.exception(f"Error writing to file {file_path}.")
         else:
             if verbose:
@@ -228,7 +228,7 @@ def save_category_counts(csv_path_or_df: Union[str, Path, pl.DataFrame],
                     pct = row["pct"]
                     f.write(f"{count:<10} | {pct:>10.2f}%  | {val}\n")
                     
-        except IOError:
+        except OSError:
              _LOGGER.exception(f"Error writing to file {file_path}.")
         else:
              if verbose:
@@ -277,7 +277,7 @@ def verify_continuous_range(data: Union[pl.Series, pl.DataFrame],
         series = series.cast(pl.Float64)
     except Exception as e:
         _LOGGER.error(f"Could not cast data to float for range verification: {e}")
-        raise e
+        raise
 
     valid_series = series.drop_nulls()
     

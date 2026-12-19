@@ -1,4 +1,5 @@
-from typing import Union, Type, Callable, Any
+from typing import Union, Any
+from collections.abc import Callable
 from PIL import ImageOps, Image
 from torchvision import transforms
 from pathlib import Path
@@ -192,7 +193,7 @@ class RandomHistogramEqualization:
 
 #############################################################
 #NOTE: Add custom transforms.
-TRANSFORM_REGISTRY: dict[str, Type[Callable]] = {
+TRANSFORM_REGISTRY: dict[str, Callable[..., Callable[[Image.Image], Image.Image]]] = {
     "ResizeAspectFill": ResizeAspectFill, 
     "LetterboxResize": LetterboxResize,
     "HistogramEqualization": HistogramEqualization,

@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 from pathlib import Path
-from typing import Any, Iterator, Literal, overload
+from typing import Any, Literal, overload
+from collections.abc import Iterator
 import pandas as pd
 import polars as pl
 

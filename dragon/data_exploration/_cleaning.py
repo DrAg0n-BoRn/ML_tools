@@ -187,8 +187,7 @@ def drop_macro(df: pd.DataFrame,
                    verbose=2)
     
     # Clean cycles for rows and columns
-    master = True
-    while master:
+    while True:
         # track rows and columns
         initial_rows, initial_columns = df_clean.shape
         
@@ -207,7 +206,7 @@ def drop_macro(df: pd.DataFrame,
         # cleaned?
         remaining_rows, remaining_columns = df_clean.shape
         if remaining_rows >= initial_rows and remaining_columns >= initial_columns:
-            master = False
+            break
 
     if df_clean.empty:
         _LOGGER.warning(
@@ -337,7 +336,7 @@ def standardize_percentages(
         fixed_columns.append(col)
         
     if verbose:
-        _LOGGER.info(f"Columns standardized:")
+        _LOGGER.info("Columns standardized:")
         for fixed_col in fixed_columns:
             print(f"  '{fixed_col}'")
 

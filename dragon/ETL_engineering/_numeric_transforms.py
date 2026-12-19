@@ -66,7 +66,7 @@ class NumberExtractor:
                 _LOGGER.error("round_digits must be an integer.")
                 raise TypeError()
             if dtype == "int":
-                _LOGGER.warning(f"'round_digits' is specified but dtype is 'int'. Rounding will be ignored.")
+                _LOGGER.warning("'round_digits' is specified but dtype is 'int'. Rounding will be ignored.")
 
         self.regex_pattern = regex_pattern
         self.dtype = dtype

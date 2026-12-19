@@ -65,9 +65,9 @@ class FeatureSchema(NamedTuple):
             if verbose:
                 _LOGGER.info(f"{self} saved to '{dir_path.name}/{SchemaKeys.SCHEMA_FILENAME}'")
                 
-        except (IOError, TypeError) as e:
+        except (OSError, TypeError) as e:
             _LOGGER.error(f"Failed to save FeatureSchema to JSON: {e}")
-            raise e
+            raise
         
         # Optionally save a human-readable description
         if save_description:
@@ -92,7 +92,7 @@ class FeatureSchema(NamedTuple):
             return cls(**schema_kwargs)
         except (ValueError, KeyError) as e:
             _LOGGER.error(f"Failed to create FeatureSchema from dict: {e}")
-            raise e
+            raise
         
     @classmethod
     def from_json(cls, directory: Union[str, Path], verbose: bool = True) -> 'FeatureSchema':
@@ -122,9 +122,9 @@ class FeatureSchema(NamedTuple):
 
             return schema
 
-        except (IOError, ValueError, KeyError) as e:
+        except (OSError, ValueError, KeyError) as e:
             _LOGGER.error(f"Failed to load FeatureSchema from '{dir_path}': {e}")
-            raise e
+            raise
     
     @classmethod
     def from_model_architecture(cls, file_or_dir: Union[str, Path], verbose: bool = True) -> 'FeatureSchema':
@@ -148,15 +148,15 @@ class FeatureSchema(NamedTuple):
             target_path = user_path
         else:
             _LOGGER.error(f"Invalid path: '{file_or_dir}'")
-            raise IOError()
+            raise OSError()
 
         # 2. Load Architecture JSON
         try:
             with open(target_path, 'r', encoding='utf-8') as f:
                 arch_data: dict[str, Any] = json.load(f)
-        except (IOError, json.JSONDecodeError) as e:
+        except (OSError, json.JSONDecodeError) as e:
             _LOGGER.error(f"Failed to load architecture file from '{target_path}': {e}")
-            raise e
+            raise
 
         # 3. Validate and Extract Schema Dict
         config = arch_data.get(PytorchModelArchitectureKeys.CONFIG, {})
@@ -180,7 +180,7 @@ class FeatureSchema(NamedTuple):
 
         except (ValueError, KeyError) as e:
             _LOGGER.error(f"Failed to parse FeatureSchema from architecture file: {e}")
-            raise e
+            raise
 
     def _save_helper(self, artifact: tuple[str, ...], directory: Union[str,Path], filename: str, verbose: bool):
         to_save = list(artifact)
@@ -268,9 +268,9 @@ class FeatureSchema(NamedTuple):
             
             if verbose:
                 _LOGGER.info(f"Schema description saved to '{dir_path.name}/{filename}'")
-        except IOError as e:
+        except OSError as e:
             _LOGGER.error(f"Failed to save schema description: {e}")
-            raise e
+            raise
         
     def save_artifacts(self, directory: Union[str,Path], verbose: bool=True):
         """

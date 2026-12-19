@@ -1,4 +1,5 @@
 from typing import Union, Optional, Any, Literal
+from numbers import Integral
 from pathlib import Path
 
 from .._core import get_logger
@@ -71,6 +72,19 @@ class DragonParetoConfig(_BaseModelParams):
         self.discretize_start_at_zero = discretize_start_at_zero
 
 
+def _validate_optimization_run(save_format: str, repetitions: int) -> None:
+    """Check the result format and repetition count before starting a search."""
+    if not isinstance(save_format, str) or save_format not in ("csv", "sqlite", "both"):
+        message = f"Invalid save_format '{save_format}'. Expected 'csv', 'sqlite' or 'both'."
+        _LOGGER.error(message)
+        raise ValueError(message)
+
+    if isinstance(repetitions, bool) or not isinstance(repetitions, Integral) or repetitions < 1:
+        message = f"Expected a positive integer for repetitions. Received {repetitions!r}."
+        _LOGGER.error(message)
+        raise ValueError(message)
+
+
 class DragonOptimizerConfig(_BaseModelParams):
     """
     Configuration object for the Single-Objective DragonOptimizer.
@@ -95,17 +109,21 @@ class DragonOptimizerConfig(_BaseModelParams):
             task (str): The optimization goal, either "min" or "max".
             continuous_bounds_map (Dict | str | Path): Dictionary {feature_name: (min, max)} or path to "optimization_bounds.json".
             save_directory (str | Path): Directory to save results.
-            save_format (str): Format for saving results ('csv', 'sqlite', 'both').
+            save_format (str): Save each result to the target CSV ('csv'), the target
+                table in Optimization.db ('sqlite') or both ('both'). Evolution logs
+                are separate CSV files when enabled.
             algorithm (str): Search algorithm ("SNES", "CEM", "Genetic").
             population_size (int): Population size for CEM and GeneticAlgorithm.
             generations (int): Number of generations per repetition.
-            repetitions (int): Number of independent optimization runs.
+            repetitions (int): Positive number of independent optimization runs.
             discretize_start_at_zero (bool): True if discrete encoding starts at 0.
             plot_size (tuple[int, int]): Size of the plots.
             plot_font_size (int): Base Font size for the plots.
             **searcher_kwargs: Additional arguments for the specific search algorithm 
                                (e.g., stdev_init for SNES).
         """
+        _validate_optimization_run(save_format, repetitions)
+
         # Validate paths
         self.save_directory = make_fullpath(save_directory, make=True, enforce="directory")
         

@@ -99,8 +99,8 @@ def _entmax_threshold_and_support(X, dim=-1, k=None):
 
 
 class SparsemaxFunction(Function):
-    @classmethod
-    def forward(cls, ctx, X, dim=-1, k=None):
+    @staticmethod
+    def forward(ctx, X, dim=-1, k=None):
         ctx.dim = dim
         max_val, _ = X.max(dim=dim, keepdim=True)
         X = X - max_val
@@ -109,8 +109,9 @@ class SparsemaxFunction(Function):
         ctx.save_for_backward(supp_size, output)
         return output
 
-    @classmethod
-    def backward(cls, ctx, grad_output):
+    @staticmethod
+    def backward(ctx, *grad_outputs):
+        (grad_output,) = grad_outputs
         supp_size, output = ctx.saved_tensors
         dim = ctx.dim
         grad_input = grad_output.clone()
@@ -122,8 +123,8 @@ class SparsemaxFunction(Function):
 
 
 class Entmax15Function(Function):
-    @classmethod
-    def forward(cls, ctx, X, dim=0, k=None):
+    @staticmethod
+    def forward(ctx, X, dim=0, k=None):
         ctx.dim = dim
         max_val, _ = X.max(dim=dim, keepdim=True)
         X = X - max_val
@@ -133,8 +134,9 @@ class Entmax15Function(Function):
         ctx.save_for_backward(Y)
         return Y
 
-    @classmethod
-    def backward(cls, ctx, dY):
+    @staticmethod
+    def backward(ctx, *grad_outputs):
+        (dY,) = grad_outputs
         (Y,) = ctx.saved_tensors
         gppr = Y.sqrt()
         dX = dY * gppr
@@ -168,7 +170,8 @@ class Entmoid15(Function):
         return torch.where(is_pos, 1 - y_neg, y_neg)
 
     @staticmethod
-    def backward(ctx, grad_output):
+    def backward(ctx, *grad_outputs):
+        (grad_output,) = grad_outputs
         return Entmoid15._backward(ctx.saved_tensors[0], grad_output)
 
     @staticmethod

@@ -315,7 +315,7 @@ def _regression_metrics(
     _save_ecdf_plot(abs_errors, format_config, save_dir_path / "ecdf_errors.svg", "eCDF of Absolute Errors" + plot_note)
     _save_error_boxplot(plot_y_true, abs_errors, format_config, save_dir_path / "error_vs_target_boxplot.svg", "Error by Target" + plot_note)
     
-    _LOGGER.info(f"📊 All single-target regression plots generated successfully.")
+    _LOGGER.info("📊 All single-target regression plots generated successfully.")
 
 
 def multi_target_regression_metrics(
