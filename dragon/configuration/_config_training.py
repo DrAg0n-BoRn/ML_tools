@@ -24,7 +24,6 @@ class DragonTrainingConfig:
     Fully compatible with custom training loggers via `to_log()`.
     """
     def __init__(self, *, #enforce keyword args
-                 finalized_filename: str,
                  initial_learning_rate: float,
                  batch_size: int,
                  device: str,
@@ -59,7 +58,6 @@ class DragonTrainingConfig:
                  **kwargs: Any) -> None:
         """
         Args:
-            finalized_filename (str): Name of the Finalized-file.
             initial_learning_rate (float): Initial learning rate for the optimizer.
             batch_size (int): Batch size for training.
             device (str): Device to use for training (e.g., "cpu", "cuda:0").
@@ -76,7 +74,6 @@ class DragonTrainingConfig:
             monitor_metric (str | None): Optional metric to monitor for callbacks (e.g., "Validation Loss").
             **kwargs: Additional training parameters as key-value pairs.
         """
-        self.finalized_filename = finalized_filename
         self.initial_learning_rate = initial_learning_rate
         self.batch_size = batch_size
         self.device = device

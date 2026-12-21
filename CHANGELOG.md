@@ -4,6 +4,13 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
+## [29.3.1] 2026-12-21
+
+### Fixed
+
+- configuration
+    - Removed the required `finalized_filename` parameter from `DragonTrainingConfig`. Call `trainer.finalize_model_training()` for automatic naming or pass a task-specific configuration such as `FinalizeRegression(filename="price")` for a custom name.
+
 ## [29.3.0] 2026-12-21
 
 ### Added
