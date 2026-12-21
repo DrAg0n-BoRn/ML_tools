@@ -58,6 +58,8 @@ class DragonTabularGUI:
 
         Args:
             filepath (str | Path): Trusted Torch tabular FinalizedFile.
+                Alternatively, pass a trusted directory containing exactly one file
+                whose name starts with "DragonFinalizedFile".
             presentation (DragonGUISchema | str | Path | None): Optional display settings or JSON path.
             device (str): Torch inference device.
             model (nn.Module | None): Custom architecture if the loader needs an explicit model.

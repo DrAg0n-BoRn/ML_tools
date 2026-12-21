@@ -281,19 +281,16 @@ class DragonDetectionTrainer(_BaseDragonTrainer):
             print_output=False
         )
     
-    def finalize_model_training(self, 
-                                finalize_config: FinalizeObjectDetection
-                                ):
+    def finalize_model_training(self, finalize_config: Optional[FinalizeObjectDetection] = None) -> None:
         """
-        Saves a finalized, "inference-ready" model state to a .pth file.
+        Saves the detector and prints a FinalizedFile summary with the absolute path.
 
-        Uses the current model state and training metadata to create a standardized finalized artifact.
+        Compatible training and validation class maps are merged.
 
         Args:
-            finalize_config (FinalizeObjectDetection): A data class instance specific to the ML task containing task-specific metadata required for inference.
+            finalize_config: Omit to infer the configuration when all required metadata
+                is available. Supply the task's Finalize configuration for missing fields,
+                custom_metadata or an explicit filename. The default name includes the
+                FinalizedFile prefix, model, task, target and timestamp.
         """
-        if not isinstance(finalize_config, FinalizeObjectDetection):
-            _LOGGER.error(f"Invalid type for 'finalize_config': '{type(finalize_config).__name__}'. Expected 'FinalizeObjectDetection'.")
-            raise TypeError()
-        
-        self._save_finalized_artifact(finalize_config=finalize_config)
+        self._save_finalized_artifact(finalize_config)

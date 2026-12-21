@@ -7,12 +7,13 @@ from typing import Union, Optional, Literal
 
 from ..schema import FeatureSchema
 from ..ML_finalize_handler import FinalizedFileHandler
+from ..inference._base_inference import _numpy_to_float_tensor
 
 from .._core import get_logger
 from ..keys._keys import MLTaskKeys, DatasetKeys
 
 from ._base_sequence_inference import _BaseSequenceInferenceHandler
-from ..inference._base_inference import _numpy_to_float_tensor
+
 
 
 _LOGGER = get_logger("Autoregressive Inference")

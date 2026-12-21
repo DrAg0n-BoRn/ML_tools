@@ -150,6 +150,7 @@ class PyTorchCheckpointKeys:
     BEST_SCORE = "best_score"
     HISTORY = "history"
     CHECKPOINT_NAME = "DragonCheckpoint"
+    FINALIZEDFILE_PREFIX = "DragonFinalizedFile"
     
     ### Finalized config
     # EPOCH
@@ -170,6 +171,7 @@ class PyTorchCheckpointKeys:
     FORMAT_VERSION = "format_version"
     PACKAGE_VERSION = "package_version"
     MODEL_ARCHITECTURE = "model_architecture"
+    AUTOENCODER_FINGERPRINT = "autoencoder_fingerprint"
     SCHEMA = "schema"
     FEATURE_NAMES = "feature_names"
     SCALERS = "scalers"

@@ -690,38 +690,25 @@ class DragonSequenceTrainer(_BaseDragonTrainer):
             plot_n_best=plot_n_best
         )
     
-    def finalize_model_training(self, 
-                                finalize_config: Union[FinalizeAutoregressiveSequenceSequence, 
-                                                       FinalizeAutoregressiveSequenceValue,
-                                                       FinalizeExogenousSequenceSequence,
-                                                       FinalizeExogenousSequenceValue]):
+    def finalize_model_training(
+        self,
+        finalize_config: Union[
+            FinalizeAutoregressiveSequenceSequence,
+            FinalizeAutoregressiveSequenceValue,
+            FinalizeExogenousSequenceSequence,
+            FinalizeExogenousSequenceValue,
+            None
+        ] = None
+    ) -> None:
         """
-        Saves a finalized, "inference-ready" model state to a .pth file.
+        Saves the sequence model and prints a FinalizedFile summary with the absolute path.
 
-        Uses the current model state and training metadata to create a standardized finalized artifact.
-        Feature and target scaling flags are inferred from the training dataset, including Subset wrappers.
-        For custom datasets without scaler attributes, the finalization configuration can declare
-        feature_scaling_enabled and target_scaling_enabled as boolean keyword arguments.
-        Custom scaled datasets must also provide their fitted feature_scaler and target_scaler states.
+        The dataset's last window is optional and can be replaced using last_dataset_sequence.
 
         Args:
-            finalize_config (FinalizeSequenceSequencePrediction | FinalizeSequenceValuePrediction): A data class instance specific to the ML task containing task-specific metadata required for inference.
+            finalize_config: Omit to infer the configuration when all required metadata
+                is available. Supply the task's Finalize configuration for missing fields,
+                custom_metadata or an explicit filename. The default name includes the
+                FinalizedFile prefix, model, task, target and timestamp.
         """
-        error_message = f"Invalid 'finalize_config' type: '{type(finalize_config).__name__}' for task '{self.kind}'."
-        
-        if self._is_seq_to_seq:
-            if self.kind == MLTaskKeys.AUTOREGRESSIVE_SEQUENCE_SEQUENCE and not isinstance(finalize_config, FinalizeAutoregressiveSequenceSequence):
-                _LOGGER.error(error_message)
-                raise TypeError()
-            elif self.kind == MLTaskKeys.EXOGENOUS_SEQUENCE_SEQUENCE and not isinstance(finalize_config, FinalizeExogenousSequenceSequence):
-                _LOGGER.error(error_message)
-                raise TypeError()
-        elif self._is_seq_to_val:
-            if self.kind == MLTaskKeys.AUTOREGRESSIVE_SEQUENCE_VALUE and not isinstance(finalize_config, FinalizeAutoregressiveSequenceValue):
-                _LOGGER.error(error_message)
-                raise TypeError()
-            elif self.kind == MLTaskKeys.EXOGENOUS_SEQUENCE_VALUE and not isinstance(finalize_config, FinalizeExogenousSequenceValue):
-                _LOGGER.error(error_message)
-                raise TypeError()
-        
-        self._save_finalized_artifact(finalize_config=finalize_config)
+        self._save_finalized_artifact(finalize_config)

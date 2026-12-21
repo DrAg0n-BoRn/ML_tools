@@ -43,6 +43,8 @@ class DragonEnsembleGUI:
 
         Args:
             filepath (str | Path): Joblib artifact written by DragonEnsembleTrainer.finalize().
+                Alternatively, pass a trusted directory containing exactly one file
+                whose name starts with "DragonFinalizedFile".
             presentation (DragonGUISchema | str | Path | None): Optional display settings or JSON path.
 
         Returns:

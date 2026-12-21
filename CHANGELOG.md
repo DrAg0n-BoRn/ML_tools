@@ -4,6 +4,30 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
+## [29.3.0] 2026-12-21
+
+### Added
+
+- configuration, trainer
+    - PyTorch trainers accept `finalize_model_training()` without a configuration when Dragon can infer all required metadata. The method returns `None` and prints a single summary with the model, task, saved inference settings, file size and absolute path. Dragon still writes the detailed JSON inspection report.
+    - All PyTorch finalization configurations default to `filename="auto"`. Generated names start with `DragonFinalizedFile-` followed by the model, task, target names and local timestamp. Tasks without targets use `no_target`. Explicit filenames retain their existing overwrite behavior.
+    - Binary and multilabel tasks save and display the trainer's current classification threshold, initially `0.5` and updated by `evaluate()`. An explicit `classification_threshold` in the finalization configuration overrides it for that save only.
+
+- inference, GUI
+    - All `from_finalizedfile()` methods now accept a trusted directory as well as an explicit file path. Exactly one top-level file must start with `DragonFinalizedFile` and pass the loader's validation. Diffusion resolves the autoencoder and DiT paths independently.
+
+- inference_diffusion
+    - `DragonDiTGenerator` and `DragonDiTGuidedGenerator` now accept `from_finalizedfile(autoencoder_path, diffusion_path, device="cpu")` for V1 and V2 models. The loader checks the guidance mode, latent dimensions and autoencoder fingerprint before generation.
+
+### Changed
+
+- configuration, ML_finalize_handler
+    - Put user-defined fields in `custom_metadata={...}`. For example, replace `FinalizeRegression("run", run_id=3)` with `FinalizeRegression("run", custom_metadata={"run_id": 3})`. Unknown, reserved and task-inappropriate arguments now raise an exception. Missing or conflicting inference metadata stops finalization before writing the file. Existing version 2 files remain readable.
+
+- trainer, ML_finalize_handler
+    - `FinalizeAutoencoder` and `FinalizeTabularDiffusion` now produce paired version 2 FinalizedFiles. The autoencoder supplies the schema and optional feature scaler. Guided DiTs also store the target name and optional target scaler. Custom datasets must supply missing scaling metadata for the relevant model. Additional metadata is available through `FinalizedFileHandler.custom_metadata`.
+    - Existing constructors and `from_artifact_finder()` still support earlier artifacts. The two-file loader requires both models to be finalized in the new format.
+
 ## [29.2.0] 2026-12-19
 
 ### Changed

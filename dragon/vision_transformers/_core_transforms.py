@@ -265,12 +265,13 @@ def _load_recipe_and_build_transform(filepath: Union[str,Path]) -> transforms.Co
     return _build_transform_from_recipe(_load_recipe(filepath))
 
 
-def _build_transform_from_recipe(recipe: dict[str, Any]) -> transforms.Compose:
+def _build_transform_from_recipe(recipe: dict[str, Any], verbose: int = 3) -> transforms.Compose:
     """
     Reconstructs the inference pipeline from an in-memory transformation recipe.
 
     Args:
         recipe (dict[str, Any]): Saved recipe containing the ordered pipeline steps.
+        verbose (int): Log successful reconstruction at level 2 or higher.
 
     Returns:
         transforms.Compose: The reconstructed transformation pipeline.
@@ -315,5 +316,6 @@ def _build_transform_from_recipe(recipe: dict[str, Any]) -> transforms.Compose:
             _LOGGER.error(f"Failed to instantiate transform '{t_name}' with kwargs {t_kwargs}: {e}")
             raise
             
-    _LOGGER.info("Successfully reconstructed the saved transformation pipeline.")
+    if verbose >= 2:
+        _LOGGER.info("Successfully reconstructed the saved transformation pipeline.")
     return transforms.Compose(pipeline_steps)

@@ -1,4 +1,4 @@
-from typing import Union, Optional, Literal
+from typing import Union, Optional, Literal, cast
 from pathlib import Path
 import numpy as np
 import torch
@@ -289,7 +289,8 @@ class DragonAutoencoderTrainer(_BaseDragonTrainer):
         # --- Compile Data for Autoencoder Metrics ---
         y_true_num = np.concatenate(all_num_true, axis=0) if num_indices else None
         y_pred_num = np.concatenate(all_num_pred, axis=0) if num_indices else None
-        num_target_names: Optional[list[str]] = [self.model.schema.feature_names[i] for i in num_indices] if num_indices else None # type: ignore
+        schema = cast(Union[DragonAutoencoder, DragonAutoencoderV2], self.model).schema
+        num_target_names = [schema.feature_names[i] for i in num_indices] if num_indices else None
 
         cat_true_list = [np.concatenate(all_cat_true[i], axis=0) for i in range(len(cat_indices))] if cat_indices else None
         cat_pred_list = [np.concatenate(all_cat_pred[i], axis=0) for i in range(len(cat_indices))] if cat_indices else None
@@ -302,12 +303,12 @@ class DragonAutoencoderTrainer(_BaseDragonTrainer):
             cat_target_names = []
             cat_class_maps = []
             for idx in cat_indices:
-                feat_name = self.model.schema.feature_names[idx] # type: ignore
+                feat_name = schema.feature_names[idx]
                 cat_target_names.append(feat_name)
                 
                 class_map: Optional[dict[str, int]] = None
-                if self.model.schema.categorical_mappings and feat_name in self.model.schema.categorical_mappings: # type: ignore
-                    class_map = self.model.schema.categorical_mappings[feat_name] # type: ignore
+                if schema.categorical_mappings and feat_name in schema.categorical_mappings:
+                    class_map = schema.categorical_mappings[feat_name]
                 cat_class_maps.append(class_map)
 
         # _LOGGER.info(f"Generating autoencoder reconstruction metrics...")
@@ -325,21 +326,20 @@ class DragonAutoencoderTrainer(_BaseDragonTrainer):
             config=format_configuration
         )
 
-    def finalize_model_training(self, 
-                                finalize_config: FinalizeAutoencoder):
+    def finalize_model_training(self, finalize_config: Optional[FinalizeAutoencoder] = None) -> None:
         """
-        Saves a finalized, inference-ready model state to a .pth file. 
-        
-        Uses the current model state and training metadata to create a standardized finalized artifact.
-        
+        Saves the autoencoder and prints a FinalizedFile summary with the absolute path.
+
+        The schema, optional feature scaler and fingerprint travel with the weights.
+        Use this exact autoencoder when training a DiT.
+
         Args:
-            finalize_config (FinalizeAutoencoder): Configuration object containing metadata about the training run and instructions for finalization.
+            finalize_config: Omit to infer the configuration when all required metadata
+                is available. Supply the task's Finalize configuration for missing fields,
+                custom_metadata or an explicit filename. The default name includes the
+                FinalizedFile prefix, model, task, target and timestamp.
         """
-        if not isinstance(finalize_config, FinalizeAutoencoder):
-            _LOGGER.error(f"Invalid type for 'finalize_config': '{type(finalize_config).__name__}'. Expected 'FinalizeAutoencoder'.")
-            raise TypeError()
-        
-        self._save_finalized_artifact(finalize_config=finalize_config)
+        self._save_finalized_artifact(finalize_config)
         
 
 

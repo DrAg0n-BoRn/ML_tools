@@ -9,7 +9,8 @@ class HistoryDictKeys:
 
 
 class FinalizedFileKeys:
-    """Keys for 'Dragon ML FinalizedFile' .pth files."""
+    """Filename prefix and metadata keys for Dragon ML FinalizedFiles."""
+    FINALIZEDFILE_PREFIX = PyTorchCheckpointKeys.FINALIZEDFILE_PREFIX
     MODEL_STATE = PyTorchCheckpointKeys.MODEL_STATE
     EPOCH = PyTorchCheckpointKeys.EPOCH
     TASK = PyTorchCheckpointKeys.TASK
@@ -26,6 +27,7 @@ class FinalizedFileKeys:
     FORMAT_VERSION = PyTorchCheckpointKeys.FORMAT_VERSION
     PACKAGE_VERSION = PyTorchCheckpointKeys.PACKAGE_VERSION
     MODEL_ARCHITECTURE = PyTorchCheckpointKeys.MODEL_ARCHITECTURE
+    AUTOENCODER_FINGERPRINT = PyTorchCheckpointKeys.AUTOENCODER_FINGERPRINT
     SCHEMA = PyTorchCheckpointKeys.SCHEMA
     FEATURE_NAMES = PyTorchCheckpointKeys.FEATURE_NAMES
     SCALERS = PyTorchCheckpointKeys.SCALERS

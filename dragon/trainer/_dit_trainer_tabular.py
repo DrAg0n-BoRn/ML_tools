@@ -434,21 +434,20 @@ class DragonTabularDiTTrainer(_BaseDragonTrainer):
             config=format_configuration
         )
 
-    def finalize_model_training(self,
-                                finalize_config: FinalizeTabularDiffusion):
+    def finalize_model_training(self, finalize_config: Optional[FinalizeTabularDiffusion] = None) -> None:
         """
-        Saves a finalized, inference-ready DiT model state to a .pth file.
-        
-        Uses the current model state and training metadata to create a standardized finalized artifact.
-        
+        Saves the DiT and prints a FinalizedFile summary with the absolute path.
+
+        The file records the frozen autoencoder's fingerprint. Guided models also save
+        their target name and optional target scaler for from_finalizedfile().
+
         Args:
-            finalize_config (FinalizeTabularDiffusion): Configuration object containing metadata about the training run and instructions for finalization.
+            finalize_config: Omit to infer the configuration when all required metadata
+                is available. Supply the task's Finalize configuration for missing fields,
+                custom_metadata or an explicit filename. The default name includes the
+                FinalizedFile prefix, model, task, target and timestamp.
         """
-        if not isinstance(finalize_config, FinalizeTabularDiffusion):
-            _LOGGER.error(f"Invalid type for 'finalize_config': '{type(finalize_config).__name__}'. Expected 'FinalizeTabularDiffusion'.")
-            raise TypeError()
-        
-        self._save_finalized_artifact(finalize_config=finalize_config)
+        self._save_finalized_artifact(finalize_config)
 
         
     #override device changing methods

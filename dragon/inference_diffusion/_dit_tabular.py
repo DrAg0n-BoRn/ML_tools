@@ -23,7 +23,10 @@ class DragonDiTGenerator(_BaseDiffusionGenerator):
     A DataFrame generator for creating synthetic tabular data using a diffusion model.
     
     This generator takes a trained diffusion model and an autoencoder to generate synthetic tabular data, and plots relevant metrics to evaluate the generated data.
+    Use `from_finalizedfile(autoencoder_path, diffusion_path)` to load a matching pair of bundles.
     """
+    _diffusion_models = (DragonDiT, DragonDiTV2)
+
     def __init__(self,
                  diffusion_model: Union[DragonDiT, DragonDiTV2],
                  encoder: Union[DragonAutoencoder, DragonAutoencoderV2],

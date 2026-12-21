@@ -187,6 +187,8 @@ class _CoreInferenceHandler(ABC):
 
         Args:
             filepath (str | Path): Path to the versioned finalized model bundle.
+                Alternatively, pass a trusted directory containing exactly one file
+                whose name starts with "DragonFinalizedFile".
             device (str): Device used for inference ('cpu', 'cuda', or 'mps').
             model (nn.Module | None): Optional custom architecture when automatic reconstruction is unavailable.
 

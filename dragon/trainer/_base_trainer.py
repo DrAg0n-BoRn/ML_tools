@@ -9,8 +9,9 @@ from ..callbacks._base import _Callback, History, TqdmProgressBar
 from ..callbacks._checkpoint import DragonModelCheckpoint
 from ..callbacks._early_stop import _DragonEarlyStopping
 from ..callbacks._scheduler import _DragonLRScheduler
-from ..configuration._config_finalize import _FinalizeModelTraining
-from ..ML_finalize_handler._finalized_bundle import create_bundle, SUPPORTED_TASKS
+from ..configuration._config_finalize import _FinalizeModelTraining, _FINALIZE_CONFIGS
+from ..ML_finalize_handler._finalized_bundle import create_bundle
+from ..ML_finalize_handler._finalized_summary import _print_finalized_summary
 from ..configuration import DragonCheckpointConfig
 from ..evaluation import plot_losses
 from ..ML_utilities import inspect_pth_file, validate_torch_device
@@ -38,6 +39,8 @@ class _BaseDragonTrainer(ABC):
     management, and device handling. Subclasses must implement the
     task-specific logic (dataloaders, train/val steps, evaluation).
     """
+    kind: str
+
     def __init__(self, 
                  model: nn.Module, 
                  optimizer: torch.optim.Optimizer, 
@@ -246,42 +249,31 @@ class _BaseDragonTrainer(ABC):
             
         return eval_loader, dataset_for_artifacts
 
-    def _save_finalized_artifact(self, 
-                                 finalize_config: _FinalizeModelTraining):
+    def _save_finalized_artifact(self, finalize_config: Optional[_FinalizeModelTraining]) -> None:
         """
         Collects model, schema, scalers and inference preprocessing into a versioned bundle.
         Custom datasets must expose their inference metadata or supply it through the finalization configuration.
-        Diffusion and autoencoder tasks retain their existing file format.
+        Autoencoders and diffusion models are saved separately and paired by fingerprint.
         """
-        # handle save path
+        expected = _FINALIZE_CONFIGS[self.kind]
+        if finalize_config is None:
+            finalize_config = expected()
+        elif not isinstance(finalize_config, expected):
+            message = (f"Finalizing '{self.kind}' requires {expected.__name__}, "
+                       f"received {type(finalize_config).__name__}.")
+            _LOGGER.error(message)
+            raise TypeError(message)
+
+        finalized_data = create_bundle(self, finalize_config)
         dir_path = self._validate_save_dir(self.training_directory_root)
-        full_path = dir_path / finalize_config.filename
-        
-        # Add support for compiled model
-        base_model: nn.Module = getattr(self.model, "_orig_mod", self.model) # type: ignore
-        
-        if finalize_config.task in SUPPORTED_TASKS:
-            finalized_data = create_bundle(self, finalize_config)
-        else:
-            # Diffusion and its autoencoder keep their existing artifact contract.
-            finalized_data = {
-                PyTorchCheckpointKeys.EPOCH: self.epoch,
-                PyTorchCheckpointKeys.MODEL_STATE: base_model.state_dict()
-            }
-            for key, value in vars(finalize_config).items():
-                if key != 'filename' and value is not None:
-                    finalized_data[key] = value
+        full_path = dir_path / finalize_config._resolve_filename(finalized_data)
+        overwrite = finalize_config.filename != MagicWords.AUTO
+        with atomic_output(full_path, overwrite=overwrite, suffix=".tmp") as temporary:
+            torch.save(finalized_data, temporary)
 
-        if finalize_config.task not in SUPPORTED_TASKS:
-            torch.save(finalized_data, full_path)
-        else:
-            with atomic_output(full_path, overwrite=True, suffix=".tmp") as temporary:
-                torch.save(finalized_data, temporary)
-
-        _LOGGER.info(f"Finalized model file saved to '{full_path}'")
-        
         if full_path.is_file():
-            inspect_pth_file(pth_path=full_path, save_dir=dir_path, verbose=2)
+            inspect_pth_file(pth_path=full_path, save_dir=dir_path, verbose=1)
+            _print_finalized_summary(full_path, finalized_data)
     
     def _load_checkpoint(self, path: Union[str, Path], verbose: int = 3):
         """Loads a training checkpoint to resume training."""
@@ -669,6 +661,6 @@ class _BaseDragonTrainer(ABC):
         raise NotImplementedError
 
     @abstractmethod
-    def finalize_model_training(self, *args, **kwargs):
+    def finalize_model_training(self, *args, **kwargs) -> None:
         """Saves the finalized model for inference."""
         raise NotImplementedError

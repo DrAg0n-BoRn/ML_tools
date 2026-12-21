@@ -53,6 +53,8 @@ class DragonVisionGUI:
 
         Args:
             filepath (str | Path): Trusted vision FinalizedFile containing the inference recipe.
+                Alternatively, pass a trusted directory containing exactly one file
+                whose name starts with "DragonFinalizedFile".
             device (str): Device used for prediction, e.g. 'cpu', 'cuda', or 'mps'.
             model (nn.Module | None): Custom architecture to receive the saved weights.
 

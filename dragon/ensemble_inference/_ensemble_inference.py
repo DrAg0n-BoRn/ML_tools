@@ -6,6 +6,7 @@ import numpy as np
 import pandas as pd
 
 from .._core import get_logger
+from .._helpers._filenames import _resolve_finalizedfile
 from .._ensemble_common._artifact import load_finalizedfile
 from .._ensemble_common._features import Backend, CategoricalInput, Task, prepare_features
 
@@ -42,12 +43,13 @@ class DragonEnsembleInference:
         Loads an estimator, its feature schema, and its original class labels.
 
         Args:
-            filepath (str | Path): Trusted joblib file produced by the ensemble trainer.
+            filepath (str | Path): Trusted ensemble joblib file, or a trusted directory
+                containing exactly one file whose name starts with "DragonFinalizedFile".
 
         Returns:
             Self: An inference handler ready to predict from named input columns.
         """
-        return cls(filepath)
+        return cls(_resolve_finalizedfile(filepath))
 
     def predict(self, features: Mapping[str, Any] | pd.Series | pd.DataFrame) -> Any:
         """

@@ -326,7 +326,8 @@ class DragonTrainer(_BaseDragonTrainer):
 
         Args:
             model_checkpoint (Union[Path, str, Literal["best", "current"]]): The specific checkpoint state to load before evaluating.
-            classification_threshold (Optional[float]): The threshold used for calculating binary classification metrics.
+            classification_threshold (Optional[float]): Required for binary and multilabel tasks.
+                This becomes the default threshold for finalize_model_training().
             test_data (Optional[Union[DataLoader, Dataset]]): An optional test dataset to evaluate model performance completely separated from validation.
             val_format_configuration (Optional[object]): Formatting configuration object for validation metric outputs.
             test_format_configuration (Optional[object]): Formatting configuration object for test metric outputs.
@@ -719,34 +720,27 @@ class DragonTrainer(_BaseDragonTrainer):
             plot_n_best=plot_n_best
         )
         
-    def finalize_model_training(self,
-                                finalize_config: Union[FinalizeRegression,
-                                                       FinalizeMultiTargetRegression,
-                                                       FinalizeBinaryClassification,
-                                                       FinalizeMultiClassClassification,
-                                                       FinalizeMultiLabelBinaryClassification]):
+    def finalize_model_training(
+        self,
+        finalize_config: Union[
+            FinalizeRegression,
+            FinalizeMultiTargetRegression,
+            FinalizeBinaryClassification,
+            FinalizeMultiClassClassification,
+            FinalizeMultiLabelBinaryClassification,
+            None
+        ] = None
+    ) -> None:
         """
-        Saves a finalized, inference-ready model state to a .pth file alongside relevant task metadata.
+        Saves the tabular model and prints a FinalizedFile summary with the absolute path.
 
-        Uses the current model state and the provided task-specific configuration to create a finalized artifact.
+        Binary and multilabel tasks save and display the trainer's current threshold
+        (initially 0.5, updated by evaluate()) unless overridden for this save.
 
         Args:
-            finalize_config (object): Task-specific data class instance containing metadata required for running inference later.
+            finalize_config: Omit to infer the configuration when all required metadata
+                is available. Supply the task's Finalize configuration for missing fields,
+                custom_metadata or an explicit filename. The default name includes the
+                FinalizedFile prefix, model, task, target and timestamp.
         """
-        if self.kind == MLTaskKeys.REGRESSION and not isinstance(finalize_config, FinalizeRegression):
-            _LOGGER.error(f"For task {self.kind}, expected finalize_config of type 'FinalizeRegression', but got '{type(finalize_config).__name__}'.")
-            raise TypeError()
-        elif self.kind == MLTaskKeys.MULTITARGET_REGRESSION and not isinstance(finalize_config, FinalizeMultiTargetRegression):
-            _LOGGER.error(f"For task {self.kind}, expected finalize_config of type 'FinalizeMultiTargetRegression', but got '{type(finalize_config).__name__}'.")
-            raise TypeError()
-        elif self.kind == MLTaskKeys.BINARY_CLASSIFICATION and not isinstance(finalize_config, FinalizeBinaryClassification):
-            _LOGGER.error(f"For task {self.kind}, expected finalize_config of type 'FinalizeBinaryClassification', but got '{type(finalize_config).__name__}'.")
-            raise TypeError()
-        elif self.kind == MLTaskKeys.MULTICLASS_CLASSIFICATION and not isinstance(finalize_config, FinalizeMultiClassClassification):
-            _LOGGER.error(f"For task {self.kind}, expected finalize_config of type 'FinalizeMultiClassClassification', but got '{type(finalize_config).__name__}'.")
-            raise TypeError()
-        elif self.kind == MLTaskKeys.MULTILABEL_BINARY_CLASSIFICATION and not isinstance(finalize_config, FinalizeMultiLabelBinaryClassification):
-            _LOGGER.error(f"For task {self.kind}, expected finalize_config of type 'FinalizeMultiLabelBinaryClassification', but got '{type(finalize_config).__name__}'.")
-            raise TypeError()
-        
-        self._save_finalized_artifact(finalize_config=finalize_config)
+        self._save_finalized_artifact(finalize_config)

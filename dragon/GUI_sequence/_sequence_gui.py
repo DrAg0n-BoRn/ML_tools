@@ -67,6 +67,8 @@ class DragonSequenceGUI:
 
         Args:
             filepath (str | Path): Trusted Torch v2 FinalizedFile.
+                Alternatively, pass a trusted directory containing exactly one file
+                whose name starts with "DragonFinalizedFile".
             device (str): Device accepted by the inference handler.
             model (nn.Module | None): Optional architecture for a custom model.
 

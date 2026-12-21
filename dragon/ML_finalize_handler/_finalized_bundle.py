@@ -1,10 +1,13 @@
 """Shared construction, validation and reconstruction of inference bundles."""
 from collections import OrderedDict
 from copy import deepcopy
+from hashlib import sha256
 from importlib import import_module
 from importlib.metadata import PackageNotFoundError, version
+from numbers import Real
 from pathlib import Path
 from typing import Any, Optional
+import json
 import math
 import numpy as np
 import torch
@@ -25,7 +28,11 @@ TABULAR_TASKS = (T.REGRESSION, T.MULTITARGET_REGRESSION, T.BINARY_CLASSIFICATION
                  T.MULTICLASS_CLASSIFICATION, T.MULTILABEL_BINARY_CLASSIFICATION)
 VISION_TASKS = (T.BINARY_IMAGE_CLASSIFICATION, T.MULTICLASS_IMAGE_CLASSIFICATION,
                 T.BINARY_SEGMENTATION, T.MULTICLASS_SEGMENTATION, T.OBJECT_DETECTION)
-SUPPORTED_TASKS = (*TABULAR_TASKS, *T.ALL_SEQUENCE_TASKS, *VISION_TASKS)
+DIFFUSION_TASKS = (T.AUTOENCODER, T.DIFFUSION)
+SUPPORTED_TASKS = (*TABULAR_TASKS, *T.ALL_SEQUENCE_TASKS, *VISION_TASKS, *DIFFUSION_TASKS)
+_AUTOENCODERS = ("DragonAutoencoder", "DragonAutoencoderV2")
+_GUIDED_DITS = ("DragonDiTGuided", "DragonDiTGuidedV2")
+_DITS = ("DragonDiT", "DragonDiTV2", *_GUIDED_DITS)
 _TRANSFORMER_MODELS = ("DragonDINOClassifier", "DragonTextClassifier")
 _MODEL_REGISTRY: dict[str, type[nn.Module]] = {}
 _MISSING = object()
@@ -34,14 +41,14 @@ _MISSING = object()
 def _require(condition: bool, message: str) -> None:
     if not condition:
         _LOGGER.error(message)
-        raise ValueError()
+        raise ValueError(message)
 
 
 def _dictionary(value: object, message: str) -> dict[str, Any]:
     """Validate string-keyed configuration data before accessing its fields."""
     if not isinstance(value, dict) or not all(isinstance(key, str) for key in value):
         _LOGGER.error(message)
-        raise ValueError()
+        raise ValueError(message)
     return value
 
 
@@ -85,8 +92,9 @@ def _portable(value: Any) -> Any:
     if isinstance(value, (list, tuple)):
         items = [_portable(v) for v in value]
         return tuple(items) if isinstance(value, tuple) else items
-    _LOGGER.error(f"Cannot serialize metadata of type '{type(value).__name__}'. Use configuration values instead of Python objects or callables.")
-    raise TypeError()
+    message = f"Cannot serialize metadata of type '{type(value).__name__}'. Use configuration values instead of Python objects or callables."
+    _LOGGER.error(message)
+    raise TypeError(message)
 
 
 def _same(left: Any, right: Any) -> bool:
@@ -120,7 +128,7 @@ def _builtin_models(model_name: Optional[str] = None) -> dict[str, type[nn.Modul
     """Resolve only the package's explicit model exports; do not import file-supplied paths."""
     result: dict[str, type[nn.Module]] = {}
     modules = [import_module(f"..{name}", package=__package__)
-               for name in ("models", "models_sequence", "models_vision")]
+               for name in ("models", "models_sequence", "models_vision", "models_diffusion")]
     if model_name in _TRANSFORMER_MODELS:
         try:
             modules.append(import_module("..models_transformers", package=__package__))
@@ -174,6 +182,35 @@ def _architecture(model: nn.Module) -> dict[str, Any]:
     return {"model": name, "config": config, "frozen_batch_norm": frozen_norms}
 
 
+def _autoencoder_fingerprint(architecture: dict[str, Any], state: dict[str, Any]) -> str:
+    """Identify a trained autoencoder independently of file paths, device and serialization order."""
+    _require(architecture["model"] in _AUTOENCODERS, "Expected a Dragon autoencoder architecture.")
+    config = _dictionary(architecture["config"], "The autoencoder requires its architecture configuration.")
+    schema = _dictionary(config.get(SchemaKeys.SCHEMA_DICT), "The autoencoder requires its feature schema.")
+    # Categorical embedding layers follow the insertion order of the index map.
+    indices = list(schema.get(SchemaKeys.CATEGORICAL_INDEX_MAP) or {})
+    description = (architecture["model"], config, indices)
+    digest = sha256(json.dumps(description, sort_keys=True, separators=(",", ":")).encode())
+    _require(bool(state) and all(isinstance(key, str) for key in state), "Invalid autoencoder state dictionary.")
+    for name in sorted(state):
+        tensor = state[name]
+        if not isinstance(tensor, torch.Tensor):
+            message = f"Expected a tensor for autoencoder state '{name}'."
+            _LOGGER.error(message)
+            raise ValueError(message)
+        digest.update(json.dumps((name, str(tensor.dtype), list(tensor.shape)), separators=(",", ":")).encode())
+        digest.update(tensor.detach().cpu().contiguous().reshape(-1).view(torch.uint8).numpy())
+    return digest.hexdigest()
+
+
+def _validate_diffusion_dimensions(encoder: Any, diffusion_model: Any) -> None:
+    """Check the latent token layout at finalization and before generation."""
+    _require(encoder.num_features == diffusion_model.seq_len,
+             "The DiT seq_len must match the autoencoder feature count.")
+    _require(encoder.embedding_dim == diffusion_model.embed_dim,
+             "The DiT embed_dim must match the autoencoder embedding_dim.")
+
+
 def build_model(data: dict[str, Any], model: Optional[nn.Module] = None) -> nn.Module:
     """Reconstruct the architecture, leaving weight loading to the inference core."""
     if model is not None:
@@ -205,8 +242,9 @@ def build_model(data: dict[str, Any], model: Optional[nn.Module] = None) -> nn.M
         elif isinstance(layer, FrozenBatchNorm2d):
             channels = layer.get_buffer("weight").numel()
         else:
-            _LOGGER.error(f"The saved normalization layer '{path}' does not match the architecture.")
-            raise ValueError()
+            message = f"The saved normalization layer '{path}' does not match the architecture."
+            _LOGGER.error(message)
+            raise ValueError(message)
         replacement = FrozenBatchNorm2d(channels, eps=eps)
         if not path:
             restored = replacement
@@ -225,11 +263,13 @@ def _validate_scaler(state: Any, enabled: Any, width: int, name: str) -> None:
     state = _dictionary(state, f"'{name}' scaling is enabled but its scaler state is missing or invalid.")
     mean, std, indices = (state.get(k) for k in (ScalerKeys.MEAN, ScalerKeys.STD, ScalerKeys.INDICES))
     if not isinstance(indices, list) or not indices or not all(type(i) is int for i in indices):
-        _LOGGER.error(f"The {name} scaler must contain integer column indices.")
-        raise ValueError()
+        message = f"The {name} scaler must contain integer column indices."
+        _LOGGER.error(message)
+        raise ValueError(message)
     if not isinstance(mean, torch.Tensor) or not isinstance(std, torch.Tensor):
-        _LOGGER.error(f"The {name} scaler mean and standard deviations must be tensors.")
-        raise ValueError()
+        message = f"The {name} scaler mean and standard deviations must be tensors."
+        _LOGGER.error(message)
+        raise ValueError(message)
     _require(len(indices) == len(set(indices)) and all(0 <= i < width for i in indices),
              f"The {name} scaler indices do not match the saved column layout.")
     for label, tensor in (("mean", mean), ("std", std)):
@@ -241,9 +281,41 @@ def _validate_scaler(state: Any, enabled: Any, width: int, name: str) -> None:
 
 def _names(value: Any, label: str) -> None:
     if not isinstance(value, list) or not value or not all(isinstance(n, str) and n for n in value):
-        _LOGGER.error(f"'{label}' must be a non-empty list of names.")
-        raise ValueError()
+        message = f"'{label}' must be a non-empty list of names."
+        _LOGGER.error(message)
+        raise ValueError(message)
     _require(len(value) == len(set(value)), f"'{label}' contains duplicate names.")
+
+
+def _requires_targets(task: str, model_name: str) -> bool:
+    """Identify tasks that need target names, excluding auxiliary training labels."""
+    return task in TABULAR_TASKS or task in T.ALL_SEQUENCE_TASKS or (task == T.DIFFUSION and model_name in _GUIDED_DITS)
+
+
+def _validate_diffusion_metadata(data: dict[str, Any]) -> None:
+    """Check the model role, pairing information and task-specific metadata of one bundle."""
+    architecture = data[K.MODEL_ARCHITECTURE]
+    name = architecture["model"]
+    fingerprint = data.get(K.AUTOENCODER_FINGERPRINT)
+    _require(isinstance(fingerprint, str) and len(fingerprint) == 64 and all(c in "0123456789abcdef" for c in fingerprint),
+             "A valid autoencoder fingerprint is required.")
+    if data[K.TASK] == T.AUTOENCODER:
+        _require(fingerprint == _autoencoder_fingerprint(architecture, data[K.MODEL_STATE]),
+                 "The autoencoder fingerprint differs from its architecture or weights.")
+    else:
+        _require(name in _DITS, "The diffusion bundle requires a Dragon DiT architecture.")
+        config = _dictionary(architecture["config"], "The DiT requires its architecture configuration.")
+        for field in ("seq_len", "embed_dim", "num_heads"):
+            _require(type(config.get(field)) is int and config[field] > 0, f"Invalid DiT architecture field '{field}'.")
+        _require(type(config.get("depth")) is int and config["depth"] >= 0, "Invalid DiT depth.")
+        _require(data.get(K.SCHEMA) is None and data.get(K.FEATURE_NAMES) is None,
+                 "The feature schema belongs to the autoencoder bundle.")
+    if name in _GUIDED_DITS:
+        _require(data.get(K.TARGET_NAME) is not None and data.get(K.TARGET_NAMES) == [data[K.TARGET_NAME]],
+                 "Guided diffusion requires exactly one matching target name.")
+    else:
+        _require(data.get(K.TARGET_NAME) is None and data.get(K.TARGET_NAMES) is None,
+                 "Autoencoders and unguided DiTs do not use target names.")
 
 
 def validate_bundle(data: dict[str, Any]) -> None:
@@ -251,7 +323,7 @@ def validate_bundle(data: dict[str, Any]) -> None:
     _require(data.get(K.ARTIFACT_TYPE) == ARTIFACT_TYPE, "This file is not a self-contained DragonML FinalizedFile.")
     _require(type(data.get(K.FORMAT_VERSION)) is int and data[K.FORMAT_VERSION] == FORMAT_VERSION,
              f"Unsupported FinalizedFile format. Expected version {FORMAT_VERSION}.")
-    task = data.get(K.TASK)
+    task = data.get(K.TASK, "")
     _require(task in SUPPORTED_TASKS, f"Unsupported finalized inference task: '{task}'.")
     _require(type(data.get(K.EPOCH)) is int and data[K.EPOCH] >= 0, "The saved epoch must be a non-negative integer.")
     _require(isinstance(data.get(K.PACKAGE_VERSION), str) and bool(data[K.PACKAGE_VERSION]),
@@ -274,25 +346,30 @@ def validate_bundle(data: dict[str, Any]) -> None:
     _require(all(k in scalers for k in (ScalerKeys.FEATURE_SCALER, ScalerKeys.TARGET_SCALER)),
              "The finalized file must declare both feature and target scaler states.")
     feature_width = target_width = 0
-    if task not in VISION_TASKS:
+    if task in DIFFUSION_TASKS:
+        _validate_diffusion_metadata(data)
+    if _requires_targets(task, architecture["model"]):
+        _names(data.get(K.TARGET_NAMES), K.TARGET_NAMES)
+        target_width = len(data[K.TARGET_NAMES])
+    if task not in (*VISION_TASKS, T.DIFFUSION):
         schema_data = _dictionary(data.get(K.SCHEMA), "A FeatureSchema is required for tabular and sequence inference.")
         schema = FeatureSchema.from_dict(deepcopy(schema_data))
         _names(data.get(K.FEATURE_NAMES), K.FEATURE_NAMES)
-        _names(data.get(K.TARGET_NAMES), K.TARGET_NAMES)
         _require(list(schema.feature_names) == data[K.FEATURE_NAMES], "Feature names do not match the saved schema order.")
         for group in (schema.continuous_feature_names, schema.categorical_feature_names, schema.embedding_feature_names or ()):
             _require(all(n in schema.feature_names for n in group), "The schema contains unknown feature names.")
-        feature_width, target_width = len(schema.feature_names), len(data[K.TARGET_NAMES])
+        feature_width = len(schema.feature_names)
         config = architecture["config"] or {}
         if SchemaKeys.SCHEMA_DICT in config:
             _require(_same(config[SchemaKeys.SCHEMA_DICT], schema_data), "Model and dataset schemas differ.")
-        _require(data.get(K.TRANSFORM_RECIPE) is None, "Tabular and sequence bundles cannot contain vision transformations.")
-    else:
+    if task in VISION_TASKS:
         _require(data.get(K.SCHEMA) is None, "Vision bundles must not contain a tabular schema.")
         _require(type(data.get(K.IN_CHANNELS)) is int and data[K.IN_CHANNELS] > 0, "Vision bundles require a positive in_channels value.")
         from ..vision_transformers._core_transforms import _build_transform_from_recipe
         recipe = _dictionary(data.get(K.TRANSFORM_RECIPE), "Vision inference requires the saved inference transformation recipe.")
-        _build_transform_from_recipe(recipe)
+        _build_transform_from_recipe(recipe, verbose=1)
+    else:
+        _require(data.get(K.TRANSFORM_RECIPE) is None, "Only vision bundles can contain vision transformations.")
 
     _validate_scaler(scalers[ScalerKeys.FEATURE_SCALER], data.get(K.FEATURE_SCALING_ENABLED), feature_width, "feature")
     _validate_scaler(scalers[ScalerKeys.TARGET_SCALER], data.get(K.TARGET_SCALING_ENABLED), target_width, "target")
@@ -337,12 +414,12 @@ def validate_bundle(data: dict[str, Any]) -> None:
 
 def create_bundle(trainer: Any, finalize_config: Any) -> dict[str, Any]:
     """Resolve optional configuration fields, then validate a complete inference artifact."""
-    options = vars(finalize_config).copy()
     model = getattr(trainer.model, "_orig_mod", trainer.model)
     dataset = trainer.train_dataset
-    task = options.get(K.TASK)
+    task = type(finalize_config).task
     _require(task == trainer.kind, "The finalization task differs from the trainer task.")
     architecture = _architecture(model)
+    options = finalize_config._bundle_options(guided=architecture["model"] in _GUIDED_DITS)
     config = architecture["config"] or {}
     try:
         package_version = version("dragon-ml-toolbox")
@@ -355,39 +432,62 @@ def create_bundle(trainer: Any, finalize_config: Any) -> dict[str, Any]:
         K.SCHEMA: None, K.FEATURE_NAMES: None, K.SCALERS: {}, K.TRANSFORM_RECIPE: None,
         K.IN_CHANNELS: None, K.DISTRIBUTION_MODE: bool(getattr(trainer, "_finalized_distribution_mode", False)),
     }
-    protected = (K.ARTIFACT_TYPE, K.FORMAT_VERSION, K.PACKAGE_VERSION, K.MODEL_ARCHITECTURE,
-                 K.MODEL_STATE, K.EPOCH, K.SCALERS, K.FEATURE_NAMES)
-    _require(not any(k in options for k in protected), "Finalization metadata cannot override reserved artifact fields.")
     for key in (K.TARGET_NAME, K.TARGET_NAMES, K.TARGET_TYPES, K.CLASS_MAP,
-                K.CLASSIFICATION_THRESHOLD, K.SEQUENCE_LENGTH, K.INITIAL_SEQUENCE):
+                K.SEQUENCE_LENGTH, K.INITIAL_SEQUENCE):
         value = options.get(key)
         if value is not None:
             data[key] = value
+
+    if task in T.ALL_BINARY_TASKS:
+        threshold = options.get(K.CLASSIFICATION_THRESHOLD)
+        if threshold is None:
+            threshold = getattr(trainer, "_classification_threshold", 0.5)
+        _require(isinstance(threshold, Real) and 0.0 < float(threshold) < 1.0,
+                 "classification_threshold must be strictly between 0 and 1.")
+        data[K.CLASSIFICATION_THRESHOLD] = float(threshold)
 
     schema = _dataset_attribute(dataset, "schema")
     if isinstance(schema, dict):
         schema = FeatureSchema.from_dict(deepcopy(schema))
     if schema is not None and not isinstance(schema, FeatureSchema):
-        _LOGGER.error("The dataset schema must be a FeatureSchema or its serialized dictionary.")
-        raise ValueError()
+        message = "The dataset schema must be a FeatureSchema or its serialized dictionary."
+        _LOGGER.error(message)
+        raise ValueError(message)
     supplied_schema = options.get(K.SCHEMA)
     if isinstance(supplied_schema, dict):
         supplied_schema = FeatureSchema.from_dict(deepcopy(supplied_schema))
     if supplied_schema is not None and not isinstance(supplied_schema, FeatureSchema):
-        _LOGGER.error("schema must be a FeatureSchema or its serialized dictionary.")
-        raise ValueError()
+        message = "schema must be a FeatureSchema or its serialized dictionary."
+        _LOGGER.error(message)
+        raise ValueError(message)
     if schema is None:
         schema = supplied_schema
     elif supplied_schema is not None:
         _require(_same(schema.to_dict(), supplied_schema.to_dict()), "Supplied schema differs from the training dataset schema.")
     if schema is None and SchemaKeys.SCHEMA_DICT in config:
         schema = FeatureSchema.from_dict(deepcopy(config[SchemaKeys.SCHEMA_DICT]))
-    if task not in VISION_TASKS:
+    if task == T.DIFFUSION:
+        encoder = getattr(trainer.token_embedder, "_orig_mod", trainer.token_embedder)
+        _require(architecture["model"] in _DITS, "The diffusion trainer requires a Dragon DiT architecture.")
+        encoder_architecture = _architecture(encoder)
+        _require(encoder_architecture["model"] in _AUTOENCODERS, "The DiT token embedder must be a Dragon autoencoder.")
+        _validate_diffusion_dimensions(encoder, model)
+        _require(schema is None or _same(schema.to_dict(), encoder.schema.to_dict()),
+                 "The diffusion training schema differs from the autoencoder schema.")
+        inputs = _dataset_attribute(dataset, "feature_names")
+        _require(inputs is None or list(inputs) == list(encoder.schema.feature_names),
+                 "The diffusion training feature order differs from the autoencoder feature order.")
+        data[K.AUTOENCODER_FINGERPRINT] = _autoencoder_fingerprint(_portable(encoder_architecture), encoder.state_dict())
+    elif task not in VISION_TASKS:
         if not isinstance(schema, FeatureSchema):
-            _LOGGER.error("The training dataset must expose schema, or finalization must receive schema=FeatureSchema(...).")
-            raise ValueError()
+            message = "The training dataset must expose schema, or finalization must receive schema=FeatureSchema(...)."
+            _LOGGER.error(message)
+            raise ValueError(message)
         data[K.SCHEMA] = schema.to_dict()
         data[K.FEATURE_NAMES] = list(schema.feature_names)
+
+    requires_targets = _requires_targets(task, architecture["model"])
+    if requires_targets:
         targets = data.get(K.TARGET_NAMES)
         single_target = data.get(K.TARGET_NAME)
         if single_target is not None:
@@ -399,25 +499,33 @@ def create_bundle(trainer: Any, finalize_config: Any) -> dict[str, Any]:
                                     ("the training dataset", _dataset_attribute(dataset, "target_names")),
                                     ("the trainer", getattr(trainer, "target_names", None)),
                                     ("the sequence model", model_targets))
-        _require(targets is not None,
-                 "Cannot determine target names. Supply target_name= or target_names= in the finalization "
-                 "configuration; sequence configurations can supply an ordered target_types= dictionary.")
+        single = task in (T.REGRESSION, T.BINARY_CLASSIFICATION, T.MULTICLASS_CLASSIFICATION, T.DIFFUSION)
+        field = K.TARGET_NAME if single else K.TARGET_NAMES
+        _require(targets is not None, f"Cannot determine '{field}' for {task}. Supply {field}= in the finalization configuration.")
         if not isinstance(targets, (list, tuple)):
-            _LOGGER.error("Target names must be an ordered list or tuple of strings.")
-            raise ValueError()
+            message = "Target names must be an ordered list or tuple of strings."
+            _LOGGER.error(message)
+            raise ValueError(message)
         targets = list(targets)
         _names(targets, K.TARGET_NAMES)
         data[K.TARGET_NAMES] = targets
-        if task in (T.REGRESSION, T.BINARY_CLASSIFICATION, T.MULTICLASS_CLASSIFICATION):
+        if single:
             _require(len(targets) == 1, "Single-target finalization requires exactly one target name.")
             data[K.TARGET_NAME] = targets[0]
-        expected_inputs = [n for n in schema.feature_names if n not in (targets or [])] if task in (T.EXOGENOUS_SEQUENCE_VALUE, T.EXOGENOUS_SEQUENCE_SEQUENCE) else list(schema.feature_names)
+
+    if data[K.FEATURE_NAMES] is not None:
+        expected_inputs = data[K.FEATURE_NAMES]
+        if task in (T.EXOGENOUS_SEQUENCE_VALUE, T.EXOGENOUS_SEQUENCE_SEQUENCE):
+            expected_inputs = [n for n in expected_inputs if n not in data[K.TARGET_NAMES]]
         dataset_inputs = _dataset_attribute(dataset, "feature_names")
         _require(dataset_inputs is None or list(dataset_inputs) == expected_inputs, "The training dataset feature order differs from the saved schema.")
 
     for attr, enabled_key in ((ScalerKeys.FEATURE_SCALER, K.FEATURE_SCALING_ENABLED),
                               (ScalerKeys.TARGET_SCALER, K.TARGET_SCALING_ENABLED)):
-        scaler = _dataset_attribute(dataset, attr, _MISSING)
+        # The decoder owns feature scaling. Only a guided DiT uses a target scaler.
+        unused = ((attr == ScalerKeys.FEATURE_SCALER and task == T.DIFFUSION) or
+                  (attr == ScalerKeys.TARGET_SCALER and task in DIFFUSION_TASKS and not requires_targets))
+        scaler = None if unused else _dataset_attribute(dataset, attr, _MISSING)
         supplied = options.get(attr, _MISSING)
         if scaler is _MISSING:
             scaler = supplied
@@ -427,7 +535,8 @@ def create_bundle(trainer: Any, finalize_config: Any) -> dict[str, Any]:
             _require(_same(left, right), f"Supplied '{attr}' differs from the training dataset scaler.")
         if scaler is _MISSING:
             _require(task in VISION_TASKS or options.get(enabled_key) is False,
-                     f"Cannot determine '{attr}'. Custom datasets must expose it or explicitly declare {enabled_key}=False.")
+                     f"Cannot determine '{attr}'. Supply the fitted {attr} or declare {attr}=None "
+                     f"or {enabled_key}=False for unscaled data.")
             scaler = None
         state = scaler._get_state() if isinstance(scaler, DragonScaler) else scaler
         enabled = state is not None
@@ -470,7 +579,7 @@ def create_bundle(trainer: Any, finalize_config: Any) -> dict[str, Any]:
         _require(data[K.IN_CHANNELS] is not None,
                  "Cannot determine in_channels. Supply in_channels= when the model does not expose it.")
 
-    if task not in T.ALL_SEQUENCE_TASKS:
+    if task not in (*T.ALL_SEQUENCE_TASKS, *DIFFUSION_TASKS):
         mapping = _dataset_attribute(dataset, "class_map")
         if task == T.OBJECT_DETECTION:
             from .._detection_common._detection_helpers import _merge_detection_class_maps
@@ -488,19 +597,9 @@ def create_bundle(trainer: Any, finalize_config: Any) -> dict[str, Any]:
         _require(type(options[K.DISTRIBUTION_MODE]) is bool and options[K.DISTRIBUTION_MODE] == data[K.DISTRIBUTION_MODE],
                  "distribution_mode differs from the trainer's output interpretation.")
 
-    known = set(data) | {"filename", K.CUSTOM_METADATA, ScalerKeys.FEATURE_SCALER, ScalerKeys.TARGET_SCALER}
-    known.update((K.TARGET_NAME, K.TARGET_NAMES, K.TARGET_TYPES, K.CLASS_MAP,
-                  K.CLASSIFICATION_THRESHOLD, K.SEQUENCE_LENGTH, K.INITIAL_SEQUENCE))
-    custom = options.get(K.CUSTOM_METADATA, {})
-    if not isinstance(custom, dict):
-        _LOGGER.error("custom_metadata must be a dictionary.")
-        raise ValueError()
-    custom = deepcopy(custom)
-    for key, value in options.items():
-        if key not in known:
-            _require(key not in custom, f"Duplicate custom metadata key: '{key}'.")
-            custom[key] = value
-    data[K.CUSTOM_METADATA] = custom
+    data[K.CUSTOM_METADATA] = options.get(K.CUSTOM_METADATA, {})
     data = _portable(data)
+    if task == T.AUTOENCODER:
+        data[K.AUTOENCODER_FINGERPRINT] = _autoencoder_fingerprint(data[K.MODEL_ARCHITECTURE], data[K.MODEL_STATE])
     validate_bundle(data)
     return data

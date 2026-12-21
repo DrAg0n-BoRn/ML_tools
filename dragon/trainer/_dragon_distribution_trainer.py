@@ -482,21 +482,23 @@ class DragonDistributionTrainer(_BaseDragonTrainer):
             plot_n_best=plot_n_best
         )
     
-    def finalize_model_training(self,
-                                finalize_config: Union[FinalizeRegression, FinalizeMultiTargetRegression]):
+    def finalize_model_training(
+        self,
+        finalize_config: Union[
+            FinalizeRegression,
+            FinalizeMultiTargetRegression,
+            None
+        ] = None
+    ) -> None:
         """
-        Saves a finalized, "inference-ready" model state to a .pth file.
+        Saves the distribution model and prints a FinalizedFile summary with the absolute path.
 
-        Uses the current model state and training metadata to create a standardized finalized artifact.
+        The trainer records distribution_mode automatically.
 
         Args:
-            finalize_config (object): A data class instance specific to the ML task containing task-specific metadata required for inference.
+            finalize_config: Omit to infer the configuration when all required metadata
+                is available. Supply the task's Finalize configuration for missing fields,
+                custom_metadata or an explicit filename. The default name includes the
+                FinalizedFile prefix, model, task, target and timestamp.
         """
-        if self.kind == MLTaskKeys.REGRESSION and not isinstance(finalize_config, FinalizeRegression):
-            _LOGGER.error(f"For task {self.kind}, expected finalize_config of type 'FinalizeRegression', but got '{type(finalize_config).__name__}'.")
-            raise TypeError()
-        elif self.kind == MLTaskKeys.MULTITARGET_REGRESSION and not isinstance(finalize_config, FinalizeMultiTargetRegression):
-            _LOGGER.error(f"For task {self.kind}, expected finalize_config of type 'FinalizeMultiTargetRegression', but got '{type(finalize_config).__name__}'.")
-            raise TypeError()
-                
-        self._save_finalized_artifact(finalize_config=finalize_config)
+        self._save_finalized_artifact(finalize_config)

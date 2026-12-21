@@ -5,6 +5,7 @@ from typing import Union, Any, Optional
 from pathlib import Path
 
 from .._core import get_logger
+from .._helpers._filenames import _resolve_finalizedfile
 from ..path_manager import make_fullpath
 from ..keys._keys import PyTorchCheckpointKeys, MagicWords, MLTaskKeys
 
@@ -50,7 +51,9 @@ class FinalizedFileHandler:
         Initializes the handler by loading the file and validating its structure.
 
         Args:
-            finalized_file_path (Union[str, Path]): The path to the Dragon-ML finalized-file or PyTorch state dictionary.
+            finalized_file_path (Union[str, Path]): Path to a file or directory containing a FinalizedFile or path to a PyTorch state dictionary file.
+                With require_bundle=True, a directory must contain exactly one file
+                whose name starts with "DragonFinalizedFile".
             require_bundle (bool): Require the complete versioned inference format and use weights-only loading.
         """
         self._verbose: bool = True
@@ -58,6 +61,8 @@ class FinalizedFileHandler:
         self._model_state_dict: Optional[dict[str, Any]] = None
         self._metadata: dict[str, Any] = {}
         
+        if require_bundle:
+            finalized_file_path = _resolve_finalizedfile(finalized_file_path)
         pth_path = make_fullpath(finalized_file_path, enforce="file")
         
         try:

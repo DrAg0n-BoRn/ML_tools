@@ -298,7 +298,8 @@ class DragonVisionTrainer(_BaseDragonTrainer):
 
         Args:
             model_checkpoint (Union[Path, str, Literal["best", "current"]]): The specific checkpoint state to load before evaluating.
-            classification_threshold (Optional[float]): The threshold used for calculating binary classification/segmentation metrics.
+            classification_threshold (Optional[float]): Required for binary classification and binary segmentation.
+                This becomes the default threshold for finalize_model_training().
             test_data (Optional[Union[DataLoader, Dataset]]): An optional test dataset to evaluate model performance completely separated from validation.
             val_format_configuration (Optional[object]): Formatting configuration object for validation metric outputs.
             test_format_configuration (Optional[object]): Formatting configuration object for test metric outputs.
@@ -556,30 +557,26 @@ class DragonVisionTrainer(_BaseDragonTrainer):
                 verbose=verbose
             )
         
-    def finalize_model_training(self, 
-                                finalize_config: Union[FinalizeBinaryImageClassification,
-                                                       FinalizeMultiClassImageClassification,
-                                                       FinalizeBinarySegmentation,
-                                                       FinalizeMultiClassSegmentation]):
+    def finalize_model_training(
+        self,
+        finalize_config: Union[
+            FinalizeBinaryImageClassification,
+            FinalizeMultiClassImageClassification,
+            FinalizeBinarySegmentation,
+            FinalizeMultiClassSegmentation,
+            None
+        ] = None
+    ) -> None:
         """
-        Saves a finalized, inference-ready model state to a .pth file alongside relevant task metadata.
-        
-        Uses the current model state and the provided task-specific configuration to create a finalized artifact.
+        Saves the vision model and prints a FinalizedFile summary with the absolute path.
+
+        Binary classification and binary segmentation save and display the trainer's
+        current threshold (initially 0.5, updated by evaluate()) unless overridden for this save.
 
         Args:
-            finalize_config (object): Task-specific data class instance containing metadata required for running inference later.
+            finalize_config: Omit to infer the configuration when all required metadata
+                is available. Supply the task's Finalize configuration for missing fields,
+                custom_metadata or an explicit filename. The default name includes the
+                FinalizedFile prefix, model, task, target and timestamp.
         """
-        if self.kind == MLTaskKeys.BINARY_IMAGE_CLASSIFICATION and not isinstance(finalize_config, FinalizeBinaryImageClassification):
-            _LOGGER.error(f"For task {self.kind}, expected finalize_config of type 'FinalizeBinaryImageClassification', but got '{type(finalize_config).__name__}'.")
-            raise TypeError()
-        elif self.kind == MLTaskKeys.MULTICLASS_IMAGE_CLASSIFICATION and not isinstance(finalize_config, FinalizeMultiClassImageClassification):
-            _LOGGER.error(f"For task {self.kind}, expected finalize_config of type 'FinalizeMultiClassImageClassification', but got '{type(finalize_config).__name__}'.")
-            raise TypeError()
-        elif self.kind == MLTaskKeys.BINARY_SEGMENTATION and not isinstance(finalize_config, FinalizeBinarySegmentation):
-            _LOGGER.error(f"For task {self.kind}, expected finalize_config of type 'FinalizeBinarySegmentation', but got '{type(finalize_config).__name__}'.")
-            raise TypeError()
-        elif self.kind == MLTaskKeys.MULTICLASS_SEGMENTATION and not isinstance(finalize_config, FinalizeMultiClassSegmentation):
-            _LOGGER.error(f"For task {self.kind}, expected finalize_config of type 'FinalizeMultiClassSegmentation', but got '{type(finalize_config).__name__}'.")
-            raise TypeError()
-                
-        self._save_finalized_artifact(finalize_config=finalize_config)
+        self._save_finalized_artifact(finalize_config)
