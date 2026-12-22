@@ -29,6 +29,8 @@ class DragonDataset(_BaseTabularDataset):
     All schema features must be present and may appear in any order. The one
     column outside the schema is the target. Autoencoders use a zero-valued
     dummy target and ignore extra columns with a warning when verbose >= 1.
+    Binary and multiclass classification splits preserve class proportions
+    by default. Other tasks always use random splits.
     """
     def __init__(self,
                  pandas_df: pandas.DataFrame,
@@ -40,7 +42,8 @@ class DragonDataset(_BaseTabularDataset):
                  test_size: Optional[float] = 0.1,
                  class_map: Optional[dict[str,int]]=None,
                  random_state: int = 42,
-                 verbose: int = 2):
+                 verbose: int = 2,
+                 stratify: bool = True):
         """
         Args:
             pandas_df (pandas.DataFrame):
@@ -71,10 +74,17 @@ class DragonDataset(_BaseTabularDataset):
                 - 1: Warnings
                 - 2: Info
                 - 3: Detailed process info
+            stratify (bool):
+                For binary and multiclass classification, preserve the observed
+                class proportions as closely as possible in each enabled split.
+                Both holdout counts round up independently from the original
+                row count. Set False for random split behavior.
+                Other tasks ignore this parameter.
 
         Raises:
             ValueError: If features are missing, names are duplicated, or a task
-                other than autoencoding has zero or multiple target columns.
+                other than autoencoder has zero or multiple target columns. Also
+                raised if a stratified split cannot include every observed class.
         """
         super().__init__()
         
@@ -138,9 +148,11 @@ class DragonDataset(_BaseTabularDataset):
         
         # --- 3. Split Data ---
         features_df = pandas_df[self._feature_names]
+        is_classification = kind in (MLTaskKeys.BINARY_CLASSIFICATION, MLTaskKeys.MULTICLASS_CLASSIFICATION)
         
         X_train, X_val, X_test, y_train, y_val, y_test = self._perform_random_splits(
-            features_df, target_series, test_size, validation_size, random_state
+            features_df, target_series, test_size, validation_size, random_state,
+            stratify=stratify if is_classification else False
         )
         del features_df, target_series, pandas_df
         
@@ -185,38 +197,44 @@ class DragonDataset(_BaseTabularDataset):
         self._attach_scalers_to_datasets()
         
         # --- 8. Set class map if classification ---
-        if self.kind in [MLTaskKeys.BINARY_CLASSIFICATION, MLTaskKeys.MULTICLASS_CLASSIFICATION]:
+        if is_classification:
             if class_map is None:
                 if verbose >= 1:
                     _LOGGER.warning("No class map provided for classification task at initialization. Use `.set_class_map()`.")
                 self.class_map = dict()
             else:
-                self.set_class_map(class_map)
+                self.set_class_map(class_map, verbose=verbose)
         else:
             self.class_map = dict()
 
-    def set_class_map(self, class_map: dict[str, int], force_overwrite: bool=False) -> None:
+    def set_class_map(self, class_map: dict[str, int], 
+                      force_overwrite: bool=False,
+                      verbose: int = 2) -> None:
         if self.kind not in [MLTaskKeys.BINARY_CLASSIFICATION, MLTaskKeys.MULTICLASS_CLASSIFICATION]:
-            _LOGGER.warning("Class Map is for classifications tasks only.")
+            if verbose >= 1:
+                _LOGGER.warning("Class Map is for classifications tasks only.")
             return
         
         if self.class_map:
             warning_message = "Class map was previously set."
             if not force_overwrite:
                 warning_message += " Use `force_overwrite=True` to set new values."
-                _LOGGER.warning(warning_message)
+                if verbose >= 1:
+                    _LOGGER.warning(warning_message)
                 return
             else:
                 warning_message += ". Setting new values..."
-                _LOGGER.warning(warning_message)
+                if verbose >= 1:
+                    _LOGGER.warning(warning_message)
         
         self.class_map = class_map
         try:
             sorted_items = sorted(class_map.items(), key=lambda item: item[1])
             class_list = [item[0] for item in sorted_items]
-        except Exception as e:
-            _LOGGER.error(f"Could not sort class map. Ensure it is a dict of {str: int}. Error: {e}")
-            raise TypeError()
+        except Exception as exc:
+            message = f"Could not sort class_map. Expected a dict[str, int]. Error: {exc}"
+            _LOGGER.error(message)
+            raise TypeError(message) from exc
         else:
             self.classes = class_list
         
@@ -226,8 +244,11 @@ class DragonDataset(_BaseTabularDataset):
             self._val_ds._classes, self._val_ds._class_map = class_list, class_map
         if self._test_ds:
             self._test_ds._classes, self._test_ds._class_map = class_list, class_map
-            
-        _LOGGER.info(f"Class map set for dataset '{self.id}' and its subsets:\n{class_map}")
+        
+        if verbose >= 3:
+            _LOGGER.info(f"Class map set for dataset '{self.id}' and its subsets:\n{class_map}")
+        elif verbose >= 2:
+            _LOGGER.info(f"Class map set for dataset '{self.id}' and its subsets.")
     
     @property
     def number_of_classes(self) -> int:

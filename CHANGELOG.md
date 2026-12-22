@@ -4,6 +4,31 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
+## [29.4.0] 2026-12-23
+
+### Changed
+
+- datasetmaster
+    - `DragonDataset` now defaults to `stratify=True` for binary and multiclass classification. Each enabled split must contain every observed class. Set `stratify=False` to reproduce the previous random splits with the same seed. Regression, diffusion and autoencoder tasks ignore this parameter.
+
+- models_transformers
+    - **Breaking change**. `DragonTextClassifier.make_dataset()` now takes `pandas_df`, `text_column`, `target_column` and `class_map` in place of separate text and label sequences. It returns a named tuple of `train_dataset`, `validation_dataset` and `test_dataset`. Each split retains its source row positions and pandas index labels.
+    - Validation and test fractions default to 0.2 and 0.1 of the original rows. Set either to `None` or zero for an empty split. Set both to `None` to keep an existing partition in input order. Class proportions are preserved by default with `stratify=True`.
+    - The classifier validates labels and split sizes before tokenizing. `max_length` must leave space for at least one text token between the special tokens.
+
+- NLP
+    - **Breaking change**. Replace `embedding_model_name` with `embedding_model` in `DragonNLP`. Pass a Hugging Face ID, a local directory or a ZIP archive containing one SentenceTransformer model. All sources require `modules.json`. Plain Transformer checkpoints that rely on automatic pooling are rejected.
+    - **Refitting required**. Older DragonNLP states lack the encoder fingerprint. Refit and save them with the new version before using `load()`.
+
+### Added
+
+- models_transformers
+    - `DragonTextClassifier.kind` provides the binary or multiclass task for `DragonTrainer` based on the number of output logits.
+
+- NLP
+    - `DragonNLP.load(..., embedding_model=...)` can locate the same encoder on another computer. The original source can be unavailable. Local directories and ZIP archives load offline. ZIP extraction is temporary.
+    - Saved states and their JSON reports include the verified source, embedding dimensions, SHA-256 fingerprint and Hub revision when available. Encoder weights stay external. Initialization checks the model configuration, tokenizer, prompts and weights against the fitted fingerprint, even when the source is unchanged. With `initialize_embeddings=False`, verification runs on `initialize_embedding_model()`.
+
 ## [29.3.2] 2026-12-22
 
 ### Added

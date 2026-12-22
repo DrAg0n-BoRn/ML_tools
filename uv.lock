@@ -628,7 +628,7 @@ wheels = [
 
 [[package]]
 name = "dragon-ml-toolbox"
-version = "29.3.2"
+version = "29.4.0"
 source = { editable = "." }
 dependencies = [
     { name = "colorlog" },

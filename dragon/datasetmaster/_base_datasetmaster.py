@@ -10,6 +10,7 @@ from sklearn.model_selection import train_test_split
 from ..IO import save_list_strings, save_json
 from ..scaler import DragonScaler
 from ..schema import FeatureSchema
+from .._dataset_preparation import _split_classification_indices
 
 from ..path_manager import make_fullpath, sanitize_filename
 from .._core import get_logger
@@ -285,25 +286,31 @@ class _BaseDatasetMaker[DatasetType: Dataset, ClassValue](ABC):
                                target_data: Union[pandas.Series, pandas.DataFrame], 
                                test_size: float, 
                                validation_size: float, 
-                               random_state: int) -> tuple:
-        # Split positions, not feature matrices. Match sklearn's original
-        # two-stage permutation, including order and rounding of split sizes.
-        indices = numpy.arange(len(features_df))
-        empty_indices = indices[:0]
-        if test_size > 0.0:
-            train_val_indices, test_indices = train_test_split(
-                indices, test_size=test_size, random_state=random_state
-            )
+                               random_state: int,
+                               stratify: bool = False) -> tuple:
+        """Split aligned row positions, optionally stratifying a single classification target."""
+        if stratify is False:
+            # Preserve the original two-stage permutation and rounding for random splits.
+            indices = numpy.arange(len(features_df))
+            empty_indices = indices[:0]
+            if test_size > 0.0:
+                train_val_indices, test_indices = train_test_split(
+                    indices, test_size=test_size, random_state=random_state
+                )
+            else:
+                train_val_indices, test_indices = indices, empty_indices
+
+            if validation_size > 0.0:
+                val_split_size = validation_size / (1.0 - test_size)
+                train_indices, val_indices = train_test_split(
+                    train_val_indices, test_size=val_split_size, random_state=random_state
+                )
+            else:
+                train_indices, val_indices = train_val_indices, empty_indices
         else:
-            train_val_indices, test_indices = indices, empty_indices
-        
-        if validation_size > 0.0:
-            val_split_size = validation_size / (1.0 - test_size)
-            train_indices, val_indices = train_test_split(
-                train_val_indices, test_size=val_split_size, random_state=random_state
+            train_indices, val_indices, test_indices = _split_classification_indices(
+                target_data.to_numpy(), validation_size, test_size, random_state, stratify
             )
-        else:
-            train_indices, val_indices = train_val_indices, empty_indices
 
         if test_size == 0.0 and validation_size == 0.0:
             X_train, y_train = features_df, target_data

@@ -1,13 +1,16 @@
 """Validation for the fitted DragonNLP state stored in joblib files."""
 
+import re
 from typing import TYPE_CHECKING, Any
+
 import numpy as np
 import polars as pl
-from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.decomposition import TruncatedSVD
+from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.preprocessing import StandardScaler
 
 from .._core import get_logger
+from ._embedding_source import is_commit
 
 if TYPE_CHECKING:
     from ._dragon_nlp import DragonNLP
@@ -23,12 +26,42 @@ def validate_saved_state(cls: type["DragonNLP"], state: object) -> None:
         _LOGGER.error("Invalid DragonNLP state: expected a dictionary.")
         raise ValueError()
 
-    try:
-        config, artifacts, schema = state["config"], state["artifacts"], state["schema"]
-        if not all(isinstance(item, dict) for item in (config, artifacts, schema)):
-            _LOGGER.error("Invalid DragonNLP state: config, artifacts, and schema must be dictionaries.")
-            raise ValueError()
+    config, artifacts, schema = state.get("config"), state.get("artifacts"), state.get("schema")
+    if not isinstance(config, dict) or not isinstance(artifacts, dict) or not isinstance(schema, dict):
+        _LOGGER.error("Invalid DragonNLP state: config, artifacts, and schema must be dictionaries.")
+        raise ValueError()
 
+    if "embedding_model_name" in config or "embedding_model_fingerprint" not in artifacts:
+        message = "Missing encoder identity or legacy DragonNLP configuration. Refit DragonNLP with embedding_model."
+        _LOGGER.error(message)
+        raise ValueError(message)
+
+    source = config.get("embedding_model")
+    fingerprint = artifacts["embedding_model_fingerprint"]
+    repo = artifacts.get("embedding_model_repo_id")
+    revision = artifacts.get("embedding_model_revision")
+    if not isinstance(source, str) or not source.strip():
+        message = "embedding_model must be a nonempty string."
+        _LOGGER.error(message)
+        raise ValueError(message)
+    if not isinstance(fingerprint, str) or not re.fullmatch("[0-9a-f]{64}", fingerprint):
+        message = "Invalid embedding model fingerprint."
+        _LOGGER.error(message)
+        raise ValueError(message)
+    if "embedding_model_repo_id" not in artifacts or (
+        repo is not None and (not isinstance(repo, str) or not repo.strip())
+    ):
+        message = "Missing or invalid embedding model repository."
+        _LOGGER.error(message)
+        raise ValueError(message)
+    if "embedding_model_revision" not in artifacts or (
+        revision is not None and (repo is None or not is_commit(revision))
+    ):
+        message = "Missing or invalid embedding model revision."
+        _LOGGER.error(message)
+        raise ValueError(message)
+
+    try:
         requested_components = config["svd_components"]
         cls._validate_svd_components(requested_components)
         cls._validate_columns(schema["text_columns"])
@@ -97,7 +130,7 @@ def validate_saved_state(cls: type["DragonNLP"], state: object) -> None:
                     _LOGGER.error(f"invalid statistics scaler attribute: {attribute}")
                     raise ValueError()
 
-            if np.any(scaler.var_ < 0) or np.any(scaler.scale_ <= 0): # type: ignore
+            if np.any(np.asarray(scaler.var_) < 0) or np.any(np.asarray(scaler.scale_) <= 0):
                 _LOGGER.error("statistics scaler variance/scale must be nonnegative/positive")
                 raise ValueError()
 
@@ -105,7 +138,7 @@ def validate_saved_state(cls: type["DragonNLP"], state: object) -> None:
             if (
                 sample_count.ndim != 0
                 or not np.isfinite(sample_count)
-                or sample_count <= 0
+                or sample_count.item() <= 0
             ):
                 _LOGGER.error("invalid statistics scaler training sample count")
                 raise ValueError()
@@ -243,7 +276,7 @@ def validate_saved_state(cls: type["DragonNLP"], state: object) -> None:
             _LOGGER.error("Feature names do not match the reconstructed unique names.")
             raise ValueError()
 
-        expected_schema = dict(zip(expected_names, expected_dtypes))
+        expected_schema = dict(zip(expected_names, expected_dtypes, strict=True))
         if not isinstance(schema["dtypes"], dict) or schema["dtypes"] != expected_schema:
             _LOGGER.error("Feature dtypes do not match the fitted artifacts.")
             raise ValueError()

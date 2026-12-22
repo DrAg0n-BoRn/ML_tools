@@ -1,21 +1,27 @@
 from numbers import Integral
+from pathlib import Path
+from typing import Literal, Optional, Union
+
 import numpy as np
 import pandas as pd
 import polars as pl
-from typing import Union, Optional, Literal
-from pathlib import Path
-from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.decomposition import TruncatedSVD
+from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.preprocessing import StandardScaler
 
-from ..serde import serialize_object_filename, deserialize_object
+from ..serde import deserialize_object, serialize_object_filename
 
-from ..IO import save_json, save_list_strings
 from .._core import get_logger
 from .._helpers._filenames import _validate_filename
+from ..IO import save_json, save_list_strings
 
+from ._embedding_source import (
+    embedding_directory,
+    hub_revision,
+    model_origin,
+    normalize_embedding_model,
+)
 from ._state_validation import validate_saved_state
-
 
 _LOGGER = get_logger("NLP Embedder")
 
@@ -23,9 +29,11 @@ _LOGGER = get_logger("NLP Embedder")
 # Main dependency
 try:
     from sentence_transformers import SentenceTransformer
+
+    from ._embedding_fingerprint import embedding_fingerprint
 except ImportError:
     _LOGGER.error("NLP dependencies missing. Install them using the extra 'dragon-ml-toolbox[nlp]'.")
-    raise ImportError()
+    raise
 
 
 __all__ = [
@@ -49,11 +57,25 @@ class DragonNLP:
     - Input columns and feature order are learned once per successful fit.
     - Additional inference columns are ignored; missing required columns fail. 
     - A failed refit leaves the previously fitted artifacts intact.
+
+    ### Example:
     
+    ```python
+    nlp = DragonNLP(text_columns=["review"], embedding_model=Path("models/encoder.zip"))
+    nlp.initialize_embedding_model()
+    features = nlp.fit_transform(train_df)
+    nlp.save(directory="results")
+
+    # Use a local copy of the same model on another machine.
+    restored = DragonNLP.load("results/dragon_nlp.joblib",
+                                embedding_model=Path("models/encoder"),
+                                initialize_embeddings=True)
+    test_features = restored.transform(test_df)
+    ```
     """
-    def __init__(self, *,
+    def __init__(self,
                  text_columns: Union[list[str], tuple[str, ...], None],
-                 embedding_model_name: str = "all-MiniLM-L6-v2",
+                 embedding_model: Union[str, Path] = "all-MiniLM-L6-v2",
                  svd_components: int = 30,
                  strategy: Literal["concat", "independent"] = "concat",
                  batch_size: int = 32,
@@ -67,11 +89,11 @@ class DragonNLP:
         
         Args:
             text_columns (list[str] | tuple[str, ...] | None): Explicit ordered columns, or None to discover all String columns during fitting.
-            embedding_model_name (str): The HuggingFace model string. 
-                - 'all-MiniLM-L6-v2' A small, fast model with 384 dimensions, ~80 MB
-                - 'all-mpnet-base-v2' The gold standard for medium-sized models with 768 dimensions, ~420 MB
-                - 'BAAI/bge-large-en-v1.5' A large, high-quality model with 1024 dimensions, ~1.4 GB. Requires GPU for speed.
-                - 'hkunlp/instructor-xl' A massive, high-quality model with 768 dimensions, ~5.0 GB. Requires GPU.
+            embedding_model (str | Path): Hugging Face model ID such as 'all-MiniLM-L6-v2'
+                or 'BAAI/bge-large-en-v1.5', a local model directory, or a trusted ZIP
+                containing one complete model. All sources require a SentenceTransformer
+                modules.json file. Pass a Path for an unambiguously local source.
+                Call initialize_embedding_model() before fitting.
             svd_components (int): Maximum number of lexical features per text group,
                 from 1 to 100 inclusive. For two or more fitted terms,
                 the SVD width is the smallest of this limit, the training row count,
@@ -98,7 +120,7 @@ class DragonNLP:
             self._validate_columns(text_columns)
 
         self._text_columns = None if text_columns is None else tuple(text_columns)
-        self.embedding_model_name = embedding_model_name
+        self.embedding_model = normalize_embedding_model(embedding_model)
         self.svd_components = svd_components
         self.strategy = strategy
         self.batch_size = batch_size
@@ -113,7 +135,8 @@ class DragonNLP:
         self._svd_transformers = {}
         self._statistics_scaler = None
         self._embedding_model = None
-        self._initialized_embedding_model_name = None
+        self._initialized_source = None
+        self._embedding_metadata = {}
         self._fitted_state = None
         self._is_fitted = False
     
@@ -147,9 +170,6 @@ class DragonNLP:
     def _validate_config(self):
         if self._text_columns is not None:
             self._validate_columns(self._text_columns)
-        if not isinstance(self.embedding_model_name, str) or not self.embedding_model_name.strip():
-            _LOGGER.error("embedding_model_name must be a nonempty string.")
-            raise ValueError()
         if self.strategy not in ("concat", "independent"):
             _LOGGER.error("strategy must be 'concat' or 'independent'.")
             raise ValueError()
@@ -176,7 +196,7 @@ class DragonNLP:
     def _config(self):
         return {
             "text_columns": list(self._text_columns) if self._text_columns is not None else None,
-            "embedding_model_name": self.embedding_model_name,
+            "embedding_model": self.embedding_model,
             "svd_components": int(self.svd_components),
             "strategy": self.strategy,
             "batch_size": int(self.batch_size),
@@ -187,38 +207,79 @@ class DragonNLP:
             "tfidf_dtype": self.tfidf_dtype
         }
     
-    def initialize_embedding_model(self, 
-                                   device: str = "cpu") -> None:
+    def initialize_embedding_model(self, device: str = "cpu") -> None:
         """
-        Loads the SentenceTransformer embedding model onto the specified device.
+        Load the configured encoder and verify its identity against any fitted state.
+
+        Local directories and ZIP archives load offline. ZIPs can contain the model
+        at the root or in a subdirectory. They are extracted temporarily and limited
+        to 10,000 entries, 32 GiB uncompressed and a 4 MiB modules.json.
+        Use trusted models only.
         
+        Plain Transformers checkpoints without modules.json raise ValueError.
+
+        The fingerprint covers model settings, tokenizer, prompts, weights and buffers.
+        It is computed once per initialization. An incompatible encoder raises
+        ValueError before replacing the current encoder.
+
         Args:
             device (str): Device to load the embedding model on ('cpu', 'cuda', 'mps').
         """
-        # initialize the embedding model
-        _LOGGER.info(f"Loading SentenceTransformer model: {self.embedding_model_name} on {device}")
+        source = normalize_embedding_model(self.embedding_model)
+        fitted = self._fitted_state["artifacts"] if self._fitted_state is not None else None
+        _LOGGER.info(f"Loading SentenceTransformer model: {source} on {device}")
         try:
-            self._embedding_model = SentenceTransformer(self.embedding_model_name, device=device)
+            with embedding_directory(source) as directory:
+                if directory is None:
+                    repo = source if "/" in source else f"sentence-transformers/{source}"
+                    revision = None
+                    if fitted is not None and fitted["embedding_model_repo_id"] == repo:
+                        revision = fitted["embedding_model_revision"]
+                    revision = hub_revision(repo, revision)
+                    model = SentenceTransformer(repo, device=device, revision=revision, trust_remote_code=False)
+                else:
+                    repo, revision = model_origin(directory)
+                    if repo is None and fitted is not None:
+                        repo, revision = fitted["embedding_model_repo_id"], fitted["embedding_model_revision"]
+                    model = SentenceTransformer(str(directory), device=device,
+                                                local_files_only=True, trust_remote_code=False)
+                    # SentenceTransformer applies this override only when given the Hub ID.
+                    if repo in ("hkunlp/instructor-base", "hkunlp/instructor-large", "hkunlp/instructor-xl"):
+                        model.set_pooling_include_prompt(False)
+                fingerprint = embedding_fingerprint(model)
         except Exception as e:
-            _LOGGER.error(f"Error loading SentenceTransformer model: {e}")
+            _LOGGER.error(f"Error loading SentenceTransformer model '{source}': {e}")
             raise
-        else:
-            self._initialized_embedding_model_name = self.embedding_model_name
-            
-    def _require_embedding_model(self, expected_name=None):
+
+        if fitted is not None and fingerprint != fitted["embedding_model_fingerprint"]:
+            message = (f"Embedding model fingerprint mismatch for '{source}'. "
+                       "Use the encoder used during fitting or fit a new DragonNLP instance.")
+            _LOGGER.error(message)
+            raise ValueError(message)
+
+        self.embedding_model = source
+        self._initialized_source = source
+        self._embedding_model = model
+        self._embedding_metadata = {
+            "embedding_model_fingerprint": fingerprint,
+            "embedding_model_repo_id": repo,
+            "embedding_model_revision": revision,
+        }
+        if self._fitted_state is not None:
+            # Only a verified override becomes the default for subsequent saves.
+            self._fitted_state["config"]["embedding_model"] = source
+            self._fitted_state["artifacts"].update(self._embedding_metadata)
+
+    def _require_embedding_model(self):
         if self._embedding_model is None:
             _LOGGER.error(
                 "Embedding model is not initialized. Call initialize_embedding_model() before fitting or transforming nonempty data."
             )
             raise RuntimeError()
-        if self._initialized_embedding_model_name not in (None, self.embedding_model_name):
-            _LOGGER.error(
-                "Embedding model name changed after initialization. Initialize the configured model before fitting."
-            )
+        if self._initialized_source != self.embedding_model:
+            _LOGGER.error("embedding_model changed. Call initialize_embedding_model() before fitting or transforming.")
             raise ValueError()
-        if expected_name is not None and self.embedding_model_name != expected_name:
-            _LOGGER.error("Embedding model name changed after fitting. Refit before transform().")
-            raise ValueError()
+        return self._embedding_model
     
     def _require_fitted(self):
         if not self._is_fitted or self._fitted_state is None:
@@ -252,8 +313,11 @@ class DragonNLP:
                 raise ValueError()
             
         # Avoid converting unrelated pandas object columns during inference.
-        selected = df.loc[:, list(columns)] if is_pandas and columns is not None else df
-        pl_df: pl.DataFrame = pl.from_pandas(selected) if is_pandas else selected # type: ignore
+        if isinstance(df, pd.DataFrame):
+            selected = df.loc[:, list(columns)] if columns is not None else df
+            pl_df = pl.from_pandas(selected)
+        else:
+            pl_df = df
         if columns is None:
             columns = tuple(c for c, dtype in pl_df.schema.items() if dtype == pl.String)
             if not columns:
@@ -269,7 +333,7 @@ class DragonNLP:
             values = pl_df.get_column(name).alias("__dragon_text")
             string_type = values.dtype.base_type() in (pl.String, pl.Null, pl.Categorical, pl.Enum)
             if not string_type and values.null_count() != len(values):
-                _LOGGER.error("Text column {name!r} has dtype {values.dtype}; convert non-null values to strings explicitly.")
+                _LOGGER.error(f"Text column {name!r} has dtype {values.dtype}. Convert non-null values to strings explicitly.")
                 raise TypeError()
             normalized[name] = values.cast(pl.String).fill_null("").alias(name)
             
@@ -336,11 +400,11 @@ class DragonNLP:
         return DragonNLP._float32_frame(values, statistics.columns)
     
     def _generate_embeddings(self, col_name, text_list, verbose, expected_dim=None):
-        self._require_embedding_model()
+        model = self._require_embedding_model()
         if verbose > 2:
             _LOGGER.info(f"Generating dense embeddings for: {col_name}")
             
-        embeddings = np.asarray(self._embedding_model.encode( # type: ignore
+        embeddings = np.asarray(model.encode(
             text_list,
             batch_size=int(self.batch_size),
             show_progress_bar=verbose > 1,
@@ -545,6 +609,7 @@ class DragonNLP:
                 "svd_transformers": svds,
                 "lexical_modes": modes,
                 "embedding_dimensions": embedding_dimensions,
+                **self._embedding_metadata,
                 "statistics_scaler": statistics_scaler,
             },
             "schema": {
@@ -582,7 +647,7 @@ class DragonNLP:
         
         # Fail early for nonempty input, before running any feature extraction.
         if isinstance(df, (pd.DataFrame, pl.DataFrame)) and len(df):
-            self._require_embedding_model(state["config"]["embedding_model_name"])
+            self._require_embedding_model()
         is_pandas, text_df, texts = self._to_polars_and_texts(
             df, columns=state["schema"]["text_columns"], strategy=state["config"]["strategy"]
         )
@@ -638,8 +703,9 @@ class DragonNLP:
         Save fitted artifacts and schema, plus an informational JSON sidecar.
 
         Use a filename without dots, apart from the optional .joblib extension.
-        The encoder weights are not included. Use the same model identifier or
-        stable local model directory when reinitializing after loading.
+        The state stores the last verified embedding source, its fingerprint and
+        the Hub revision when available. Encoder weights and ZIP contents stay
+        external. The JSON file is informational and is not needed for loading.
         """
         _validate_filename(filename, ".joblib")
         state = self._require_fitted()
@@ -655,7 +721,11 @@ class DragonNLP:
         info = {
             "description": "DragonNLP Serialized State",
             "output_dtype": "float32",
-            "embedding_model_name": state["config"]["embedding_model_name"],
+            "embedding_model": state["config"]["embedding_model"],
+            "embedding_model_fingerprint": state["artifacts"]["embedding_model_fingerprint"],
+            "embedding_model_repo_id": state["artifacts"]["embedding_model_repo_id"],
+            "embedding_model_revision": state["artifacts"]["embedding_model_revision"],
+            "embedding_dimensions": state["artifacts"]["embedding_dimensions"],
             "fitted_columns": list(state["schema"]["text_columns"]),
             "feature_names": list(state["schema"]["feature_names"]),
             "lexical_modes": state["artifacts"]["lexical_modes"],
@@ -687,17 +757,24 @@ class DragonNLP:
     def load(cls, 
              file_path: Union[str, Path],
              verbose: bool = True,
-             *,
-             initialize_embeddings: bool = False, 
-             device: str = "cpu") -> 'DragonNLP':
+             initialize_embeddings: bool = False,
+             device: str = "cpu",
+             embedding_model: Optional[Union[str, Path]] = None) -> 'DragonNLP':
         """
-        Load fitted state; optionally initialize the encoder on device.
+        Load a trusted fitted state, optionally selecting a new location for the same encoder.
+
+        A supplied source replaces the saved location before any model files are
+        accessed. Verification runs during initialization, including when deferred
+        until initialize_embedding_model(). Re-saving uses the new location only
+        after verification. Older states without a fingerprint require refitting.
         
         Args:
             file_path (str | Path): Path to the serialized DragonNLP state.
             verbose (bool): If True, prints loading information.
             initialize_embeddings (bool): If True, initializes the SentenceTransformer model on the specified device.
             device (str): Device to load the embedding model on ('cpu', 'cuda', 'mps').
+            embedding_model (str | Path | None): Optional Hub ID, local directory
+                or ZIP archive. Omit to reuse the saved source.
             
         Returns:
             DragonNLP: A DragonNLP instance with the fitted state loaded.
@@ -713,7 +790,10 @@ class DragonNLP:
 
         # Reconstruct the instance using the successful fit's configuration.
         try:
-            instance = cls(**state["config"])
+            config = state["config"].copy()
+            if embedding_model is not None:
+                config["embedding_model"] = embedding_model
+            instance = cls(**config)
         except (TypeError, ValueError) as exc:
             _LOGGER.error(f"Failed to reconstruct DragonNLP instance from saved configuration: {exc}")
             raise ValueError() from exc

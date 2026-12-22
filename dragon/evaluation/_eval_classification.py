@@ -153,7 +153,7 @@ def _save_roc_and_threshold(y_true_binary: np.ndarray, y_score: np.ndarray, clas
                 f"False Positive Rate (FPR): {fpr[best_index]:.6f}\n"
             )
             threshold_path.write_text(file_content, encoding="utf-8")
-            _LOGGER.info(f"📝 Optimal threshold saved as '{threshold_path.name}'")
+            # _LOGGER.info(f"📝 Optimal threshold saved as '{threshold_path.name}'")
         except Exception as e:
             _LOGGER.warning(f"Could not calculate or save optimal threshold: {e}")
     else:

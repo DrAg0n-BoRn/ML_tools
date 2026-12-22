@@ -2,18 +2,21 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Self, cast
 
+import pandas as pd
 import torch
 from torch import nn
 
 from ..models._base_save_load import _ArchitectureHandlerMixin
 
+from ..keys._keys import MLTaskKeys
 from .._core import get_logger
 
-from ._text_data import _TextClassificationDataset
+from ._text_data import _TextDatasets
 
 
 _LOGGER = get_logger("Dragon Text Classifier")
 _CHECKPOINT = "distilbert/distilbert-base-uncased"
+
 
 # transformers dependency
 try:
@@ -39,8 +42,20 @@ class DragonTextClassifier(_ArchitectureHandlerMixin):
     The classification head learns the labels in the training dataset. The
     encoder is trainable by default. 
     
-    A Dragon FinalizedFile contains the trained
-    weights, encoder configuration, and tokenizer for offline inference.
+    A Dragon FinalizedFile contains the trained weights, encoder configuration, and tokenizer for offline inference.
+    
+    Example:
+    
+    ```python
+    model = DragonTextClassifier(num_classes=1, max_length=64)
+    classes = {"negative": 0, "positive": 1}
+    dataset = model.make_dataset(pandas_df=df,
+                                 text_column="review",
+                                 target_column="sentiment", 
+                                 class_map=classes)
+                                 
+    # Use dataset.train_dataset, dataset.validation_dataset and model.kind with DragonTrainer.
+    ```
     """
     def __init__(self,
                  num_classes: int,
@@ -61,22 +76,14 @@ class DragonTextClassifier(_ArchitectureHandlerMixin):
             max_length (int):
                 Number of tokens per example, including the classification and
                 separator tokens. Longer texts are truncated and shorter texts
-                are padded on the right. Must fit the encoder's position limit.
+                are padded on the right. Must leave room for at least one text
+                token and fit the encoder's position limit.
             freeze_backbone (bool):
                 If True, train only the classification head. Defaults to False.
             _architecture (dict | None):
                 Used internally by Dragon's architecture and finalized-file loaders.
                 They supply the saved encoder configuration and tokenizer here to
                 reconstruct the model offline. Omit when creating a model for training.
-
-        Install dragon-ml-toolbox[ML,transformers] to train with DragonTrainer.
-
-        Example:
-            model = DragonTextClassifier(num_classes=1, max_length=64)
-            classes = {"negative": 0, "positive": 1}
-            train_dataset = model.make_dataset(train_texts, train_labels, class_map=classes)
-            val_dataset = model.make_dataset(val_texts, val_labels, class_map=classes)
-            # Use train and val datasets with DragonTrainer.
         """
         super().__init__()
 
@@ -84,8 +91,8 @@ class DragonTextClassifier(_ArchitectureHandlerMixin):
             message = "num_classes must be a positive integer."
             _LOGGER.error(message)
             raise ValueError(message)
-        if type(max_length) is not int or max_length < 2:
-            message = "max_length must be an integer of at least 2."
+        if type(max_length) is not int or max_length < 3:
+            message = "max_length must allow at least 3 tokens (CLS, text and SEP)."
             _LOGGER.error(message)
             raise ValueError(message)
         if weights is not None and _architecture is not None:
@@ -138,8 +145,8 @@ class DragonTextClassifier(_ArchitectureHandlerMixin):
                 raise
 
         special_count = self._tokenizer.num_special_tokens_to_add(False)
-        if not special_count <= max_length <= config.max_position_embeddings:
-            message = (f"max_length must be between {special_count} and {config.max_position_embeddings} "
+        if not special_count < max_length <= config.max_position_embeddings:
+            message = (f"max_length must be between {special_count + 1} and {config.max_position_embeddings} "
                        f"for this tokenizer and encoder, got {max_length}.")
             _LOGGER.error(message)
             raise ValueError(message)
@@ -209,6 +216,11 @@ class DragonTextClassifier(_ArchitectureHandlerMixin):
         )
         self.train(self.training)
 
+    @property
+    def kind(self) -> str:
+        """Classification task to pass to DragonTrainer for this output head."""
+        return MLTaskKeys.BINARY_CLASSIFICATION if self.num_classes == 1 else MLTaskKeys.MULTICLASS_CLASSIFICATION
+
     def _tokenize(self, texts: str | Sequence[str]) -> torch.Tensor:
         """
         Encode one text or a batch using the model's tokenizer.
@@ -226,33 +238,64 @@ class DragonTextClassifier(_ArchitectureHandlerMixin):
             message = "texts must be a string or a sequence of strings."
             _LOGGER.error(message)
             raise TypeError(message)
-        if not texts:
-            return torch.empty((0, self.max_length), dtype=torch.long)
-
-        encodings = self._tokenizer.encode_batch(list(texts))
-        return torch.tensor([encoding.ids for encoding in encodings], dtype=torch.long)
+        # Bound temporary tokenizer allocations even when encoding a complete DataFrame.
+        batch_size = 1024
+        input_ids = torch.empty((len(texts), self.max_length), dtype=torch.long)
+        for start in range(0, len(texts), batch_size):
+            encodings = self._tokenizer.encode_batch(list(texts[start:start + batch_size]))
+            input_ids[start:start + batch_size] = torch.tensor([encoding.ids for encoding in encodings], dtype=torch.long)
+        return input_ids
 
     def make_dataset(self,
-                     texts: Sequence[str],
-                     labels: Sequence[str | int] | torch.Tensor,
-                     *,
+                     pandas_df: pd.DataFrame,
+                     text_column: str,
+                     target_column: str,
                      class_map: dict[str, int],
-                     target_name: str = "label") -> _TextClassificationDataset:
+                     validation_size: float | None = 0.2,
+                     test_size: float | None = 0.1,
+                     random_state: int = 42,
+                     stratify: bool = True,
+                     verbose: int = 2) -> _TextDatasets:
         """
-        Tokenize a labeled split for DragonTrainer.
+        Prepare training, validation and test datasets from a labeled DataFrame.
+
+        Both fractions refer to the original row count and round up independently.
+        Test rows are selected first, then validation rows. At least one training
+        row must remain. With both splits disabled, training retains the input order.
 
         Args:
-            texts (Sequence[str]): One text per example.
-            labels (Sequence[str | int] | torch.Tensor): One class name or integer class ID per text.
-            class_map (dict[str, int]): Class names and their IDs. Use the same mapping for every split.
-            target_name (str): Name of the target in the dataset metadata.
+            pandas_df (pd.DataFrame): Nonempty frame with unique, single-level column
+                names. Extra columns are ignored.
+            text_column (str): Column containing one non-blank string per row.
+            target_column (str): Column of raw class names or integer IDs from class_map (mapping will be applied internally).
+            class_map (dict[str, int]): Names mapped to consecutive IDs starting at zero.
+                A single binary logit requires two classes. Otherwise supply one class per logit.
+            validation_size (float | None): Validation fraction. Use None or zero to disable.
+            test_size (float | None): Test fraction. Use None or zero to disable.
+            random_state (int): Seed for reproducible row selection.
+            stratify (bool): Preserve class proportions as closely as possible. Raises if an enabled split
+                cannot represent every observed class.
+            verbose (int): Warn about ignored columns at level 1 and report split sizes at level 2.
 
         Returns:
-            TextClassificationDataset: Token IDs, integer labels, and Dragon dataset metadata.
+            NamedTuple: A named tuple with train_dataset, validation_dataset and test_dataset.
+                Each dataset yields (token IDs, class ID) and exposes the original row positions in .indices and pandas index labels in .row_index. Disabled
+                splits are empty datasets. DragonTrainer.fit() needs nonempty validation.
+
+        Example:
+        ```python
+        train, validation, test = model.make_dataset(
+            df, "review", "sentiment", {"negative": 0, "positive": 1},
+            validation_size=0.2, test_size=0.3, stratify=True
+        )
+        ```
         """
-        return _TextClassificationDataset(self._tokenize(texts), labels, class_map=class_map,
-                                          target_name=target_name, num_classes=self.num_classes,
-                                          vocab_size=self.backbone.config.vocab_size)
+        return _TextDatasets.from_dataframe(
+            pandas_df=pandas_df, text_column=text_column, target_column=target_column,
+            class_map=class_map, validation_size=validation_size, test_size=test_size,
+            random_state=random_state, stratify=stratify, verbose=verbose,
+            tokenize=self._tokenize, num_classes=self.num_classes, vocab_size=self.backbone.config.vocab_size
+        )
 
     def train(self, mode: bool = True) -> Self:
         """Disable encoder dropout when all backbone parameters are frozen."""
