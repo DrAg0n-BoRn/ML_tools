@@ -4,6 +4,20 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
+## [29.3.2] 2026-12-22
+
+### Added
+
+- path_manager
+    - `DragonPathManager()` uses the working directory at initialization. Pass `root_directory` to select an existing directory or keep `anchor_file=__file__` to use a module's directory. Supplying both raises `ValueError`.
+    - In Kaggle notebooks, use `DragonPathManager(root_directory="/kaggle")` to register paths under both `input` and `working` with `strict_to_root=True`. Create output directories only under `working`.
+
+### Fixed
+
+- path_manager
+    - File anchors now preserve the module's actual location in PyInstaller and Nuitka applications, including entry points and nested packages.
+    - Fixed Nuitka bundle detection. `make_dirs()` skips paths inside either bundler's resource directory and allows external output directories even when the application is bundled.
+
 ## [29.3.1] 2026-12-21
 
 ### Fixed

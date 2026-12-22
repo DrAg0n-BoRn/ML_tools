@@ -1,10 +1,10 @@
-from typing import Optional, Union
-from pathlib import Path
+import builtins
 import sys
+from pathlib import Path
 
 from .._core import get_logger
 
-from ._path_tools import sanitize_filename
+from ._path_tools import make_fullpath, sanitize_filename
 
 
 _LOGGER = get_logger("Path Manager")
@@ -17,93 +17,86 @@ __all__ = [
 
 class DragonPathManager:
     """
-    Manages and stores a project's file paths, acting as a centralized
-    "path database". It supports both development mode and applications
-    bundled with Pyinstaller or Nuitka.
-    
-    All keys provided to the manager are automatically sanitized to ensure
-    they are valid Python identifiers. This allows for clean, attribute-style
-    access. The sanitization process involves replacing whitespace with
-    underscores and removing special characters.
+    Registers absolute project paths with attribute and dictionary access.
+
+    The default ROOT is the working directory at initialization. In a notebook,
+    this is the kernel's working directory, which may differ from the directory
+    containing the notebook. Use root_directory for a specific workspace or
+    anchor_file=__file__ for resources relative to a Python module.
+
+    Registered paths stay fixed when the working directory changes. Use
+    PM.ROOT / "name" when registering additional paths relative to ROOT.
     """
     def __init__(
         self,
-        anchor_file: str,
-        base_directories: Optional[list[str]] = None,
-        strict_to_root: bool = True
+        anchor_file: str | Path | None = None,
+        base_directories: list[str] | None = None,
+        strict_to_root: bool = True,
+        root_directory: str | Path | None = None
     ):
         """
-        Sets up the core paths for a project by anchoring to a specific file.
-
-        The manager automatically registers a 'ROOT' path, which points to the
-        root of the package, and can pre-register common subdirectories found
-        directly within that root.
+        Sets ROOT and registers optional subdirectories without creating them.
+        Call make_dirs() to create the registered directories.
 
         Args:
-            anchor_file (str): The path to a file within your package, typically
-                            the `__file__` of the script where DragonPathManager
-                            is instantiated. This is used to locate the
-                            package root directory.
-            base_directories (list[str] | None): An optional list of strings,
-                                                    where each string is the name
-                                                    of a subdirectory to register
-                                                    relative to the package root.
-            strict_to_root (bool): If True, checks that all registered paths are defined within the package ROOT.
+            anchor_file (str | Path | None): Use the file's parent as ROOT. Pass
+                __file__ in a module such as paths.py, including in PyInstaller
+                and Nuitka applications. Bundled modules may have virtual paths.
+            base_directories (list[str] | None): Subdirectory names to sanitize
+                and register under ROOT.
+            strict_to_root (bool): If True, reject paths outside ROOT.
+            root_directory (str | Path | None): Existing directory to use as ROOT.
+                Omit both root_directory and anchor_file to use Path.cwd().
+
+        Raises:
+            ValueError: Both anchor_file and root_directory were supplied.
+            FileNotFoundError: The specified root_directory does not exist.
+            TypeError: The specified root_directory is a file.
         """
-        resolved_anchor_path = Path(anchor_file).resolve()
-        self._package_name = resolved_anchor_path.parent.name
-        self._is_bundled, bundle_root = self._get_bundle_root()
+        if anchor_file is not None and root_directory is not None:
+            _LOGGER.error("Provide either anchor_file or root_directory. Omit both to use the working directory.")
+            raise ValueError()
+
+        if anchor_file is not None:
+            root = Path(anchor_file).expanduser().resolve().parent
+        elif root_directory is not None:
+            root = make_fullpath(root_directory, enforce="directory")
+        else:
+            root = Path.cwd().resolve()
+
+        self._bundle_root = self._get_bundle_root()
+        self._is_bundled = self._bundle_root is not None
         self._paths: dict[str, Path] = {}
         self._strict_to_root = strict_to_root
-
-        if self._is_bundled:
-            # In a PyInstaller/Nuitka bundle, the package is inside the temp _MEIPASS dir
-            package_root = Path(bundle_root) / self._package_name # type: ignore
-        else:
-            # In dev mode, the package root is the directory containing the anchor file.
-            package_root = resolved_anchor_path.parent
-
-        # Register the root of the package itself
-        self.ROOT = package_root
+        self.ROOT = root
 
         # Register all the base directories
         if base_directories:
             for dir_name in base_directories:
                 sanitized_dir_name = self._sanitize_key(dir_name)
                 self._check_underscore_key(sanitized_dir_name)
-                setattr(self, sanitized_dir_name, package_root / sanitized_dir_name)
+                setattr(self, sanitized_dir_name, root / sanitized_dir_name)
         
         # Signal that initialization is complete.
         self._initialized = True
     
-    def _get_bundle_root(self) -> tuple[bool, Optional[str]]:
-        """
-        Checks if the app is running in a PyInstaller or Nuitka bundle and returns the root path.
-        
-        Returns:
-            A tuple (is_bundled, bundle_root_path).
-        """
-        # --- PyInstaller Check ---
-        if getattr(sys, 'frozen', False) and hasattr(sys, '_MEIPASS'):
-            # The bundle root for PyInstaller is the temporary _MEIPASS directory
-            return True, sys._MEIPASS # type: ignore
-        
-        # --- Nuitka Check ---
-        elif '__nuitka_binary_dir' in sys.__dict__:
-            # For Nuitka, the root is the directory of the binary.
-            # Unlike PyInstaller's _MEIPASS, this is the final install location.
-            return True, sys.__dict__['__nuitka_binary_dir']
-            
-        # --- Not Bundled ---
-        else:
-            return False, None
+    def _get_bundle_root(self) -> Path | None:
+        """Locates bundled resources for make_dirs() independently of the project's ROOT."""
+        bundle_root = getattr(sys, "_MEIPASS", None)
+        if getattr(sys, "frozen", False) and bundle_root is not None:
+            return Path(bundle_root).resolve()
+
+        bundle_root = getattr(builtins, "__nuitka_binary_dir", None)
+        if bundle_root is None:
+            bundle_root = getattr(sys, "__nuitka_binary_dir", None)
+        return Path(bundle_root).resolve() if bundle_root is not None else None
         
     def _check_underscore_key(self, key: str) -> None:
         if key.startswith("_"):
             _LOGGER.error(f"Path key '{key}' cannot start with underscores.")
             raise ValueError()
 
-    def update(self, new_paths: dict[str, Union[str, Path]]) -> None:
+    def update(self, new_paths: dict[str, str | Path]) -> None:
         """
         Adds new paths in the manager.
 
@@ -128,14 +121,16 @@ class DragonPathManager:
         base_sanitized = sanitize_filename(key)
         return base_sanitized.replace("-", "_").replace(".", "_")
         
-    def make_dirs(self, keys: Optional[list[str]] = None, verbose: bool = False) -> None:
+    def make_dirs(self, 
+                  keys: list[str] | None = None, 
+                  verbose: bool = False) -> None:
         """
         Creates directory structures for registered paths in writable locations.
 
         This method identifies paths that are directories (no file suffix) and creates them on the filesystem.
 
-        In a bundled application, this method will NOT attempt to create directories inside the read-only app package, preventing crashes. It
-        will only operate on paths outside of the package (e.g., user data dirs).
+        PyInstaller and Nuitka applications skip paths inside the bundle.
+        An external ROOT can still be used for writable output directories.
 
         Args:
             keys (Optional[List[str]]): If provided, only the directories
@@ -154,22 +149,14 @@ class DragonPathManager:
         else:
             path_items = self._paths.items()
 
-        # Get the package root to check against.
-        package_root = self._paths.get("ROOT")
-
         for key, path in path_items:
             if path.suffix:  # It's a file, not a directory
                 continue
 
-            # --- CRITICAL CHECK ---
-            # Determine if the path is inside the main application package.
-            is_internal_path = package_root and path.is_relative_to(package_root)
-
-            if self._is_bundled and is_internal_path:
+            if self._bundle_root is not None and path.resolve().is_relative_to(self._bundle_root):
                 if verbose:
                     _LOGGER.warning(f"Skipping internal directory '{key}' in bundled app (read-only).")
                 continue
-            # -------------------------
 
             if verbose:
                 _LOGGER.info(f"📁 Ensuring directory exists for key '{key}': {path}")
@@ -229,7 +216,7 @@ class DragonPathManager:
         """Allows dictionary-style getting, e.g., PM['my_key']"""
         return self.__getattr__(key)
 
-    def __setitem__(self, key: str, value: Union[str, Path]):
+    def __setitem__(self, key: str, value: str | Path):
         """Allows dictionary-style setting, e.g., PM['my_key'] = path"""
         setattr(self, key, value)
 
@@ -280,7 +267,7 @@ class DragonPathManager:
             _LOGGER.error(f"'{type(self).__name__}' object has no attribute or path key '{sanitized_name}'")
             raise AttributeError()
     
-    def __setattr__(self, name: str, value: Union[str, Path, bool, dict, int, tuple]):
+    def __setattr__(self, name: str, value: str | Path | bool | dict | int | tuple | None):
         """Allows attribute-style setting of paths, e.g., PM.data = 'path/to/data'."""
         # Check for internal attributes, which are set directly on the object.
         if name.startswith('_'):
@@ -314,12 +301,9 @@ class DragonPathManager:
         # Resolve the new path
         new_path = Path(value).expanduser().resolve() # handles symlinks and relative paths
 
-        # --- STRICT CHECK ---
-        # Only check if strict mode is on
-        if self.__dict__.get("_strict_to_root", False) and sanitized_name != "ROOT":
-            if hasattr(self, "ROOT") and not new_path.is_relative_to(self.ROOT):
-                _LOGGER.error(f"Strict Mode Violation: '{name}' ({new_path}) is outside ROOT ({self.ROOT})")
-                raise ValueError()
+        if self._strict_to_root and sanitized_name != "ROOT" and not new_path.is_relative_to(self.ROOT):
+            _LOGGER.error(f"Strict Mode Violation: '{name}' ({new_path}) is outside ROOT ({self.ROOT})")
+            raise ValueError()
 
         # Store absolute Path.
         self._paths[sanitized_name] = new_path
@@ -335,7 +319,7 @@ class DragonPathManager:
         if hasattr(self, '_paths'):
             attrs.update(self._paths.keys())
             
-        return sorted(list(attrs))
+        return sorted(attrs)
     
     def __delitem__(self, key: str) -> None:
         """Prevents dictionary-style deletion of paths."""
