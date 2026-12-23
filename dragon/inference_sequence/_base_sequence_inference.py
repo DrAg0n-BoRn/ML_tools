@@ -13,6 +13,7 @@ from ..schema import FeatureSchema
 from ..schema._schema_validation import _resolve_schema_columns
 from ..ML_finalize_handler import FinalizedFileHandler
 from ..inference._base_inference import _CoreInferenceHandler, _ScalerMixin, _numpy_to_float_tensor
+from ..inference._batching import _predict_batches
 
 from .._core import get_logger
 from ..path_manager import make_fullpath, sanitize_filename
@@ -178,12 +179,33 @@ class _BaseSequenceInferenceHandler(_CoreInferenceHandler, _ScalerMixin, ABC):
 
         return scaled_features.to(self.device)
 
-    def predict_batch(self, features: Union[np.ndarray, torch.Tensor]) -> dict[str, torch.Tensor]:
-        """Core batch prediction method for sequences."""
+    def predict_batch(self, features: Union[np.ndarray, torch.Tensor],
+                      batch_size: int = 24,
+                      output_device: str | None = None) -> dict[str, torch.Tensor]:
+        """Predict complete sequences in input order, splitting only the sample axis.
+
+        Args:
+            features (np.ndarray | torch.Tensor): Shape (N, L, F) for N sequences
+                of length L with all F features in schema order. Exogenous models
+                select the exogenous columns after scaling.
+            batch_size (int): Positive maximum sequences per forward pass. Defaults to 24.
+            output_device (str | None): None keeps results on the model device.
+                Use "cpu" to offload each completed batch to host memory.
+
+        Returns:
+            dict[str, torch.Tensor]: One tensor per target name, with shape (N,)
+                for sequence-to-value tasks or (N, H) for H output steps in
+                sequence-to-sequence tasks. Continuous values use the original scale
+                and categorical values are class IDs.
+        """
         if features.ndim != 3:
             _LOGGER.error("Input for batch prediction must be a 3D array/tensor (batch_size, sequence_length, num_features).")
             raise ValueError()
         
+        return _predict_batches(features, self._predict_chunk, batch_size, output_device)
+
+    def _predict_chunk(self, features: Union[np.ndarray, torch.Tensor]) -> dict[str, torch.Tensor]:
+        """Scale, predict and decode one batch of full sequences."""
         if isinstance(features, np.ndarray):
             features_tensor = _numpy_to_float_tensor(features)
         else:
@@ -252,19 +274,23 @@ class _BaseSequenceInferenceHandler(_CoreInferenceHandler, _ScalerMixin, ABC):
         single_results = {key: value[0] for key, value in batch_results.items()}
         return single_results
     
-    def predict_batch_numpy(self, features: Union[np.ndarray, torch.Tensor]) -> dict[str, np.ndarray]:
+    def predict_batch_numpy(self, features: Union[np.ndarray, torch.Tensor],
+                            batch_size: int = 24) -> dict[str, np.ndarray]:
         """
-        Convenience wrapper for predict_batch that returns NumPy arrays.
+        Collect complete sequence predictions on the CPU in input order.
         
         Args:
-            features (np.ndarray | torch.Tensor): A 3D array/tensor of 
-                input sequences, shape (batch_size, sequence_length, num_features).
+            features (np.ndarray | torch.Tensor): Shape (N, L, F) for N sequences
+                of length L with all F features in schema order.
+            batch_size (int): Positive maximum sequences per forward pass. Defaults to 24.
         
         Returns:
-            A dictionary containing the de-scaled prediction as a NumPy array.
+            dict[str, np.ndarray]: One array per target name, with shape (N,) for
+                sequence-to-value tasks or (N, H) for H output steps. Values are
+                continuous predictions on the original scale or categorical class IDs.
         """
-        tensor_results = self.predict_batch(features)
-        numpy_results = {key: value.cpu().numpy() for key, value in tensor_results.items()}
+        tensor_results = self.predict_batch(features, batch_size=batch_size, output_device="cpu")
+        numpy_results = {key: value.numpy() for key, value in tensor_results.items()}
         return numpy_results
 
     def predict_numpy(self, features: Union[np.ndarray, torch.Tensor]) -> dict[str, np.ndarray]:

@@ -1,11 +1,13 @@
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from pathlib import Path
 from typing import Any, cast
 
 import numpy as np
+import pandas as pd
 import torch
 
 from ..inference import DragonInferenceHandler
+from ..inference._batching import _predict_batches
 from ..ML_finalize_handler import FinalizedFileHandler
 
 from ..keys._keys import MLTaskKeys, PyTorchInferenceKeys
@@ -57,15 +59,70 @@ class DragonTextClassificationInference(DragonInferenceHandler):
             features = torch.from_numpy(features)
         return features.to(self.device)
 
-    def predict_text(self, texts: str | Sequence[str]) -> dict[str, Any]:
-        """Return class IDs, probabilities and class names for one text or a batch.
+    def predict_text(self,
+                     texts: str | Sequence[str] | pd.Series | pd.DataFrame,
+                     batch_size: int = 24,
+                     output_device: str | None = None) -> dict[str, Any]:
+        """Classify raw text in input order using the finalized tokenizer and model.
 
-        Results retain the batch dimension for a single string. Binary probabilities
-        are for class 1 and use the finalized threshold. Multiclass probabilities
-        follow class ID order.
+        Args:
+            texts (str | Sequence[str] | pd.Series | pd.DataFrame): A single string,
+                a sequence of strings, a Series or a DataFrame with exactly one
+                column. Each row must contain a string. Pandas rows are read by
+                position, so repeated or unsorted index labels are allowed.
+            batch_size (int): Maximum texts to tokenize and classify per batch.
+                Must be positive. Defaults to 24.
+            output_device (str | None): Destination for the result tensors. None
+                keeps them on the model device. Use "cpu" to offload each batch.
+
+        Returns:
+            dict[str, Any]: For N texts, "labels" is a tensor of N class IDs and
+                "label_names" is a list of N strings. Binary "probabilities" has shape
+                (N,) for class 1. The configured threshold determines the binary labels.
+                Multiclass "probabilities" has shape (N, C) in class ID order. A single
+                string retains N = 1. Results omit pandas index labels.
+
+        Raises:
+            TypeError: If the input type is unsupported or any text is missing
+                or is not a string.
+            ValueError: If the DataFrame has zero or multiple columns, batch_size
+                is invalid, or the output device name is invalid.
+
+        Example:
+        ```python
+        from dragon.keys import InferenceKeys
+
+        results = handler.predict_text(df["review"], batch_size=16, output_device="cpu")
+        df["sentiment"] = results[InferenceKeys.LABEL_NAMES]
+        ```
         """
+        if isinstance(texts, pd.DataFrame):
+            if texts.shape[1] != 1:
+                message = f"Expected exactly one text column, received {texts.shape[1]}."
+                _LOGGER.error(message)
+                raise ValueError(message)
+            texts = texts.iloc[:, 0]
+
+        if isinstance(texts, str):
+            texts = [texts]
+        if not isinstance(texts, (Sequence, pd.Series)) or isinstance(texts, (bytes, bytearray)):
+            message = "texts must be a string, a sequence of strings, a Series or a single-column DataFrame."
+            _LOGGER.error(message)
+            raise TypeError(message)
+        for position, text in enumerate(texts):
+            if not isinstance(text, str):
+                message = f"Expected a string at row position {position}, received {type(text).__name__}."
+                _LOGGER.error(message)
+                raise TypeError(message)
+
         text_model = cast(DragonTextClassifier, self.model)
-        result = self.predict_batch(text_model._tokenize(texts))
+
+        def predict_chunk(batch: Iterable[str]) -> dict[str, torch.Tensor]:
+            return self._predict_chunk(text_model._tokenize(list(batch)))
+
+        # Slice the underlying array by position and materialize only the current batch.
+        values = texts.array if isinstance(texts, pd.Series) else texts
+        result = _predict_batches(values, predict_chunk, batch_size, output_device)
         assert self._idx_to_class is not None  # Validated against the classification head at construction.
         labels = result[PyTorchInferenceKeys.LABELS].tolist()
         return {**result, PyTorchInferenceKeys.LABEL_NAMES: [self._idx_to_class[i] for i in labels]}

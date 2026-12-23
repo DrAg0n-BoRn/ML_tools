@@ -65,25 +65,29 @@ class DragonVisionClassificationInference(_BaseVisionInferenceHandler):
             _LOGGER.error(f"'task' recognized as '{self.task}', but this handler only supports: {valid_tasks}.")
             raise ValueError()
 
-    def _preprocess_batch(self, inputs: Union[torch.Tensor, list[torch.Tensor]]) -> torch.Tensor:
+    def predict_batch(self, inputs: Union[torch.Tensor, list[torch.Tensor]],
+                      batch_size: int = 2,
+                      output_device: str | None = None) -> dict[str, Any]:
+        """Classify preprocessed images in input order.
+
+        Args:
+            inputs (torch.Tensor | list[torch.Tensor]): A single image of shape
+                (C, H, W), a batch of shape (N, C, H, W), or a nonempty list of
+                equally shaped image tensors. Apply the model's transforms first.
+            batch_size (int): Positive maximum images per forward pass. Defaults to 2.
+            output_device (str | None): None keeps tensors on the model device.
+                Use "cpu" to offload each completed batch to host memory.
+
+        Returns:
+            dict[str, Any]: "labels" contains N class IDs. For binary models,
+                "probabilities" has shape (N,) for class 1 and the configured threshold
+                determines the labels. For K classes, multiclass probabilities have
+                shape (N, K) in class ID order. A single image retains N = 1.
         """
-        Validates input and moves it to the correct device.
-        Expects 4D Tensor (B, C, H, W).
-        """
-        if not isinstance(inputs, torch.Tensor):
-            _LOGGER.error(f"Input for {self.task} must be a torch.Tensor.")
-            raise ValueError()
-            
-        if inputs.ndim != 4:
-             _LOGGER.error(f"Input tensor for {self.task} must be 4D (B, C, H, W). Got {inputs.ndim}D.")
-             raise ValueError()
-        
-        return inputs.float().to(self.device) 
-        
-    def predict_batch(self, inputs: Union[torch.Tensor, list[torch.Tensor]]) -> dict[str, Any]:
-        """Core batch prediction method for image classification models."""
-        processed_inputs = self._preprocess_batch(inputs)
-        
+        return self._predict_image_batches(inputs, self._predict_chunk, batch_size, output_device)
+
+    def _predict_chunk(self, processed_inputs: torch.Tensor) -> dict[str, torch.Tensor]:
+        """Predict one batch of images already on the model device."""
         with torch.no_grad():
             output = self.model(processed_inputs)
             
@@ -122,10 +126,23 @@ class DragonVisionClassificationInference(_BaseVisionInferenceHandler):
         single_results = {key: value[0] for key, value in batch_results.items()}
         return single_results
 
-    def predict_batch_numpy(self, inputs: Union[torch.Tensor, list[torch.Tensor]]) -> dict[str, Any]:
-        """Convenience wrapper for predict_batch that returns NumPy arrays."""
-        tensor_results = self.predict_batch(inputs)
-        numpy_results = {key: value.cpu().numpy() for key, value in tensor_results.items()}
+    def predict_batch_numpy(self, inputs: Union[torch.Tensor, list[torch.Tensor]],
+                            batch_size: int = 2) -> dict[str, Any]:
+        """Classify images in order and collect each batch on the CPU.
+
+        Args:
+            inputs (torch.Tensor | list[torch.Tensor]): A preprocessed image of
+                shape (C, H, W), a batch of shape (N, C, H, W), or a nonempty
+                list of equally shaped image tensors.
+            batch_size (int): Positive maximum images per forward pass. Defaults to 2.
+
+        Returns:
+            dict[str, Any]: NumPy "labels" of shape (N,) and "probabilities" of
+                shape (N,) for binary classification or (N, K) for K classes. A class
+                map also supplies a list of "label_names" in input order.
+        """
+        tensor_results = self.predict_batch(inputs, batch_size=batch_size, output_device="cpu")
+        numpy_results = {key: value.numpy() for key, value in tensor_results.items()}
         
         if self._idx_to_class and PyTorchInferenceKeys.LABELS in numpy_results:
             int_labels = numpy_results[PyTorchInferenceKeys.LABELS]

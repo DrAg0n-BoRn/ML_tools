@@ -65,40 +65,30 @@ class DragonSegmentationInference(_BaseVisionInferenceHandler):
             _LOGGER.error(f"'task' recognized as '{self.task}', but this handler only supports: {valid_tasks}.")
             raise ValueError()
 
-    def _preprocess_batch(self, inputs: Union[torch.Tensor, list[torch.Tensor]]) -> torch.Tensor:
-        """
-        Validates input and moves it to the correct device.
-        Expects 4D Tensor (B, C, H, W), a 3D Tensor, or a list of 3D Tensors.
-        """
-        if isinstance(inputs, list):
-            if not all(isinstance(t, torch.Tensor) for t in inputs):
-                _LOGGER.error("All elements in the input list must be torch.Tensor.")
-                raise ValueError()
-            inputs = torch.stack(inputs)
+    def predict_batch(self, inputs: Union[torch.Tensor, list[torch.Tensor]],
+                      batch_size: int = 2,
+                      output_device: str | None = None) -> dict[str, Any]:
+        """Predict pixel labels and probabilities for preprocessed images in order.
 
-        if not isinstance(inputs, torch.Tensor):
-            _LOGGER.error(f"Input for {self.task} must be a torch.Tensor or a list of torch.Tensor.")
-            raise ValueError()
-            
-        if inputs.ndim == 3:
-            inputs = inputs.unsqueeze(0)
-        elif inputs.ndim != 4:
-             _LOGGER.error(f"Input tensor for {self.task} must be 4D (B, C, H, W) or 3D. Got {inputs.ndim}D.")
-             raise ValueError()
-        
-        return inputs.float().to(self.device)
-
-    def predict_batch(self, inputs: Union[torch.Tensor, list[torch.Tensor]]) -> dict[str, Any]:
-        """
-        Core batch prediction method for image segmentation models.
-        
         Args:
-            inputs (Union[torch.Tensor, list[torch.Tensor]]): A batch of images as a 4D tensor (B, C, H, W) or a list of 3D tensors (C, H, W).
+            inputs (torch.Tensor | list[torch.Tensor]): A single image of shape
+                (C, H, W), a batch of shape (N, C, H, W), or a nonempty list
+                of equally shaped image tensors. Apply the model's transforms first.
+            batch_size (int): Positive maximum images per forward pass. Defaults to 2.
+            output_device (str | None): None keeps masks and probability maps on
+                the model device. Use "cpu" to offload each completed batch.
+
         Returns:
-            dict[str, Any]: A dictionary containing predicted labels and probabilities.
+            dict[str, Any]: For binary segmentation, "labels" and "probabilities"
+                retain the model output shape, typically (N, 1, H, W). The configured
+                threshold determines the mask. For K classes, multiclass "probabilities"
+                has shape (N, K, H, W) and "labels" has shape (N, H, W). H and W refer
+                to the output resolution. A single image retains N = 1.
         """
-        processed_inputs = self._preprocess_batch(inputs)
-        
+        return self._predict_image_batches(inputs, self._predict_chunk, batch_size, output_device)
+
+    def _predict_chunk(self, processed_inputs: torch.Tensor) -> dict[str, torch.Tensor]:
+        """Predict one batch of images already on the model device."""
         with torch.no_grad():
             output = self.model(processed_inputs)
             
@@ -141,17 +131,24 @@ class DragonSegmentationInference(_BaseVisionInferenceHandler):
         single_results = {key: value[0] for key, value in batch_results.items()}
         return single_results
 
-    def predict_batch_numpy(self, inputs: Union[torch.Tensor, list[torch.Tensor]]) -> dict[str, Any]:
-        """
-        Convenience wrapper for predict_batch that returns NumPy arrays.
-        
+    def predict_batch_numpy(self, inputs: Union[torch.Tensor, list[torch.Tensor]],
+                            batch_size: int = 2) -> dict[str, Any]:
+        """Collect each batch of segmentation masks and probabilities on the CPU.
+
         Args:
-            inputs (Union[torch.Tensor, list[torch.Tensor]]): A batch of images as a 4D tensor (B, C, H, W) or a list of 3D tensors (C, H, W).
+            inputs (torch.Tensor | list[torch.Tensor]): A preprocessed image of
+                shape (C, H, W), a batch of shape (N, C, H, W), or a nonempty
+                list of equally shaped image tensors.
+            batch_size (int): Positive maximum images per forward pass. Defaults to 2.
+
         Returns:
-            dict[str, Any]: A dictionary containing predicted labels and probabilities as NumPy arrays.
+            dict[str, Any]: NumPy arrays in input order at the model's output
+                resolution. Binary "labels" and "probabilities" typically have shape
+                (N, 1, H, W). Multiclass "labels" has shape (N, H, W) and
+                "probabilities" has shape (N, K, H, W) for K classes.
         """
-        tensor_results = self.predict_batch(inputs)
-        return {key: value.cpu().numpy() for key, value in tensor_results.items()}
+        tensor_results = self.predict_batch(inputs, batch_size=batch_size, output_device="cpu")
+        return {key: value.numpy() for key, value in tensor_results.items()}
 
     def predict_numpy(self, single_input: torch.Tensor) -> dict[str, Any]:
         """

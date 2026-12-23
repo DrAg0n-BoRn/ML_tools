@@ -9,6 +9,7 @@ from .._core import get_logger
 
 from ._dragon_inference import DragonInferenceHandler
 from ._base_inference import _numpy_to_float_tensor
+from ._batching import _predict_batches
 
 
 _LOGGER = get_logger("Chain Inference")
@@ -132,20 +133,28 @@ class DragonChainInference:
         """Returns a fresh list of the validated target IDs in chain order."""
         return [tid for ids in self._target_ids_by_handler for tid in ids]
 
-    def predict_batch(self, features: Union[np.ndarray, torch.Tensor]) -> dict[str, torch.Tensor]:
+    def predict_batch(self, features: Union[np.ndarray, torch.Tensor],
+                      batch_size: int = 24,
+                      output_device: str | None = None) -> dict[str, torch.Tensor]:
         """
-        Runs the inference chain on a batch of features.
+        Run each batch through the entire chain before processing the next one.
 
         Before running the first model, the chain verifies that each handler
         still has its original target IDs and feature order. Each handler must
         return one prediction or label column per target ID in the declared order.
 
         Args:
-            features (np.ndarray | torch.Tensor): A batch of samples (2D) or a single
-                sample (1D) in the first handler's training order.
+            features (np.ndarray | torch.Tensor): Shape (N, F) or (F,) for one
+                sample. Supply features in the first handler's training order.
+            batch_size (int): Positive maximum rows per chain pass. Defaults to 24.
+            output_device (str | None): None keeps each target on its handler's
+                device. Use "cpu" to offload results after each completed batch.
 
         Returns:
-            dict[str, torch.Tensor]: One prediction tensor per target ID in chain order.
+            dict[str, torch.Tensor]: Target IDs in chain order, each mapped to a
+                tensor of shape (N,) in input order. Regression targets contain
+                predictions and classification targets contain class IDs. A single
+                sample retains the batch dimension.
 
         Raises:
             ValueError: If a handler's target IDs or feature order changed, the
@@ -167,6 +176,10 @@ class DragonChainInference:
             _LOGGER.error(message)
             raise ValueError(message)
 
+        return _predict_batches(features, self._predict_chunk, batch_size, output_device)
+
+    def _predict_chunk(self, features: Union[np.ndarray, torch.Tensor]) -> dict[str, torch.Tensor]:
+        """Pass one slice through every handler before advancing to the next slice."""
         current_features = features
         results: dict[str, torch.Tensor] = {}
 
@@ -174,7 +187,7 @@ class DragonChainInference:
             # 1. Select this handler's inputs and keep all columns available for later handlers.
             indices = self._feature_indices[i]
             handler_features = current_features if indices is None else current_features[:, indices]
-            output_dict = handler.predict_batch(handler_features)
+            output_dict = handler.predict_batch(handler_features, batch_size=max(1, len(features)))
             
             # 2. Extract the "primary" result for chaining
             # Classification -> Labels, Regression -> Predictions
@@ -190,9 +203,10 @@ class DragonChainInference:
                 step_output_reshaped = step_output
 
             target_ids = self._target_ids_by_handler[i]
-            if step_output_reshaped.ndim != 2 or step_output_reshaped.shape[1] != len(target_ids):
+            if step_output_reshaped.shape != (len(features), len(target_ids)):
                 message = (f"Handler at index {i} returned output shape {tuple(step_output_reshaped.shape)} "
-                           f"for {len(target_ids)} target IDs. Expected one output column per target ID.")
+                           f"for {len(features)} rows and {len(target_ids)} target IDs. "
+                           "Expected one output row per input and one column per target ID.")
                 _LOGGER.error(message)
                 raise ValueError(message)
 
@@ -244,13 +258,21 @@ class DragonChainInference:
         single_results = {k: v[0] for k, v in batch_results.items()}
         return single_results
 
-    def predict_batch_numpy(self, features: Union[np.ndarray, torch.Tensor]) -> dict[str, np.ndarray]:
+    def predict_batch_numpy(self, features: Union[np.ndarray, torch.Tensor],
+                            batch_size: int = 24) -> dict[str, np.ndarray]:
         """
-        Convenience wrapper that returns NumPy arrays instead of Tensors.
-        Useful for final consumption of the chain results.
+        Collect each completed chain batch on the CPU in input order.
+
+        Args:
+            features (np.ndarray | torch.Tensor): Shape (N, F) or (F,) for one
+                sample in the first handler's training order.
+            batch_size (int): Positive maximum rows per chain pass. Defaults to 24.
+
+        Returns:
+            dict[str, np.ndarray]: One array of shape (N,) per target ID in chain order. Values are regression predictions or classification IDs.
         """
-        tensor_results = self.predict_batch(features)
-        return {k: v.cpu().numpy() for k, v in tensor_results.items()}
+        tensor_results = self.predict_batch(features, batch_size=batch_size, output_device="cpu")
+        return {k: v.numpy() for k, v in tensor_results.items()}
 
     def predict_numpy(self, features: Union[np.ndarray, torch.Tensor]) -> dict[str, Any]:
         """

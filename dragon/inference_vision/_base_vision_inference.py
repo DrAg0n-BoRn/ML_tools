@@ -21,6 +21,7 @@ from ..vision_transformers._geometry_helpers import (
 from ..ML_finalize_handler import FinalizedFileHandler
 from ..vision_transformers._core_transforms import _load_recipe_and_build_transform, _build_transform_from_recipe
 from ..inference._base_inference import _CoreInferenceHandler, _ClassificationMixin
+from ..inference._batching import _predict_batches
 from ..vision_utilities._tiling import DragonTiler
 
 from .._core import get_logger
@@ -100,6 +101,30 @@ class _BaseVisionInferenceHandler(_CoreInferenceHandler, _ClassificationMixin):
         if not hasattr(self, '_color_map'):
             self._initialize_color_map()
     
+    def _predict_image_batches(self, inputs: torch.Tensor | list[torch.Tensor],
+                               predict: Callable[[torch.Tensor], dict[str, torch.Tensor]],
+                               batch_size: int,
+                               output_device: str | None) -> dict[str, torch.Tensor]:
+        """Validate dense image inputs and stack only the current slice."""
+        if isinstance(inputs, list):
+            if not inputs or not all(isinstance(image, torch.Tensor) and image.ndim == 3
+                                     and image.shape == inputs[0].shape for image in inputs):
+                message = "Expected a nonempty list of CHW tensors with matching shapes."
+                _LOGGER.error(message)
+                raise ValueError(message)
+        elif isinstance(inputs, torch.Tensor) and inputs.ndim == 3:
+            inputs = inputs.unsqueeze(0)
+        elif not isinstance(inputs, torch.Tensor) or inputs.ndim != 4:
+            message = "Expected a CHW or BCHW tensor or a list of CHW tensors."
+            _LOGGER.error(message)
+            raise ValueError(message)
+
+        def predict_chunk(images: torch.Tensor | list[torch.Tensor]) -> dict[str, torch.Tensor]:
+            batch = torch.stack(images) if isinstance(images, list) else images
+            return predict(batch.to(device=self.device, dtype=torch.float32))
+
+        return _predict_batches(inputs, predict_chunk, batch_size, output_device)
+
     def _initialize_color_map(self) -> None:
         """Generates and saves a fixed color palette for the labels."""
         self._color_map = {} # Reset and initialize the attribute

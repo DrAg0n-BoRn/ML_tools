@@ -220,8 +220,21 @@ class _CoreInferenceHandler(ABC):
         return torch.device(device_lower)
 
     @abstractmethod
-    def predict_batch(self, inputs: torch.Tensor, /) -> dict[str, Any]:
-        """All handlers accept a batch tensor. Subclasses may accept additional input formats."""
+    def predict_batch(self, inputs: torch.Tensor, /, batch_size: int = 24,
+                      output_device: str | None = None) -> dict[str, Any]:
+        """Predict in input order, transferring one batch at a time to the model.
+
+        Args:
+            inputs (torch.Tensor): Model inputs with samples along the first axis.
+                Each handler documents its accepted shapes and additional input types.
+            batch_size (int): Positive limit on samples per forward pass. Defaults
+                to 24 for tabular data, sequences and text, and 2 for images.
+            output_device (str | None): None keeps tensors on their original device.
+                Use "cpu" to offload each completed batch to host memory.
+
+        Returns:
+            dict[str, Any]: Task-specific outputs in input order. Tensor results retain the sample axis. Detection returns one dictionary per image.
+        """
         pass
 
     @abstractmethod

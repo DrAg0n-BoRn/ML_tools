@@ -8,6 +8,7 @@ from collections.abc import Callable
 from PIL import Image, ImageDraw
 
 from ..ML_finalize_handler import FinalizedFileHandler
+from ..inference._batching import _batch_slices, _output_device
 from ..vision_utilities._tiling import DragonTiler
 
 from .._core import get_logger
@@ -65,8 +66,7 @@ class DragonObjectDetectionInference(_BaseVisionInferenceHandler):
 
     def _preprocess_batch(self, inputs: Union[np.ndarray, torch.Tensor, list[torch.Tensor]]) -> list[torch.Tensor]:
         """
-        Validates input and moves it to the correct device.
-        Accepts CHW or BCHW tensors and arrays, or a list of CHW tensors.
+        Validate a slice of BCHW data or a list of CHW tensors and transfer it to the model.
         """
         if isinstance(inputs, np.ndarray):
             if inputs.dtype.kind != "f":
@@ -75,13 +75,7 @@ class DragonObjectDetectionInference(_BaseVisionInferenceHandler):
             # NumPy views can have negative strides or read-only storage.
             inputs = torch.from_numpy(np.array(inputs, dtype=np.float32, order="C", copy=True))
         if isinstance(inputs, torch.Tensor):
-            if inputs.ndim == 4:
-                inputs = list(inputs)
-            elif inputs.ndim == 3:
-                inputs = [inputs]
-            else:
-                _LOGGER.error(f"Input tensor must be 3D or 4D. Got {inputs.ndim}D.")
-                raise ValueError()
+            inputs = list(inputs)
         if not isinstance(inputs, list) or not inputs:
             _LOGGER.error("Detection requires a nonempty batch of images.")
             raise ValueError()
@@ -97,21 +91,57 @@ class DragonObjectDetectionInference(_BaseVisionInferenceHandler):
                 raise TypeError()
         return [t.float().to(self.device) for t in inputs]
 
-    def predict_batch(self, inputs: Union[np.ndarray, torch.Tensor, list[torch.Tensor]]) -> dict[str, Any]:
+    @torch.no_grad()
+    def predict_batch(self, inputs: Union[np.ndarray, torch.Tensor, list[torch.Tensor]],
+                      batch_size: int = 2,
+                      output_device: str | None = None) -> dict[str, Any]:
         """
-        Core batch prediction method for object detection models.
-        
+        Detect objects in input order, keeping each image's detections together.
+
         Args:
-            inputs (np.ndarray | torch.Tensor | list[torch.Tensor]): Preprocessed floating-point
-                CHW or BCHW data, or a list of differently sized CHW tensors.
+            inputs (np.ndarray | torch.Tensor | list[torch.Tensor]): Preprocessed
+                floating-point data of shape (C, H, W) or (N, C, H, W). A nonempty
+                list of (C, H, W) tensors may contain images of different sizes.
+            batch_size (int): Positive maximum images per forward pass. Defaults to 2.
+            output_device (str | None): None keeps tensors on their original device.
+                Use "cpu" to offload all detection tensors after each batch.
+
         Returns:
-            dict[str, Any]: 'predictions' contains one dictionary per image, with xyxy boxes
-                in input tensor pixels, integer labels, scores and any extra model fields.
+            dict[str, Any]: "predictions" contains one dictionary per image, even
+                for zero detections. For D detections, "boxes" has shape (D, 4) with
+                (x1, y1, x2, y2) coordinates in input image pixels. Integer "labels"
+                and confidence "scores" have shape (D,). Extra model fields are retained.
         """
+        device = _output_device(output_device)
+        if isinstance(inputs, (np.ndarray, torch.Tensor)) and inputs.ndim == 3:
+            inputs = inputs[None, ...]
+        elif not isinstance(inputs, list) and not (isinstance(inputs, (np.ndarray, torch.Tensor)) and inputs.ndim == 4):
+            message = "Expected CHW or BCHW input or a list of CHW tensors for detection."
+            _LOGGER.error(message)
+            raise ValueError(message)
+
+        predictions: list[dict[str, Any]] = []
+        as_tuple = False
+        for rows in _batch_slices(len(inputs), batch_size):
+            batch = self._predict_chunk(inputs[rows])
+            as_tuple = isinstance(batch, tuple)
+            if device is None:
+                predictions.extend(batch)
+            else:
+                predictions.extend(
+                    {key: value.to(device) if isinstance(value, torch.Tensor) else value
+                     for key, value in image.items()}
+                    for image in batch
+                )
+            del batch
+        return {PyTorchInferenceKeys.PREDICTIONS: tuple(predictions) if as_tuple else predictions}
+
+    def _predict_chunk(self, inputs: Union[np.ndarray, torch.Tensor, list[torch.Tensor]]
+                       ) -> list[dict[str, Any]] | tuple[dict[str, Any], ...]:
+        """Validate a detector's variable-length outputs before collecting the next batch."""
         processed_inputs = self._preprocess_batch(inputs)
         
-        with torch.no_grad():
-            output = self.model(processed_inputs)
+        output = self.model(processed_inputs)
             
         if not isinstance(output, (list, tuple)) or len(output) != len(processed_inputs):
             _LOGGER.error("The detector must return one prediction dictionary per input image.")
@@ -132,7 +162,7 @@ class DragonObjectDetectionInference(_BaseVisionInferenceHandler):
             if labels.dtype not in (torch.uint8, torch.int8, torch.int16, torch.int32, torch.int64) or not scores.is_floating_point():
                 _LOGGER.error("Detection labels must be integers and scores must be floating-point probabilities.")
                 raise ValueError()
-        return {PyTorchInferenceKeys.PREDICTIONS: output}
+        return output
 
     def predict(self, single_input: Union[np.ndarray, torch.Tensor]) -> dict[str, Any]:
         """
@@ -151,18 +181,24 @@ class DragonObjectDetectionInference(_BaseVisionInferenceHandler):
 
         return batch_results[PyTorchInferenceKeys.PREDICTIONS][0]
 
-    def predict_batch_numpy(self, inputs: Union[np.ndarray, torch.Tensor, list[torch.Tensor]]) -> dict[str, Any]:
+    def predict_batch_numpy(self, inputs: Union[np.ndarray, torch.Tensor, list[torch.Tensor]],
+                            batch_size: int = 2) -> dict[str, Any]:
         """
-        Convenience wrapper for predict_batch that returns NumPy arrays.
-        
+        Collect each batch of detections on the CPU and return NumPy arrays.
+
         Args:
-            inputs (np.ndarray | torch.Tensor | list[torch.Tensor]): Preprocessed floating-point
-                CHW or BCHW data, or a list of differently sized CHW tensors.
-            
+            inputs (np.ndarray | torch.Tensor | list[torch.Tensor]): Preprocessed
+                floating-point data of shape (C, H, W) or (N, C, H, W), or a
+                nonempty list of (C, H, W) tensors with potentially different sizes.
+            batch_size (int): Positive maximum images per forward pass. Defaults to 2.
+
         Returns:
-            dict[str, Any]: A dictionary containing predicted bounding boxes, labels, and scores as NumPy arrays.
+            dict[str, Any]: "predictions" is a list of dictionaries in input order.
+                Each contains "boxes" of shape (D, 4) in input pixel coordinates and
+                "labels" and "scores" of shape (D,), where D can be zero. Extra tensor
+                fields are also converted to arrays. Bfloat16 values become float32.
         """
-        tensor_results = self.predict_batch(inputs)
+        tensor_results = self.predict_batch(inputs, batch_size=batch_size, output_device="cpu")
         
         numpy_results = [self._numpy_detection(pred) for pred in tensor_results[PyTorchInferenceKeys.PREDICTIONS]]
         return {PyTorchInferenceKeys.PREDICTIONS: numpy_results}

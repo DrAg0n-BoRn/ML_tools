@@ -4,6 +4,20 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
+## [29.4.1] 2026-12-23
+
+### Added
+
+- models_transformers
+    - `DragonTextClassificationInference.predict_text()` accepts a pandas Series or a single-column DataFrame of strings. Results follow row position even with duplicate or unsorted index labels.
+
+### Fixed
+
+- Inference
+    - PyTorch inference now splits inputs before preprocessing and device transfer to reduce peak memory use. `predict_batch()` and `predict_batch_numpy()` default to 24 samples for tabular data, chains, sequences and text, and 2 images for classification, segmentation and detection. Set `batch_size` per call to adjust this limit. Results retain input order.
+    - `predict_batch()` and `predict_text()` keep tensor results on their original device by default. Use `output_device="cpu"` to move each completed batch to host memory. NumPy methods do this automatically. For large inputs, keep the source data on the CPU as well.
+    - `DragonTextClassificationInference.predict_text()` tokenizes up to `batch_size` texts at a time. Image classification and segmentation stack only the current batch of same-sized images. Object detection retains one result per image, including images with no detections.
+
 ## [29.4.0] 2026-12-23
 
 ### Changed

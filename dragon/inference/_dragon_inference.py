@@ -12,6 +12,7 @@ from .._core import get_logger
 from ..keys._keys import PyTorchInferenceKeys, MLTaskKeys, PyTorchCheckpointKeys
 
 from ._base_inference import _CoreInferenceHandler, _ClassificationMixin, _ScalerMixin, _numpy_to_float_tensor
+from ._batching import _predict_batches
 
 
 _LOGGER = get_logger("Inference Handler")
@@ -137,35 +138,46 @@ class DragonInferenceHandler(_CoreInferenceHandler, _ClassificationMixin, _Scale
         self._target_ids_set = True
         _LOGGER.info("Target IDs set.")
 
-    def predict_batch(self, features: Union[np.ndarray, torch.Tensor]) -> dict[str, torch.Tensor]:
+    def predict_batch(self, features: Union[np.ndarray, torch.Tensor],
+                      batch_size: int = 24,
+                      output_device: str | None = None) -> dict[str, torch.Tensor]:
         """
-        Runs inference on a batch of samples without requiring target IDs.
+        Predict in input order without requiring target IDs.
 
-        Standard regression requires one output row per input sample. For a
-        single target the shape must be (N,) or (N, 1). In distribution mode,
-        the model must return a tensor of shape (N, 2 * T) for N samples
-        and T targets. The first T columns
-        contain means and the remaining T columns contain variance logits.
-        Single-target regression requires T = 1. For multitarget distribution
-        regression, T must match the number of target IDs when supplied.
-        Without IDs, the output must have a positive, even number of columns.
+        Each batch is sliced before preprocessing and device transfer. Standard
+        single-target regression accepts one value per row, with or without a
+        trailing singleton dimension. In distribution mode the model returns T
+        means followed by T variance logits per row. T is one for a single target
+        and must match the target ID count when supplied. Without IDs, multitarget
+        distribution output must have a positive, even number of columns.
 
         Args:
-            features (np.ndarray | torch.Tensor): A 2D array/tensor of input features.
+            features (np.ndarray | torch.Tensor): Shape (N, F) for N rows and F
+                features in training order. Text classifiers expect integer token
+                IDs here. Use predict_text() for raw strings.
+            batch_size (int): Positive maximum rows per forward pass. Defaults to 24.
+            output_device (str | None): None keeps tensors on the model device.
+                Use "cpu" to offload each completed batch to host memory.
 
         Returns:
-            dict[str, torch.Tensor]: Task-specific outputs. In distribution mode,
-                predictions and variances each have shape (N,) for single-target
-                regression or (N, T) for multitarget regression.
+            dict[str, torch.Tensor]: Regression returns "predictions" of shape
+                (N,) or (N, T), plus "variance" of the same shape in distribution
+                mode. Classification returns "labels" and "probabilities". Both have
+                shape (N,) for binary tasks and (N, T) for multilabel tasks. Multiclass
+                labels have shape (N,) and probabilities have shape (N, C) for C classes.
 
         Raises:
-            ValueError: If the input is not 2D or the regression output does not
-                match the input batch size or the required shape.
+            ValueError: If the input is not 2D, batch_size is invalid, or the model
+                output does not match the input row count or required shape.
         """
         if features.ndim != 2:
             _LOGGER.error("Input for batch prediction must be a 2D array or tensor.")
             raise ValueError()
 
+        return _predict_batches(features, self._predict_chunk, batch_size, output_device)
+
+    def _predict_chunk(self, features: Union[np.ndarray, torch.Tensor]) -> dict[str, torch.Tensor]:
+        """Preprocess and predict one contiguous batch on the model's device."""
         input_tensor = self._preprocess_input(features)
 
         with torch.no_grad():
@@ -317,13 +329,24 @@ class DragonInferenceHandler(_CoreInferenceHandler, _ClassificationMixin, _Scale
     
     # --- NumPy Convenience Wrappers (on CPU) ---
 
-    def predict_batch_numpy(self, features: Union[np.ndarray, torch.Tensor]) -> dict[str, np.ndarray]:
+    def predict_batch_numpy(self, features: Union[np.ndarray, torch.Tensor],
+                            batch_size: int = 24) -> dict[str, np.ndarray]:
         """
-        Convenience wrapper for predict_batch that returns NumPy arrays
-        and adds string labels for classification tasks if a class_map is set.
+        Collect each completed batch on the CPU and return results in input order.
+
+        Args:
+            features (np.ndarray | torch.Tensor): Shape (N, F) in training feature
+                order, or a matrix of integer token IDs for a text classifier.
+            batch_size (int): Positive maximum rows per forward pass. Defaults to 24.
+
+        Returns:
+            dict[str, np.ndarray]: NumPy arrays with the same keys and shapes as predict_batch().
+                Regression returns "predictions" and optionally "variance".
+                Classification returns "labels" and "probabilities". Binary and
+                multiclass tasks with a class map also include a list of "label_names".
         """
-        tensor_results = self.predict_batch(features)
-        numpy_results = {key: value.cpu().numpy() for key, value in tensor_results.items()}
+        tensor_results = self.predict_batch(features, batch_size=batch_size, output_device="cpu")
+        numpy_results = {key: value.numpy() for key, value in tensor_results.items()}
         
         # Add string names for classification if map exists
         is_classification = self.task in [
