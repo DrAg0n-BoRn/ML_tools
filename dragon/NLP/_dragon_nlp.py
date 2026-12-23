@@ -1,3 +1,4 @@
+from collections.abc import Generator
 from numbers import Integral
 from pathlib import Path
 from typing import Literal, Optional, Union
@@ -57,20 +58,22 @@ class DragonNLP:
     - Input columns and feature order are learned once per successful fit.
     - Additional inference columns are ignored; missing required columns fail. 
     - A failed refit leaves the previously fitted artifacts intact.
+    - The encoder can truncate long text at its token limit (`max_seq_length`).
+      Statistics and TF-IDF still use the full text.
 
     ### Example:
     
     ```python
     nlp = DragonNLP(text_columns=["review"], embedding_model=Path("models/encoder.zip"))
     nlp.initialize_embedding_model()
-    features = nlp.fit_transform(train_df)
+    features = nlp.fit_transform(train_df, batch_size=64)
     nlp.save(directory="results")
 
     # Use a local copy of the same model on another machine.
     restored = DragonNLP.load("results/dragon_nlp.joblib",
                                 embedding_model=Path("models/encoder"),
                                 initialize_embeddings=True)
-    test_features = restored.transform(test_df)
+    test_features = restored.transform(test_df, batch_size=8)
     ```
     """
     def __init__(self,
@@ -78,7 +81,6 @@ class DragonNLP:
                  embedding_model: Union[str, Path] = "all-MiniLM-L6-v2",
                  svd_components: int = 30,
                  strategy: Literal["concat", "independent"] = "concat",
-                 batch_size: int = 32,
                  scale_statistics: bool = True,
                  random_state: Optional[int] = 42,
                  empty_vocabulary: Literal["skip", "raise"] = "raise",
@@ -100,7 +102,6 @@ class DragonNLP:
                 and the vocabulary size minus one. A one-term vocabulary yields its
                 single TF-IDF column. Empty vocabularies follow empty_vocabulary.
             strategy (str): 'concat' to join all text columns into one before processing, or 'independent' to process each column separately.
-            batch_size (int): Batch size for generating dense embeddings.
             scale_statistics (bool): Whether to standardize the statistical features.
             random_state (int | None): Random state for reproducible results.
             empty_vocabulary (str): 'skip' to ignore empty vocabulary, 'raise' to raise an error.
@@ -112,8 +113,11 @@ class DragonNLP:
         
         - With 'concat', the SVD limit applies once to the combined text. With
           'independent', it applies separately to each selected text column.
-        - The 'concat' strategy is useful for short text columns, while 'independent' is better for semantically distinct columns. However, 
-        'independent' will produce more features and require more memory.
+        - With 'concat', all columns in a row share the encoder's token limit.
+          A long first column can leave no room for later columns in the embedding.
+        - With 'independent', each column gets its own token limit. Text is
+          converted to Python lists one column at a time to reduce peak memory
+          use, although the final output contains more features.
         """
         # Validate the original argument before converting it.
         if text_columns is not None:
@@ -123,7 +127,6 @@ class DragonNLP:
         self.embedding_model = normalize_embedding_model(embedding_model)
         self.svd_components = svd_components
         self.strategy = strategy
-        self.batch_size = batch_size
         self._scale_statistics = scale_statistics
         self.random_state = random_state
         self._empty_vocabulary = empty_vocabulary
@@ -180,7 +183,6 @@ class DragonNLP:
             _LOGGER.error("tfidf_dtype must be 'float32' or 'float64'.")
             raise ValueError()
         self._validate_svd_components(self.svd_components)
-        self._positive_integer("batch_size", self.batch_size)
         self._positive_integer("max_features", self._max_features, allow_none=True)
         if self.random_state is not None and (
             isinstance(self.random_state, bool)
@@ -199,7 +201,6 @@ class DragonNLP:
             "embedding_model": self.embedding_model,
             "svd_components": int(self.svd_components),
             "strategy": self.strategy,
-            "batch_size": int(self.batch_size),
             "scale_statistics": self._scale_statistics,
             "random_state": None if self.random_state is None else int(self.random_state),
             "empty_vocabulary": self._empty_vocabulary,
@@ -247,6 +248,7 @@ class DragonNLP:
                     if repo in ("hkunlp/instructor-base", "hkunlp/instructor-large", "hkunlp/instructor-xl"):
                         model.set_pooling_include_prompt(False)
                 fingerprint = embedding_fingerprint(model)
+                max_seq_length = model.max_seq_length
         except Exception as e:
             _LOGGER.error(f"Error loading SentenceTransformer model '{source}': {e}")
             raise
@@ -264,6 +266,9 @@ class DragonNLP:
             "embedding_model_fingerprint": fingerprint,
             "embedding_model_repo_id": repo,
             "embedding_model_revision": revision,
+            "max_seq_length": (
+                int(max_seq_length) if isinstance(max_seq_length, Integral) and max_seq_length > 0 else None
+            ),
         }
         if self._fitted_state is not None:
             # Only a verified override becomes the default for subsequent saves.
@@ -287,7 +292,7 @@ class DragonNLP:
             raise RuntimeError()
         return self._fitted_state
     
-    def _to_polars_and_texts(self, df, *, columns=None, strategy=None):
+    def _prepare_text_frame(self, df, columns=None):
         """Select and normalize only the requested fields, in their fixed order."""
         if not isinstance(df, (pd.DataFrame, pl.DataFrame)):
             _LOGGER.error("df must be a pandas or Polars DataFrame.")
@@ -337,17 +342,18 @@ class DragonNLP:
                 raise TypeError()
             normalized[name] = values.cast(pl.String).fill_null("").alias(name)
             
-        text_df: pl.DataFrame = pl.DataFrame(normalized)
-        strategy = self.strategy if strategy is None else strategy
+        return is_pandas, pl.DataFrame(normalized)
+
+    @staticmethod
+    def _iter_text_groups(text_df: pl.DataFrame, strategy: str) -> Generator[tuple[str, list[str]], None, None]:
+        """Materialize only the current text group, preserving column and row order."""
         if strategy == "concat":
-            texts = {
-                "concat_text": text_df.select(
-                    pl.concat_str(pl.all(), separator=" ").alias("text")
-                ).get_column("text").to_list()
-            }
+            yield "concat_text", text_df.select(
+                pl.concat_str(pl.all(), separator=" ").alias("text")
+            ).get_column("text").to_list()
         else:
-            texts = {c: text_df.get_column(c).to_list() for c in columns}
-        return is_pandas, text_df, texts
+            for column in text_df.iter_columns():
+                yield column.name, column.to_list()
     
     def _extract_statistical_features(self, text_df: pl.DataFrame) -> pl.DataFrame:
         """
@@ -399,14 +405,14 @@ class DragonNLP:
 
         return DragonNLP._float32_frame(values, statistics.columns)
     
-    def _generate_embeddings(self, col_name, text_list, verbose, expected_dim=None):
+    def _generate_embeddings(self, col_name, text_list, verbose, batch_size, expected_dim=None):
         model = self._require_embedding_model()
         if verbose > 2:
             _LOGGER.info(f"Generating dense embeddings for: {col_name}")
             
         embeddings = np.asarray(model.encode(
             text_list,
-            batch_size=int(self.batch_size),
+            batch_size=int(batch_size),
             show_progress_bar=verbose > 1,
             convert_to_numpy=True,
         ))
@@ -512,9 +518,10 @@ class DragonNLP:
         values = matrix.astype(np.float32, copy=False).toarray()
         return self._float32_frame(values, [f"{col_name}_tfidf_{term}"])
 
-    def fit_transform(self, 
-                      df: Union[pd.DataFrame, pl.DataFrame], 
-                      verbose: int = 2) -> Union[pd.DataFrame, pl.DataFrame]:
+    def fit_transform(self,
+                      df: Union[pd.DataFrame, pl.DataFrame],
+                      verbose: int = 2,
+                      batch_size: int = 32) -> Union[pd.DataFrame, pl.DataFrame]:
         """
         Fits the TF-IDF and SVD transformers on the training data, generates the dense embeddings, 
         calculates statistical features, and concatenates them all into a final numerical DataFrame.
@@ -526,14 +533,17 @@ class DragonNLP:
                 - 1: Warnings
                 - 2: Standard Info
                 - 3: Detailed information
-            
+            batch_size (int): Maximum number of texts per dense embedding batch.
+                Must be a positive integer. Defaults to 32 for each call.
+
         Returns:
             df (pd.DataFrame | pl.DataFrame): A numerical DataFrame with float32 columns.
         """
         self._validate_config()
+        self._positive_integer("batch_size", batch_size)
         self._require_embedding_model()
         
-        is_pandas, text_df, texts = self._to_polars_and_texts(df)
+        is_pandas, text_df = self._prepare_text_frame(df)
         
         if text_df.height == 0:
             _LOGGER.error("Cannot fit DragonNLP on empty data.")
@@ -557,8 +567,7 @@ class DragonNLP:
         blocks = [statistics]
         
         vectorizers, svds, modes, embedding_dimensions = {}, {}, {}, {}
-        for name in list(texts):
-            text_list = texts.pop(name)
+        for name, text_list in self._iter_text_groups(text_df, self.strategy):
             vectorizer = TfidfVectorizer(
                 max_features=self._max_features, dtype=np.dtype(self.tfidf_dtype).type
             )
@@ -591,14 +600,14 @@ class DragonNLP:
                     modes[name] = "tfidf"
                 del matrix
                     
-            embeddings = self._generate_embeddings(name, text_list, verbose)
+            embeddings = self._generate_embeddings(name, text_list, verbose, batch_size)
             blocks.append(embeddings)
             embedding_dimensions[name] = embeddings.width
             del text_list, embeddings
             
         final_df, raw_names = self._assemble_features(blocks, text_df.height)
         fitted_text_columns = tuple(text_df.columns)
-        del blocks, statistics, text_df, texts
+        del blocks, statistics, text_df
         
         output = self._restore_output(final_df, df, is_pandas)
         
@@ -624,9 +633,10 @@ class DragonNLP:
         
         return output
 
-    def transform(self, 
-                  df: Union[pd.DataFrame, pl.DataFrame], 
-                  verbose: int = 2) -> Union[pd.DataFrame, pl.DataFrame]:
+    def transform(self,
+                  df: Union[pd.DataFrame, pl.DataFrame],
+                  verbose: int = 2,
+                  batch_size: int = 32) -> Union[pd.DataFrame, pl.DataFrame]:
         """
         Transforms unseen test data or live inference data using the pre-fitted 
         TF-IDF and SVD artifacts, and generates dense embeddings.
@@ -638,19 +648,19 @@ class DragonNLP:
                 - 1: Warnings
                 - 2: Standard Info
                 - 3: Detailed information
-        
+            batch_size (int): Maximum number of texts per dense embedding batch.
+                Must be a positive integer.
+
         Returns:
             df (pd.DataFrame | pl.DataFrame): The processed DataFrame with float32 columns.
         """
         state = self._require_fitted()
-        self._positive_integer("batch_size", self.batch_size)
+        self._positive_integer("batch_size", batch_size)
         
         # Fail early for nonempty input, before running any feature extraction.
         if isinstance(df, (pd.DataFrame, pl.DataFrame)) and len(df):
             self._require_embedding_model()
-        is_pandas, text_df, texts = self._to_polars_and_texts(
-            df, columns=state["schema"]["text_columns"], strategy=state["config"]["strategy"]
-        )
+        is_pandas, text_df = self._prepare_text_frame(df, columns=state["schema"]["text_columns"])
         if text_df.height == 0:
             empty = pl.DataFrame(schema=state["schema"]["dtypes"])
             return self._restore_output(empty, df, is_pandas)
@@ -666,8 +676,7 @@ class DragonNLP:
 
         blocks = [statistics]
         
-        for name in list(texts):
-            text_list = texts.pop(name)
+        for name, text_list in self._iter_text_groups(text_df, state["config"]["strategy"]):
             mode = artifacts["lexical_modes"][name]
             if mode != "disabled":
                 vectorizer = artifacts["tf_idf_vectorizers"][name]
@@ -681,12 +690,12 @@ class DragonNLP:
                     blocks.append(self._single_term_frame(matrix, vectorizer, name))
                 del matrix
             blocks.append(self._generate_embeddings(
-                name, text_list, verbose, expected_dim=artifacts["embedding_dimensions"][name]
+                name, text_list, verbose, batch_size, expected_dim=artifacts["embedding_dimensions"][name]
             ))
             del text_list
             
         final_df, _ = self._assemble_features(blocks, text_df.height, state["schema"])
-        del blocks, statistics, text_df, texts
+        del blocks, statistics, text_df
         
         return self._restore_output(final_df, df, is_pandas)
     
@@ -706,6 +715,8 @@ class DragonNLP:
         The state stores the last verified embedding source, its fingerprint and
         the Hub revision when available. Encoder weights and ZIP contents stay
         external. The JSON file is informational and is not needed for loading.
+        Its max_seq_length field reports the encoder's input limit in tokens,
+        including special tokens, or null if the encoder reports no finite limit.
         """
         _validate_filename(filename, ".joblib")
         state = self._require_fitted()
@@ -725,6 +736,7 @@ class DragonNLP:
             "embedding_model_fingerprint": state["artifacts"]["embedding_model_fingerprint"],
             "embedding_model_repo_id": state["artifacts"]["embedding_model_repo_id"],
             "embedding_model_revision": state["artifacts"]["embedding_model_revision"],
+            "max_seq_length": state["artifacts"].get("max_seq_length"),
             "embedding_dimensions": state["artifacts"]["embedding_dimensions"],
             "fitted_columns": list(state["schema"]["text_columns"]),
             "feature_names": list(state["schema"]["feature_names"]),

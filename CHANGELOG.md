@@ -4,6 +4,20 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
+## [29.4.2] 2026-12-23
+
+### Changed
+
+- NLP
+    - **Breaking change**. Pass `batch_size` to `DragonNLP.fit_transform()` and `DragonNLP.transform()` instead of the constructor. Each call defaults to 32 texts per dense embedding batch. The fitted state no longer stores this setting.
+    - Refit and save `DragonNLP` before loading it with this version. Earlier `.joblib` files include `batch_size` in the constructor configuration.
+    - With `strategy="independent"`, fitting and inference convert one text column at a time to a Python list, reducing peak memory use.
+
+### Added
+
+- NLP
+    - The `DragonNLP` JSON report includes `max_seq_length`, the encoder's input limit in tokens. With `strategy="concat"`, all columns share that limit and later text can be truncated. With `"independent"`, the limit applies separately to each column. Statistics and TF-IDF use the full text in both modes.
+
 ## [29.4.1] 2026-12-23
 
 ### Added
