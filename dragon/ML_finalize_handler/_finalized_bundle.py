@@ -36,7 +36,7 @@ _DITS = ("DragonDiT", "DragonDiTV2", *_GUIDED_DITS)
 _TRANSFORMER_MODELS = ("DragonDINOClassifier", "DragonTextClassifier")
 _MODEL_REGISTRY: dict[str, type[nn.Module]] = {}
 _MISSING = object()
-_MODEL_MODULES = ("models", "models_nlp", "models_sequence", "models_vision", "models_diffusion", "models_transformers")
+_MODEL_MODULES = ("models", "models_nlp", "models_sequence", "models_vision", "models_diffusion") # exclude models_transformers, which requires extra dependencies
 
 
 def _require(condition: bool, message: str) -> None:
