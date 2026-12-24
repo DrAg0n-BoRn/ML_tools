@@ -43,8 +43,9 @@ class FinalizedFileHandler:
     """
     Handles the loading and validation of a finalized-file with PyTorch model artifacts.
 
-    It parses the dictionary into strongly-typed domain metadata objects (Dataclasses),
-    providing robust cross-validation and safe fallback mechanisms.
+    For schema-based bundles, loading validates the ordered feature groups,
+    embedding metadata and enabled feature scaler before model reconstruction.
+    The bundle stores the schema as a dictionary for weights-only loading.
     """
     def __init__(self, finalized_file_path: Union[str, Path], *, require_bundle: bool = False) -> None:
         """
@@ -119,10 +120,16 @@ class FinalizedFileHandler:
         Reconstructs the saved model architecture or uses an explicitly supplied model.
 
         Args:
-            model (nn.Module | None): Architecture for a custom model without a registered constructor.
+            model (nn.Module | None): Architecture for a custom model without a registered
+                constructor. If the model exposes a FeatureSchema, it must match the
+                bundle's schema, including feature order and embedding metadata.
 
         Returns:
             nn.Module: The model architecture, ready for weight loading.
+
+        Raises:
+            ValueError: If a supplied FeatureSchema conflicts with the bundle
+                or the saved architecture cannot be resolved.
         """
         return build_model(self.bundle, model)
 

@@ -1,15 +1,31 @@
 from collections import Counter
 from collections.abc import Sequence
-from typing import Literal, NamedTuple, Optional
+from typing import TYPE_CHECKING, Literal, NamedTuple, Optional
 
 import pandas as pd
 
 from .._core import get_logger
 
-from ._feature_schema import FeatureSchema
+if TYPE_CHECKING:
+    from ._feature_schema import FeatureSchema
 
 
 _LOGGER = get_logger("Schema Validation")
+
+
+def _column_names(names: object, field: str, required: bool = False) -> tuple[str, ...]:
+    """Validate a feature group and detach its names from caller-owned lists."""
+    if (not isinstance(names, (list, tuple))
+            or any(not isinstance(name, str) or not name.strip() for name in names)
+            or len(set(names)) != len(names)):
+        message = f"'{field}' must be a list or tuple of unique, nonempty column names."
+        _LOGGER.error(message)
+        raise ValueError(message)
+    if required and not names:
+        message = f"'{field}' requires at least one column."
+        _LOGGER.error(message)
+        raise ValueError(message)
+    return tuple(names)
 
 
 class SchemaValidationResult(NamedTuple):
@@ -93,7 +109,7 @@ def _resolve_schema_columns(
 
 def _reorganize_columns_to_schema(
     df: pd.DataFrame,
-    schema: FeatureSchema,
+    schema: "FeatureSchema",
     order: Literal["strict", "first", "any"] = "any",
     extra_cols: Optional[list[str]] = None,
     drop_unexpected_cols: bool = False,

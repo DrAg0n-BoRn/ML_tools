@@ -78,7 +78,7 @@ class DragonGateModel(_ArchitectureBuilder):
         """
         Args:
             schema (FeatureSchema): 
-                Schema object containing feature names and types.
+                Continuous and categorical features only. Precomputed embeddings raise ValueError.
             out_targets (int): 
                 Number of output targets (e.g., 1 for regression/binary, N for multi-class).
             embedding_dim (int, optional): 
@@ -122,6 +122,7 @@ class DragonGateModel(_ArchitectureBuilder):
                 If True, applies Batch Normalization to continuous features before embedding.
         """
         super().__init__()
+        self._reject_embedding_features(schema)
         self.schema = schema
         self.out_targets = out_targets
         
@@ -143,19 +144,10 @@ class DragonGateModel(_ArchitectureBuilder):
         }
 
         # -- 1. Setup Data Processing --
-        self.categorical_indices = []
-        self.cardinalities = []
-        if schema.categorical_index_map:
-            self.categorical_indices = list(schema.categorical_index_map.keys())
-            self.cardinalities = list(schema.categorical_index_map.values())
-            
-        self.nlp_indices = []
-        if getattr(schema, 'embedding_feature_names', None):
-            if schema.embedding_feature_names is not None:
-                self.nlp_indices = [schema.feature_names.index(name) for name in schema.embedding_feature_names]
-        
-        all_indices = set(range(len(schema.feature_names)))
-        self.numerical_indices = sorted(list(all_indices - set(self.categorical_indices) - set(self.nlp_indices)))
+        categorical = schema._ordered_categorical_map()
+        self.categorical_indices = list(categorical)
+        self.cardinalities = list(categorical.values())
+        self.numerical_indices = [i for i in range(len(schema.feature_names)) if i not in categorical]
         
         embedding_dims = [(c, embedding_dim) for c in self.cardinalities]
         n_continuous = len(self.numerical_indices)
@@ -165,13 +157,11 @@ class DragonGateModel(_ArchitectureBuilder):
             continuous_dim=n_continuous,
             categorical_embedding_dims=embedding_dims,
             batch_norm_continuous_input=batch_norm_continuous,
-            nlp_embedding_dim=len(self.nlp_indices),
-            nlp_proj_dim=embedding_dim
         )
         
         # Calculate total feature dimension after embedding
-        total_embedded_cat_dim = sum([d for _, d in embedding_dims])
-        self.n_features = n_continuous + total_embedded_cat_dim + (embedding_dim if self.nlp_indices else 0)
+        total_embedded_cat_dim = sum(d for _, d in embedding_dims)
+        self.n_features = n_continuous + total_embedded_cat_dim
         
         # -- 3. GFLU Backbone --
         self.gflu_stages = gflu_stages
@@ -238,10 +228,9 @@ class DragonGateModel(_ArchitectureBuilder):
         # Split inputs
         x_cont = x[:, self.numerical_indices].float()
         x_cat = _categorical_codes(x, self.categorical_indices, self.cardinalities, self.schema.feature_names)
-        x_nlp = x[:, self.nlp_indices].float() if self.nlp_indices else None
         
         # 1. Embeddings
-        x = self.embedding_layer(x_cont, x_cat, x_nlp)
+        x = self.embedding_layer(x_cont, x_cat)
         
         # 2. GFLU
         if self.gflu_stages > 0:

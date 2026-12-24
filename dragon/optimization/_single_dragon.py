@@ -5,7 +5,6 @@ from pathlib import Path
 
 from ..optimization_tools import create_optimization_bounds, load_continuous_bounds_template
 from ..inference import DragonInferenceHandler
-from ..schema import FeatureSchema
 from ..configuration import DragonOptimizerConfig
 from ..SQL import DragonSQL
 from ..SQL._dragon_SQL import _quote_identifier
@@ -16,6 +15,7 @@ from ..path_manager import make_fullpath, sanitize_filename
 from .._core import get_logger
 from ..keys._keys import MLTaskKeys, ParetoOptimizationKeys
 
+from ._inputs import _require_handler_schema
 from ._single_manual import FitnessEvaluator, create_pytorch_problem, run_optimization
 
 
@@ -31,10 +31,9 @@ class DragonOptimizer:
     """
     A wrapper class for setting up and running EvoTorch optimization tasks for regression models.
 
-    This class combines the functionality of `FitnessEvaluator`, `create_pytorch_problem`, and
-    `run_optimization` into a single, streamlined workflow. 
-    
-    SNES and CEM algorithms do not accept bounds, the given bounds will be used as an initial starting point.
+    The inference handler supplies the FeatureSchema used for bounds,
+    predictions and result columns. SNES and CEM use the bounds only to
+    initialize the search.
 
     Example:
         >>> # 1. Define configuration
@@ -47,35 +46,32 @@ class DragonOptimizer:
         ... )
         >>>
         >>> # 2. Initialize the optimizer
-        >>> optimizer = DragonOptimizer(
-        ...     inference_handler=my_handler,
-        ...     schema=schema,
-        ...     config=config
-        ... )
+        >>> handler = DragonInferenceHandler.from_finalizedfile("model.pth")
+        >>> optimizer = DragonOptimizer(handler, config)
         >>> # 3. Run the optimization
         >>> best_result = optimizer.run()
     """
     def __init__(self,
                  inference_handler: DragonInferenceHandler,
-                 schema: FeatureSchema,
                  config: DragonOptimizerConfig):
         """
         Initializes the optimizer by creating the EvoTorch problem and searcher.
 
+        The search includes continuous, lexical and statistical features and
+        integer category codes. Dense embeddings are omitted from solutions
+        and filled with zeros for prediction, which can affect the optimum.
+
         Args:
-            inference_handler (DragonInferenceHandler): 
-                An initialized inference handler containing the model.
-            schema (FeatureSchema): 
-                The definitive schema object.
-            config (DragonOptimizerConfig):
-                Configuration object containing optimization parameters.
+            inference_handler (DragonInferenceHandler): Regression handler with
+                a FeatureSchema from a FinalizedFile or the supplied model.
+            config (DragonOptimizerConfig): Target, bounds and search settings.
+
+        Raises:
+            ValueError: If the handler lacks a FeatureSchema, the task or target
+                is unsupported, or the bounds do not match the schema.
         """
-        # --- Store schema ---
-        self.schema = schema
-        # --- Store inference handler ---
         self.inference_handler = inference_handler
-        
-        # --- Store config ---
+        self.schema = _require_handler_schema(inference_handler)
         self.config = config
         
         # Ensure only Regression tasks are used
@@ -100,7 +96,7 @@ class DragonOptimizer:
 
         # Robust way to get bounds
         bounds = create_optimization_bounds(
-            schema=schema,
+            schema=self.schema,
             continuous_bounds_map=continuous_bounds,
             start_at_zero=config.discretize_start_at_zero
         )
@@ -130,8 +126,7 @@ class DragonOptimizer:
         # --- 2. Make a fitness function ---
         self.evaluator = FitnessEvaluator(
             inference_handler=inference_handler,
-            # Get categorical info from the schema
-            categorical_index_map=schema.categorical_index_map,
+            schema=self.schema,
             discretize_start_at_zero=config.discretize_start_at_zero,
             target_index=target_index
         )
@@ -162,7 +157,8 @@ class DragonOptimizer:
                 table for 'sqlite' or the results CSV for 'csv' and 'both'.
 
         Returns:
-            Optional[dict]: A dictionary with the best result if repetitions is 1, otherwise None.
+            Optional[dict]: Search variables and target scores for one repetition,
+                otherwise None. Dense embedding coordinates are never returned.
         """
         # Pass inference handler and target names for multi-target only
         if self.is_multi_target:
@@ -180,11 +176,7 @@ class DragonOptimizer:
             target_name=self.target_name,
             save_dir=self.config.save_directory,
             save_format=self.config.save_format, # type: ignore
-            # Get the definitive feature names (as a list) from the schema
-            feature_names=list(self.schema.feature_names),
-            # Get categorical info from the schema
-            categorical_map=self.schema.categorical_index_map,
-            categorical_mappings=self.schema.categorical_mappings,
+            schema=self.schema,
             repetitions=self.config.repetitions,
             verbose=plots_and_log, # log and plots requested
             discretize_start_at_zero=self.config.discretize_start_at_zero,
@@ -227,7 +219,8 @@ class DragonOptimizer:
                 treat_as_categorical=list(self.schema.categorical_feature_names)
             )
 
-            continuous_cols = [c for c in self.schema.continuous_feature_names if c in df_results.columns]
+            continuous_cols = [c for c in self.schema.feature_names
+                               if c in df_results.columns and c not in self.schema.categorical_feature_names]
             if continuous_cols and self.target_name in df_results.columns:
                 plot_pairgrid_continuous_vs_target(
                     df_continuous=df_results[continuous_cols],

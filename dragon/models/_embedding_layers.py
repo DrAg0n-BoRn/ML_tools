@@ -9,9 +9,11 @@ import torch
 import torch.nn as nn
 import math
 import numpy as np
-from typing import Optional
+from collections.abc import Sequence
+from typing import Optional, cast
 
 from .._core import get_logger
+from ..schema import FeatureSchema
 
 
 _LOGGER = get_logger("Tabular Embeddings")
@@ -63,8 +65,7 @@ class GhostBatchNorm1d(nn.Module):
 
 class Embedding1dLayer(nn.Module):
     """
-    Concatenates continuous features (processed by BN), categorical embeddings,
-    and projected NLP embeddings.
+    Concatenates continuous features and learned categorical embeddings.
     """
     def __init__(
         self,
@@ -73,19 +74,13 @@ class Embedding1dLayer(nn.Module):
         embedding_dropout: float = 0.0,
         batch_norm_continuous_input: bool = False,
         virtual_batch_size: Optional[int] = None,
-        nlp_embedding_dim: int = 0,
-        nlp_proj_dim: int = 0,
     ):
         super().__init__()
         self.continuous_dim = continuous_dim
         self.categorical_embedding_dims = categorical_embedding_dims
         self.batch_norm_continuous_input = batch_norm_continuous_input
-        self.nlp_embedding_dim = nlp_embedding_dim
 
         self.cat_embedding_layers = nn.ModuleList([nn.Embedding(x, y) for x, y in categorical_embedding_dims])
-
-        if nlp_embedding_dim > 0:
-            self.nlp_proj = nn.Linear(nlp_embedding_dim, nlp_proj_dim)
 
         if embedding_dropout > 0:
             self.embd_dropout = nn.Dropout(embedding_dropout)
@@ -95,7 +90,7 @@ class Embedding1dLayer(nn.Module):
         if batch_norm_continuous_input:
             self.normalizing_batch_norm = GhostBatchNorm1d(continuous_dim, virtual_batch_size)
 
-    def forward(self, x_cont: torch.Tensor, x_cat: torch.Tensor, x_nlp: Optional[torch.Tensor] = None) -> torch.Tensor:
+    def forward(self, x_cont: torch.Tensor, x_cat: torch.Tensor) -> torch.Tensor:
         embed = None
         # Process Continuous
         if self.continuous_dim > 0:
@@ -117,14 +112,6 @@ class Embedding1dLayer(nn.Module):
                 embed = categorical_embed
             else:
                 embed = torch.cat([embed, categorical_embed], dim=1)
-
-        # Process NLP Embeddings
-        if self.nlp_embedding_dim > 0 and x_nlp is not None:
-            nlp_embed = self.nlp_proj(x_nlp)
-            if embed is None:
-                embed = nlp_embed
-            else:
-                embed = torch.cat([embed, nlp_embed], dim=1)
 
         if self.embd_dropout is not None:
             embed = self.embd_dropout(embed)
@@ -165,15 +152,48 @@ class SharedEmbeddings(nn.Module):
         return out
 
 
+class _EmbeddingProjection(nn.Module):
+    """Project each source's dense coordinates into one token in input column order."""
+    def __init__(self, schema: FeatureSchema, feature_names: Sequence[str], projection_dim: int):
+        super().__init__()
+        sources: dict[str, str] = {}
+        if schema.embedding_features is not None:
+            schema._validate_feature_groups()
+            for name, source in schema.embedding_features.items():
+                for column in source["embeddings"]:
+                    sources[column] = name
+
+        # Column order also determines source order, independently of JSON key order.
+        groups: dict[str, list[int]] = {}
+        self.remaining_indices: list[int] = []
+        for index, column in enumerate(feature_names):
+            if column in sources:
+                groups.setdefault(sources[column], []).append(index)
+            else:
+                self.remaining_indices.append(index)
+
+        self.indices = list(groups.values())
+        self.projections = nn.ModuleList([
+            nn.Linear(len(indices), projection_dim) for indices in self.indices
+        ])
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Preserve batch and optional time dimensions before the source and token dimensions."""
+        tokens = []
+        for indices, layer in zip(self.indices, self.projections):
+            projection = cast(nn.Linear, layer)
+            tokens.append(projection(x[..., indices].to(projection.weight.dtype)))
+        return torch.stack(tokens, dim=-2)
+
+
 class Embedding2dLayer(nn.Module):
     """
-    Embeds categorical, continuous features, and NLP features into a
-    2D tensor (Batch, Num_Features, Embed_Dim).
+    Produce one token per numerical or categorical column and one per dense source.
+    Lexical and statistical columns follow the numerical path.
     """
     def __init__(
         self,
-        continuous_dim: int,
-        categorical_cardinality: list[int],
+        schema: FeatureSchema,
         embedding_dim: int,
         shared_embedding_strategy: Optional[str] = None,
         frac_shared_embed: float = 0.25,
@@ -181,17 +201,21 @@ class Embedding2dLayer(nn.Module):
         batch_norm_continuous_input: bool = False,
         embedding_dropout: float = 0.0,
         initialization: Optional[str] = None,
-        nlp_embedding_dim: int = 0,
     ):
         super().__init__()
-        self.continuous_dim = continuous_dim
-        self.categorical_cardinality = categorical_cardinality
+        self.feature_names = schema.feature_names
+        categorical = schema._ordered_categorical_map()
+        self.categorical_indices = list(categorical)
+        self.cardinalities = list(categorical.values())
+        self.embedding_projection = _EmbeddingProjection(schema, schema.feature_names, embedding_dim)
+        self.numerical_indices = [i for i in self.embedding_projection.remaining_indices if i not in categorical]
+        self.continuous_dim = len(self.numerical_indices)
+        self.num_tokens = self.continuous_dim + len(categorical) + len(self.embedding_projection.indices)
         self.embedding_dim = embedding_dim
         self.batch_norm_continuous_input = batch_norm_continuous_input
         self.shared_embedding_strategy = shared_embedding_strategy
         self.frac_shared_embed = frac_shared_embed
         self.embedding_bias = embedding_bias
-        self.nlp_embedding_dim = nlp_embedding_dim
 
         # Initialization Helper
         d_sqrt_inv = 1 / math.sqrt(embedding_dim)
@@ -211,17 +235,17 @@ class Embedding2dLayer(nn.Module):
                         add_shared_embed=(self.shared_embedding_strategy == "add"),
                         frac_shared_embed=self.frac_shared_embed,
                     )
-                    for c in categorical_cardinality
+                    for c in self.cardinalities
                 ]
             )
         else:
             self.cat_embedding_layers = nn.ModuleList(
-                [nn.Embedding(c, self.embedding_dim) for c in categorical_cardinality]
+                [nn.Embedding(c, self.embedding_dim) for c in self.cardinalities]
             )
 
         # 2. Categorical Bias
         if embedding_bias:
-            self.cat_embedding_bias = nn.Parameter(torch.Tensor(len(categorical_cardinality), self.embedding_dim))
+            self.cat_embedding_bias = nn.Parameter(torch.Tensor(len(self.cardinalities), self.embedding_dim))
             init_weights(self.cat_embedding_bias)
 
         # 3. Continuous Embedding
@@ -230,17 +254,9 @@ class Embedding2dLayer(nn.Module):
             self.cont_embedding_bias = nn.Parameter(torch.Tensor(self.continuous_dim, self.embedding_dim))
             init_weights(self.cont_embedding_bias)
 
-        # 4. NLP Embedding Projection
-        if self.nlp_embedding_dim > 0:
-            self.nlp_proj = nn.Linear(self.nlp_embedding_dim, self.embedding_dim)
-            if initialization:
-                init_weights(self.nlp_proj.weight)
+        if batch_norm_continuous_input and self.continuous_dim:
+            self.normalizing_batch_norm = nn.BatchNorm1d(self.continuous_dim)
 
-        # 5. Batch Norm
-        if batch_norm_continuous_input:
-            self.normalizing_batch_norm = nn.BatchNorm1d(continuous_dim)
-
-        # 6. Dropout
         if embedding_dropout > 0:
             self.embd_dropout = nn.Dropout(embedding_dropout)
         else:
@@ -248,6 +264,8 @@ class Embedding2dLayer(nn.Module):
 
         # Apply initialization to layers
         if initialization:
+            for projection in self.embedding_projection.projections:
+                init_weights(projection.weight)
             for m in self.cat_embedding_layers:
                 if isinstance(m, nn.Embedding):
                     init_weights(m.weight)
@@ -256,50 +274,29 @@ class Embedding2dLayer(nn.Module):
                     init_weights(m.shared_embed)
             init_weights(self.cont_embedding_layer.weight)
 
-    def forward(self, x_cont: torch.Tensor, x_cat: torch.Tensor, x_nlp: Optional[torch.Tensor] = None) -> torch.Tensor:
-        embed = None
-
-        # --- Process Continuous ---
-        if self.continuous_dim > 0:
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        tokens = []
+        if self.continuous_dim:
+            x_cont = x[:, self.numerical_indices].float()
             if self.batch_norm_continuous_input:
                 x_cont = self.normalizing_batch_norm(x_cont)
-
-            cont_idx = torch.arange(self.continuous_dim, device=x_cont.device).expand(x_cont.size(0), -1)
-            cont_embed = torch.mul(
-                x_cont.unsqueeze(2),
-                self.cont_embedding_layer(cont_idx)
-            )
-
+            cont_idx = torch.arange(self.continuous_dim, device=x.device).expand(x.size(0), -1)
+            cont_embed = x_cont.unsqueeze(2) * self.cont_embedding_layer(cont_idx)
             if self.embedding_bias:
                 cont_embed += self.cont_embedding_bias
-            embed = cont_embed
+            tokens.append(cont_embed)
 
-        # --- Process Categorical ---
-        if len(self.categorical_cardinality) > 0:
-            cat_embed = torch.cat(
-                [
-                    embedding_layer(x_cat[:, i]).unsqueeze(1)
-                    for i, embedding_layer in enumerate(self.cat_embedding_layers)
-                ],
-                dim=1
-            )
+        if self.categorical_indices:
+            x_cat = _categorical_codes(x, self.categorical_indices, self.cardinalities, self.feature_names)
+            cat_embed = torch.stack([layer(x_cat[:, i]) for i, layer in enumerate(self.cat_embedding_layers)], dim=1)
             if self.embedding_bias:
                 cat_embed += self.cat_embedding_bias
+            tokens.append(cat_embed)
 
-            if embed is None:
-                embed = cat_embed
-            else:
-                embed = torch.cat([embed, cat_embed], dim=1)
+        if self.embedding_projection.indices:
+            tokens.append(self.embedding_projection(x))
 
-        # --- Process NLP Embeddings ---
-        if self.nlp_embedding_dim > 0 and x_nlp is not None:
-            nlp_embed = self.nlp_proj(x_nlp).unsqueeze(1)
-            if embed is None:
-                embed = nlp_embed
-            else:
-                embed = torch.cat([embed, nlp_embed], dim=1)
-
+        embed = torch.cat(tokens, dim=1)
         if self.embd_dropout is not None:
             embed = self.embd_dropout(embed)
-
-        return embed # type: ignore
+        return embed

@@ -36,6 +36,7 @@ _DITS = ("DragonDiT", "DragonDiTV2", *_GUIDED_DITS)
 _TRANSFORMER_MODELS = ("DragonDINOClassifier", "DragonTextClassifier")
 _MODEL_REGISTRY: dict[str, type[nn.Module]] = {}
 _MISSING = object()
+_MODEL_MODULES = ("models", "models_nlp", "models_sequence", "models_vision", "models_diffusion", "models_transformers")
 
 
 def _require(condition: bool, message: str) -> None:
@@ -128,7 +129,7 @@ def _builtin_models(model_name: Optional[str] = None) -> dict[str, type[nn.Modul
     """Resolve only the package's explicit model exports; do not import file-supplied paths."""
     result: dict[str, type[nn.Module]] = {}
     modules = [import_module(f"..{name}", package=__package__)
-               for name in ("models", "models_sequence", "models_vision", "models_diffusion")]
+               for name in _MODEL_MODULES]
     if model_name in _TRANSFORMER_MODELS:
         try:
             modules.append(import_module("..models_transformers", package=__package__))
@@ -187,9 +188,12 @@ def _autoencoder_fingerprint(architecture: dict[str, Any], state: dict[str, Any]
     _require(architecture["model"] in _AUTOENCODERS, "Expected a Dragon autoencoder architecture.")
     config = _dictionary(architecture["config"], "The autoencoder requires its architecture configuration.")
     schema = _dictionary(config.get(SchemaKeys.SCHEMA_DICT), "The autoencoder requires its feature schema.")
-    # Categorical embedding layers follow the insertion order of the index map.
-    indices = list(schema.get(SchemaKeys.CATEGORICAL_INDEX_MAP) or {})
-    description = (architecture["model"], config, indices)
+    # JSON object keys can be strings. Use the same numeric positions as the decoder.
+    restored = FeatureSchema.from_dict(schema)
+    if restored.categorical_index_map is not None:
+        schema = {**schema, SchemaKeys.CATEGORICAL_INDEX_MAP: restored.categorical_index_map}
+        config = {**config, SchemaKeys.SCHEMA_DICT: schema}
+    description = (architecture["model"], config, restored.categorical_indices)
     digest = sha256(json.dumps(description, sort_keys=True, separators=(",", ":")).encode())
     _require(bool(state) and all(isinstance(key, str) for key in state), "Invalid autoencoder state dictionary.")
     for name in sorted(state):
@@ -211,10 +215,20 @@ def _validate_diffusion_dimensions(encoder: Any, diffusion_model: Any) -> None:
              "The DiT embed_dim must match the autoencoder embedding_dim.")
 
 
+def _validate_model_schema(model: nn.Module, data: dict[str, Any]) -> None:
+    """Check feature order and roles before loading weights, even when tensor shapes agree."""
+    _require(isinstance(model, nn.Module), "model must be a torch.nn.Module instance.")
+    model_schema = getattr(model, "schema", None)
+    if isinstance(model_schema, FeatureSchema) and data.get(K.SCHEMA) is not None:
+        model_schema._validate_feature_groups()
+        _require(model_schema == FeatureSchema.from_dict(data[K.SCHEMA]),
+                 "The supplied model's FeatureSchema differs from the FinalizedFile schema.")
+
+
 def build_model(data: dict[str, Any], model: Optional[nn.Module] = None) -> nn.Module:
     """Reconstruct the architecture, leaving weight loading to the inference core."""
     if model is not None:
-        _require(isinstance(model, nn.Module), "model must be a torch.nn.Module instance.")
+        _validate_model_schema(model, data)
         return model
     architecture = _dictionary(data.get(K.MODEL_ARCHITECTURE), "The model architecture must be a dictionary with string keys.")
     name, config = architecture["model"], architecture["config"]
@@ -255,7 +269,9 @@ def build_model(data: dict[str, Any], model: Optional[nn.Module] = None) -> nn.M
     return restored
 
 
-def _validate_scaler(state: Any, enabled: Any, width: int, name: str) -> None:
+def _validate_scaler(state: Any, enabled: Any, width: int, name: str,
+                     expected_indices: Optional[tuple[int, ...]] = None) -> None:
+    """Check scaler state and, for enabled feature scaling, its ordered schema positions."""
     _require(type(enabled) is bool, f"'{name}_scaling_enabled' must explicitly be True or False.")
     if not enabled:
         _require(state is None, f"'{name}' scaling is disabled but scaler state is present.")
@@ -272,6 +288,9 @@ def _validate_scaler(state: Any, enabled: Any, width: int, name: str) -> None:
         raise ValueError(message)
     _require(len(indices) == len(set(indices)) and all(0 <= i < width for i in indices),
              f"The {name} scaler indices do not match the saved column layout.")
+    if expected_indices is not None:
+        _require(tuple(indices) == expected_indices,
+                 "Feature scaler indices must match the scalable columns in schema order.")
     for label, tensor in (("mean", mean), ("std", std)):
         _require(tensor.ndim == 1 and tensor.numel() == len(indices),
                  f"The {name} scaler {label} must match its column indices.")
@@ -346,6 +365,7 @@ def validate_bundle(data: dict[str, Any]) -> None:
     _require(all(k in scalers for k in (ScalerKeys.FEATURE_SCALER, ScalerKeys.TARGET_SCALER)),
              "The finalized file must declare both feature and target scaler states.")
     feature_width = target_width = 0
+    feature_indices = None
     if task in DIFFUSION_TASKS:
         _validate_diffusion_metadata(data)
     if _requires_targets(task, architecture["model"]):
@@ -353,15 +373,16 @@ def validate_bundle(data: dict[str, Any]) -> None:
         target_width = len(data[K.TARGET_NAMES])
     if task not in (*VISION_TASKS, T.DIFFUSION):
         schema_data = _dictionary(data.get(K.SCHEMA), "A FeatureSchema is required for tabular and sequence inference.")
-        schema = FeatureSchema.from_dict(deepcopy(schema_data))
+        # Restoring the schema validates all feature groups and per-source policies.
+        schema = FeatureSchema.from_dict(schema_data)
         _names(data.get(K.FEATURE_NAMES), K.FEATURE_NAMES)
         _require(list(schema.feature_names) == data[K.FEATURE_NAMES], "Feature names do not match the saved schema order.")
-        for group in (schema.continuous_feature_names, schema.categorical_feature_names, schema.embedding_feature_names or ()):
-            _require(all(n in schema.feature_names for n in group), "The schema contains unknown feature names.")
-        feature_width = len(schema.feature_names)
+        feature_width = schema.number_of_features
+        feature_indices = schema.scalable_indices
         config = architecture["config"] or {}
         if SchemaKeys.SCHEMA_DICT in config:
-            _require(_same(config[SchemaKeys.SCHEMA_DICT], schema_data), "Model and dataset schemas differ.")
+            model_schema = _dictionary(config[SchemaKeys.SCHEMA_DICT], "The model schema must be a dictionary.")
+            _require(FeatureSchema.from_dict(model_schema) == schema, "Model and dataset schemas differ.")
     if task in VISION_TASKS:
         _require(data.get(K.SCHEMA) is None, "Vision bundles must not contain a tabular schema.")
         _require(type(data.get(K.IN_CHANNELS)) is int and data[K.IN_CHANNELS] > 0, "Vision bundles require a positive in_channels value.")
@@ -371,7 +392,8 @@ def validate_bundle(data: dict[str, Any]) -> None:
     else:
         _require(data.get(K.TRANSFORM_RECIPE) is None, "Only vision bundles can contain vision transformations.")
 
-    _validate_scaler(scalers[ScalerKeys.FEATURE_SCALER], data.get(K.FEATURE_SCALING_ENABLED), feature_width, "feature")
+    _validate_scaler(scalers[ScalerKeys.FEATURE_SCALER], data.get(K.FEATURE_SCALING_ENABLED),
+                     feature_width, "feature", feature_indices)
     _validate_scaler(scalers[ScalerKeys.TARGET_SCALER], data.get(K.TARGET_SCALING_ENABLED), target_width, "target")
     if task in T.ALL_SEQUENCE_TASKS:
         target_types = _dictionary(data.get(K.TARGET_TYPES), "Sequence target types must be a dictionary with string keys.")

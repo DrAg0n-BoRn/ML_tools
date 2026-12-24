@@ -65,7 +65,8 @@ def validate_schema_match(
 
 def extract_continuous_features(df: pd.DataFrame, schema: FeatureSchema) -> pd.DataFrame:
     """
-    Returns a DataFrame containing only the continuous features defined in the schema.
+    Selects ordinary continuous features. Generated columns stay in their
+    embedding group even when listed in schema.scalable_feature_names.
     
     Args:
         df (pd.DataFrame): The input DataFrame.
@@ -95,20 +96,21 @@ def extract_categorical_features(df: pd.DataFrame, schema: FeatureSchema) -> pd.
 
 def extract_embedding_features(df: pd.DataFrame, schema: FeatureSchema) -> pd.DataFrame:
     """
-    Returns a DataFrame containing only the embedding features defined in the schema.
+    Selects available generated columns from all sources in schema order.
     
     Args:
         df (pd.DataFrame): The input DataFrame.
         schema (FeatureSchema): The schema defining feature types.
         
     Returns:
-        pd.DataFrame: A new DataFrame containing only the embedding features.
+        pd.DataFrame: Dense embeddings, lexical features and statistics.
+            Preserves the input index even when no columns are selected.
     """
-    if not schema.embedding_feature_names:
-        _LOGGER.info("No embedding features defined in the schema. returning an empty DataFrame.")
+    if schema.embedding_features is None:
         return df.iloc[:, :0].copy()
     
-    available_cols = [col for col in schema.embedding_feature_names if col in df.columns]
+    generated = set(schema.embedding_features.feature_names)
+    available_cols = [col for col in schema.feature_names if col in generated and col in df.columns]
     return df[available_cols].copy()
 
 
@@ -118,8 +120,8 @@ def enforce_schema_dtypes(
     categorical_as: Literal["int", "str"] = "int"
 ) -> pd.DataFrame:
     """
-    Explicitly casts continuous features to numeric, embedding features to numeric, and categorical features to 
-    either int or str, preventing silent downstream type errors.
+    Casts continuous and generated features to numeric and categorical features
+    to either int or str. This operation does not scale any values.
     
     Args:
         df (pd.DataFrame): The input DataFrame.
@@ -131,14 +133,10 @@ def enforce_schema_dtypes(
     """
     df_out = df.copy()
     
-    for col in schema.continuous_feature_names:
+    generated = schema.embedding_features.feature_names if schema.embedding_features else ()
+    for col in schema.continuous_feature_names + generated:
         if col in df_out.columns:
             df_out[col] = pd.to_numeric(df_out[col], errors='coerce')
-    
-    if schema.embedding_feature_names:
-        for col in schema.embedding_feature_names:
-            if col in df_out.columns:
-                df_out[col] = pd.to_numeric(df_out[col], errors='coerce')
     
     for col in schema.categorical_feature_names:
         if col in df_out.columns:

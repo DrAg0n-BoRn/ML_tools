@@ -2,6 +2,7 @@ import torch
 import numpy as np
 from typing import Union, Any
 
+from ..schema import DragonEmbedding
 from ..schema._schema_validation import _resolve_schema_columns
 
 from ..keys._keys import ChainKeys, MLTaskKeys, PyTorchInferenceKeys
@@ -20,6 +21,20 @@ __all__ = [
 ]
 
 
+def _embedding_columns(metadata: DragonEmbedding | None) -> dict[str, tuple[str, str, str, str | None, bool, bool]]:
+    """Describe generated columns independently of the order and subset a handler uses."""
+    columns = {}
+    if metadata is not None:
+        for name, source in metadata.items():
+            scaled = set(source["scale_features"])
+            optimizable = set(source["optimizable_features"])
+            for role in ("embeddings", "lexical", "statistics"):
+                for column in source[role]:
+                    columns[column] = (name, source["source"], role, source["encoder_fingerprint"],
+                                       column in scaled, column in optimizable)
+    return columns
+
+
 class DragonChainInference:
     """
     Orchestrates a sequential chain of DragonInferenceHandlers.
@@ -27,12 +42,17 @@ class DragonChainInference:
     Supply inputs in the first handler's training order. Each prediction becomes
     a feature named `pred_<target_id>` for later handlers. Each handler receives
     its saved features in training order, including any earlier predictions it
-    uses. Handlers without saved names receive all available columns in order.
-    If the first handler has no saved names, the entire chain uses positional inputs.
+    uses. Chains without precomputed embeddings support positional inputs when
+    the first handler has no saved names.
+
+    Chains with embeddings require named inputs. A later handler may reorder
+    or omit columns. Shared generated columns must match the first handler's
+    source, modality, role, encoder fingerprint and processing policies.
+    A missing fingerprint matches only another missing fingerprint.
 
     Target IDs must be unique across the chain. The chain copies the handler
     list and records each handler's target IDs and feature order. Rebuild it
-    after changing a handler's target IDs or input layout.
+    after changing a handler's target IDs, input layout or embedding metadata.
     """
     def __init__(self, handlers: list[DragonInferenceHandler]):
         """
@@ -41,7 +61,8 @@ class DragonChainInference:
 
         Raises:
             ValueError: If the chain is empty, a target ID repeats within or across
-                handlers, or a required feature is missing, invalid or ambiguous.
+                handlers, a required feature is missing, invalid or ambiguous,
+                or handlers disagree on the embedding metadata for a shared input.
             AttributeError: If a handler's `target_ids` is None.
         """
         if not handlers:
@@ -51,10 +72,36 @@ class DragonChainInference:
         self.handlers = list(handlers)
         self._target_ids_by_handler = self._validate_chain()
         self._feature_names: list[list[str] | None] = []
+        self._embeddings: list[DragonEmbedding | None] = []
         for handler in self.handlers:
             names = getattr(handler, "feature_names", None)
             self._feature_names.append(list(names) if names is not None else None)
+            schema = getattr(handler, "schema", None)
+            self._embeddings.append(schema.embedding_features if schema is not None else None)
         self._feature_indices = self._resolve_feature_indices()
+        self._validate_embeddings()
+
+    def _validate_embeddings(self) -> None:
+        """Check the original input columns before any handler runs."""
+        if not any(self._embeddings):
+            return
+
+        original = _embedding_columns(self._embeddings[0])
+        for i, names in enumerate(self._feature_names):
+            if names is None:
+                message = f"Handler at index {i} requires named inputs to validate embedding features in this chain."
+                _LOGGER.error(message)
+                raise ValueError(message)
+            if i == 0:
+                continue
+
+            current = _embedding_columns(self._embeddings[i])
+            for column in names:
+                if original.get(column) != current.get(column):
+                    message = (f"Embedding metadata mismatch for '{column}' in handler at index {i}. "
+                               "Check the source, role, encoder fingerprint, scaling and optimization settings.")
+                    _LOGGER.error(message)
+                    raise ValueError(message)
 
     def _validate_chain(self) -> list[list[str]]:
         """Validate uniqueness across the chain and copy each handler's target IDs in order."""
@@ -128,6 +175,13 @@ class DragonChainInference:
                 _LOGGER.error(message)
                 raise ValueError(message)
 
+            schema = getattr(handler, "schema", None)
+            metadata = schema.embedding_features if schema is not None else None
+            if metadata is not self._embeddings[i] and metadata != self._embeddings[i]:
+                message = f"Embedding metadata changed for handler at index {i}. Rebuild the chain before predicting."
+                _LOGGER.error(message)
+                raise ValueError(message)
+
     @property
     def target_ids(self) -> list[str]:
         """Returns a fresh list of the validated target IDs in chain order."""
@@ -140,7 +194,7 @@ class DragonChainInference:
         Run each batch through the entire chain before processing the next one.
 
         Before running the first model, the chain verifies that each handler
-        still has its original target IDs and feature order. Each handler must
+        still has its original target IDs, feature order and embedding metadata. Each handler must
         return one prediction or label column per target ID in the declared order.
 
         Args:
@@ -157,7 +211,7 @@ class DragonChainInference:
                 sample retains the batch dimension.
 
         Raises:
-            ValueError: If a handler's target IDs or feature order changed, the
+            ValueError: If a handler's target IDs, feature order or embedding metadata changed, the
                 input shape is incompatible with the first handler, or a handler's
                 output does not contain one column per target ID.
         """

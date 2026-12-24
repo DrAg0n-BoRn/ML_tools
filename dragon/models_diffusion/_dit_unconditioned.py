@@ -19,7 +19,8 @@ class DragonDiT(_BaseDragonDiT):
     """
     Unconditioned DiT model for generating sequences using Flow Matching.
     
-    Modality-agnostic architecture that can work with images, text, audio, time series, or tabular data, as long as the input is tokenized into a sequence of embeddings.
+    Dragon's tabular diffusion pipeline uses latent tokens from a Dragon
+    autoencoder. The autoencoder rejects precomputed embedding features.
     """
     def __init__(self, 
                  embed_dim: int,

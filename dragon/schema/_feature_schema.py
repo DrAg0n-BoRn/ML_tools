@@ -7,6 +7,7 @@ from .._core import get_logger
 from ..path_manager import make_fullpath
 from ..keys._keys import SchemaKeys, DatasetKeys, PytorchModelArchitectureKeys
 
+from ._dragon_embedding import DragonEmbedding
 from ._schema_load_ops import prepare_schema_from_json
 
 
@@ -19,7 +20,16 @@ __all__ = [
 
 
 class FeatureSchema(NamedTuple):
-    """Holds the final, definitive schema for the model pipeline."""
+    """
+    Defines the model's column order and feature groups.
+
+    Each column belongs to exactly one group. Continuous features are ordinary
+    numeric inputs. Generated numeric inputs retain their source, role and
+    processing policies in embedding_features. Use scalable_feature_names
+    to select columns for standardization across both groups. Categorical
+    indices are absolute positions in feature_names. Model layers follow
+    those positions in ascending order, regardless of dictionary key order.
+    """
     
     # The final, ordered list of all feature names
     feature_names: tuple[str, ...]
@@ -36,14 +46,68 @@ class FeatureSchema(NamedTuple):
     # Map string-to-int category values (e.g., {'color': {'red': 0, 'blue': 1}})
     categorical_mappings: Optional[dict[str, dict[str, int]]]
     
-    # embedding feature names, continuous in nature but should not be normalized (e.g., embeddings, pre-trained features)
-    embedding_feature_names: Optional[tuple[str, ...]] = None
+    # Generated numeric features and their per-source processing policies
+    embedding_features: Optional[DragonEmbedding] = None
+
+    def _validate_feature_groups(self) -> None:
+        """Check the same feature partition when building and restoring a schema."""
+        if self.embedding_features is not None and not isinstance(self.embedding_features, DragonEmbedding):
+            message = "embedding_features must be a DragonEmbedding or None."
+            _LOGGER.error(message)
+            raise TypeError(message)
+
+        generated = self.embedding_features.feature_names if self.embedding_features else ()
+        groups = self.continuous_feature_names + self.categorical_feature_names + generated
+        if len(set(groups)) != len(groups):
+            message = "Each feature must belong to only one of the continuous, categorical and embedding groups."
+            _LOGGER.error(message)
+            raise ValueError(message)
+
+        mismatch = set(groups).symmetric_difference(self.feature_names)
+        if mismatch:
+            message = f"Feature groups must cover the schema exactly. Mismatched columns: {sorted(mismatch)}."
+            _LOGGER.error(message)
+            raise ValueError(message)
+
+        self._ordered_categorical_map()
+
+    def _ordered_categorical_map(self) -> dict[int, int]:
+        """Validate category positions and return their cardinalities in model input order."""
+        categories = set(self.categorical_feature_names)
+        mappings = self.categorical_mappings if self.categorical_mappings is not None else {}
+        if (not isinstance(mappings, dict) or not set(mappings).issubset(categories)
+                or any(not isinstance(mapping, dict) for mapping in mappings.values())):
+            message = "categorical_mappings must contain label dictionaries for declared categorical features only."
+            _LOGGER.error(message)
+            raise ValueError(message)
+
+        positions = [i for i, name in enumerate(self.feature_names) if name in categories]
+        counts = self.categorical_index_map
+        if counts is None and categories == set(mappings):
+            # A schema with label mappings alone also defines the cardinalities.
+            counts = {i: len(mappings[self.feature_names[i]]) for i in positions}
+        if (not isinstance(counts, dict) or any(type(i) is not int for i in counts)
+                or set(counts) != set(positions)):
+            message = f"categorical_index_map must match the categorical positions in feature_names: {positions}."
+            _LOGGER.error(message)
+            raise ValueError(message)
+
+        ordered = {}
+        for index in positions:
+            name = self.feature_names[index]
+            count = counts[index]
+            if type(count) is not int or count < 1 or (name in mappings and len(mappings[name]) != count):
+                message = f"Invalid categorical cardinality for '{name}' at position {index}: {count!r}."
+                _LOGGER.error(message)
+                raise ValueError(message)
+            ordered[index] = count
+        return ordered
     
     def to_json(self, directory: Union[str, Path], verbose: bool = True, save_description: bool = True) -> None:
         """
         Saves the schema as 'FeatureSchema.json' to the provided directory. 
         
-        Handles conversion of Tuple->List and IntKeys->StrKeys automatically.
+        Includes the metadata for every embedding source.
         
         Args:
             directory: The directory where the JSON file will be saved.
@@ -55,8 +119,7 @@ class FeatureSchema(NamedTuple):
         file_path = dir_path / SchemaKeys.SCHEMA_FILENAME
         
         try:
-            # Convert named tuple to dict
-            data = self._asdict()
+            data = self.to_dict()
             
             # Write to disk
             with open(file_path, 'w', encoding='utf-8') as f:
@@ -75,22 +138,37 @@ class FeatureSchema(NamedTuple):
     
     def to_dict(self) -> dict[str, Any]:
         """
-        Converts the FeatureSchema to a dictionary format.
-        
-        Note: This returns the raw dictionary representation. Tuples and integer keys are 
-        preserved and rely on downstream JSON serialization for casting if needed.
+        Converts the schema and its embedding metadata to plain dictionaries.
+
+        Returns:
+            dict: Feature tuples and integer category indices in feature order
+                are preserved until JSON serialization.
         """
-        return self._asdict()
+        data = self._asdict()
+        if self.categorical_index_map is not None:
+            data["categorical_index_map"] = self._ordered_categorical_map()
+        if self.embedding_features is not None:
+            data["embedding_features"] = self.embedding_features.to_dict()
+        return data
     
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> 'FeatureSchema':
         """
-        Creates a FeatureSchema instance from a dictionary, converting Lists back to Tuples and StrKeys back to IntKeys as needed.
+        Restores feature tuples, integer indices and embedding metadata.
+        Categorical positions must match the declared categorical columns.
+        They are restored in numeric order even if JSON keys were sorted as text.
+
+        Args:
+            data: Schema dictionary from to_dict() or a JSON artifact.
+
+        Returns:
+            FeatureSchema: The restored schema with validated feature groups.
         """
         try:
-            schema_kwargs = prepare_schema_from_json(data)
-            return cls(**schema_kwargs)
-        except (ValueError, KeyError) as e:
+            schema = cls(**prepare_schema_from_json(data))
+            schema._validate_feature_groups()
+            return schema
+        except (TypeError, ValueError, KeyError) as e:
             _LOGGER.error(f"Failed to create FeatureSchema from dict: {e}")
             raise
         
@@ -99,7 +177,7 @@ class FeatureSchema(NamedTuple):
         """
         Loads a 'FeatureSchema.json' from the provided directory.
         
-        Restores Tuples from Lists and Integer Keys from Strings.
+        Restores feature tuples, integer indices and embedding metadata.
         """
         # validate directory
         dir_path = make_fullpath(directory, enforce="directory")
@@ -113,9 +191,7 @@ class FeatureSchema(NamedTuple):
             with open(file_path, 'r', encoding='utf-8') as f:
                 data: dict[str, Any] = json.load(f)
             
-            # Logic delegated to shared helper
-            schema_kwargs = prepare_schema_from_json(data)
-            schema = cls(**schema_kwargs)
+            schema = cls.from_dict(data)
 
             if verbose:
                 _LOGGER.info(f"{schema} loaded from '{dir_path.name}/{SchemaKeys.SCHEMA_FILENAME}'")
@@ -166,21 +242,10 @@ class FeatureSchema(NamedTuple):
             _LOGGER.error(error_msg)
             raise KeyError()
 
-        data = config[SchemaKeys.SCHEMA_DICT]
-
-        # 4. Reconstruct Schema (Restore Types)
-        try:
-            schema_kwargs = prepare_schema_from_json(data)
-            schema = cls(**schema_kwargs)
-
-            if verbose:
-                _LOGGER.info(f"{schema} extracted from architecture '{target_path.parent.name}/{target_path.name}'")
-
-            return schema
-
-        except (ValueError, KeyError) as e:
-            _LOGGER.error(f"Failed to parse FeatureSchema from architecture file: {e}")
-            raise
+        schema = cls.from_dict(config[SchemaKeys.SCHEMA_DICT])
+        if verbose:
+            _LOGGER.info(f"{schema} extracted from architecture '{target_path.parent.name}/{target_path.name}'")
+        return schema
 
     def _save_helper(self, artifact: tuple[str, ...], directory: Union[str,Path], filename: str, verbose: bool):
         to_save = list(artifact)
@@ -236,16 +301,18 @@ class FeatureSchema(NamedTuple):
         
     def save_embedding_features(self, directory: Union[str,Path], verbose: bool=True):
         """
-        Saves embedding feature names to a text file.
+        Saves all generated column names in model order, including lexical
+        features and statistics. The full metadata is saved by to_json().
 
         Args:
             directory: The directory where the file will be saved.
             verbose: If True, prints a confirmation message upon saving.
         """
-        if not self.embedding_feature_names:
+        if self.embedding_features is None:
             _LOGGER.warning("No embedding feature names to save.")
             return
-        self._save_helper(artifact=self.embedding_feature_names,
+        generated = set(self.embedding_features.feature_names)
+        self._save_helper(artifact=tuple(name for name in self.feature_names if name in generated),
                           directory=directory,
                           filename=DatasetKeys.EMBEDDING_NAMES,
                           verbose=verbose)
@@ -274,14 +341,14 @@ class FeatureSchema(NamedTuple):
         
     def save_artifacts(self, directory: Union[str,Path], verbose: bool=True):
         """
-        Saves feature names, categorical feature names, continuous feature names to separate text files.
+        Saves all column names, each populated feature group and the schema description to text files.
         """
         self.save_all_features(directory=directory, verbose=False)
         if self.continuous_feature_names:
             self.save_continuous_features(directory=directory, verbose=False)
         if self.categorical_feature_names:
             self.save_categorical_features(directory=directory, verbose=False)
-        if self.embedding_feature_names:
+        if self.embedding_features is not None:
             self.save_embedding_features(directory=directory, verbose=False)
             
         self.save_description(directory=directory, verbose=False)
@@ -296,8 +363,27 @@ class FeatureSchema(NamedTuple):
     
     @property
     def number_of_continuous_features(self) -> int:
-        """Returns the number of continuous features defined in the schema."""
+        """Count ordinary continuous features, excluding all generated columns."""
         return len(self.continuous_feature_names)
+
+    @property
+    def scalable_indices(self) -> tuple[int, ...]:
+        """Return positions to standardize in the full, ordered feature tensor."""
+        selected = set(self.continuous_feature_names)
+        if self.embedding_features is not None:
+            for source in self.embedding_features.values():
+                selected.update(source["scale_features"])
+        return tuple(index for index, name in enumerate(self.feature_names) if name in selected)
+
+    @property
+    def scalable_feature_names(self) -> tuple[str, ...]:
+        """
+        Return ordinary continuous features and the generated columns explicitly
+        listed in each source's scale_features, in model input order.
+
+        An empty tuple means that fitting a feature scaler is unnecessary.
+        """
+        return tuple(self.feature_names[index] for index in self.scalable_indices)
 
     @property
     def number_of_categorical_features(self) -> int:
@@ -306,17 +392,13 @@ class FeatureSchema(NamedTuple):
     
     @property
     def categorical_indices(self) -> tuple[int, ...]:
-        """Returns the indices of the categorical features as a tuple of integers."""
-        if self.categorical_index_map:
-            return tuple(self.categorical_index_map.keys())
-        return ()
+        """Return categorical positions in the order they appear in feature_names."""
+        return tuple(self._ordered_categorical_map())
     
     @property
     def number_of_embedding_features(self) -> int:
-        """Returns the number of embedding features defined in the schema."""
-        if self.embedding_feature_names:
-            return len(self.embedding_feature_names)
-        return 0
+        """Count all generated columns, including lexical features and statistics."""
+        return len(self.embedding_features.feature_names) if self.embedding_features else 0
 
     def __repr__(self) -> str:
         """Returns a concise representation of the schema's contents."""

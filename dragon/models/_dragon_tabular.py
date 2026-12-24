@@ -13,7 +13,7 @@ from .._core import get_logger
 from ..keys._keys import SchemaKeys
 
 from ._base_save_load import _ArchitectureBuilder
-from ._embedding_layers import _categorical_codes
+from ._embedding_layers import _categorical_codes, _EmbeddingProjection
 
 
 _LOGGER = get_logger("Dragon TabularTransformer")
@@ -22,13 +22,6 @@ _LOGGER = get_logger("Dragon TabularTransformer")
 __all__ = [
     "DragonTabularTransformer"
 ]
-
-
-def _numerical_indices(schema: FeatureSchema) -> list[int]:
-    categorical = schema.categorical_index_map or {}
-    dense_embeddings = set(schema.embedding_feature_names or ())
-    return [i for i, name in enumerate(schema.feature_names)
-            if i not in categorical and name not in dense_embeddings]
 
 
 # Based on FT-Transformer architecture from "Tabular Transformers for Classification and Regression" (2021)
@@ -52,7 +45,8 @@ class DragonTabularTransformer(_ArchitectureBuilder):
         """
         Args:
             schema (FeatureSchema): 
-                The definitive FeatureSchema object.
+                Each dense source becomes one token. Lexical and statistical columns
+                use the same numerical encoder as ordinary continuous features.
             out_targets (int): 
                 Number of output targets.
             embedding_dim (int): 
@@ -90,15 +84,6 @@ class DragonTabularTransformer(_ArchitectureBuilder):
         """
         # _ArchitectureBuilder init sets up self.model_hparams
         super().__init__()
-        
-         # --- Get info from schema ---
-        in_features = len(schema.feature_names)
-        categorical_index_map = schema.categorical_index_map
-
-         # --- Validation ---
-        if categorical_index_map and (max(categorical_index_map.keys()) >= in_features):
-            _LOGGER.error(f"A categorical index ({max(categorical_index_map.keys())}) is out of bounds for the provided input features ({in_features}).")
-            raise ValueError()
         
         # --- Save configuration ---
         self.schema = schema # <-- Save the whole schema
@@ -155,7 +140,7 @@ class DragonTabularTransformer(_ArchitectureBuilder):
                 or its 2-D feature tensor, in schema.feature_names order and in the
                 same units or scaling. Every supplied row is
                 used to fit the boundaries, so pass only the training split. Numerical
-                values must be finite. Categorical and dense text-embedding columns
+                values must be finite. Categorical and dense embedding columns
                 keep their existing encoders. For indexed PyTorch datasets, each
                 item can be a feature vector, (features, target), or a dictionary
                 containing "features" or "x". Labels are ignored.
@@ -226,7 +211,7 @@ class DragonTabularTransformer(_ArchitectureBuilder):
 
         quantiles = np.linspace(0.0, 1.0, int(n_bins) + 1)
         edges = {}
-        for idx in _numerical_indices(schema):
+        for idx in self.tokenizer.numerical_indices:
             name = schema.feature_names[idx]
             if name in edges:
                 message = f"Numerical feature {name!r} appears more than once in the schema."
@@ -354,7 +339,7 @@ class _FeatureTokenizer(nn.Module):
     """
     Transforms raw numerical and categorical features from any column order 
     into a sequence of embeddings. Numerical columns use Fourier features or
-    fitted piecewise-linear embeddings. Dense NLP embeddings use a linear projection.
+    fitted piecewise-linear embeddings. Each dense source has its own linear projection.
     """
     def __init__(self,
                  schema: FeatureSchema,
@@ -365,23 +350,13 @@ class _FeatureTokenizer(nn.Module):
 
         self.uses_piecewise = False
 
-        categorical_map = schema.categorical_index_map
-        
-        if categorical_map:
-            self.categorical_indices = list(categorical_map.keys())
-            self.feature_names = schema.feature_names
-            cardinalities = list(categorical_map.values())
-        else:
-            self.categorical_indices = []
-            cardinalities = []
-            
-        self.nlp_indices = []
-        if getattr(schema, 'embedding_feature_names', None):
-            if schema.embedding_feature_names is not None:
-                self.nlp_indices = [schema.feature_names.index(name) for name in schema.embedding_feature_names]
-        
-        self.numerical_indices = _numerical_indices(schema)
-        
+        self.feature_names = schema.feature_names
+        categorical_map = schema._ordered_categorical_map()
+        self.categorical_indices = list(categorical_map)
+        self.cardinalities = list(categorical_map.values())
+        self.embedding_projection = _EmbeddingProjection(schema, schema.feature_names, embedding_dim)
+        self.numerical_indices = [i for i in self.embedding_projection.remaining_indices if i not in categorical_map]
+
         self.embedding_dim = embedding_dim
         
         # Register this slot in the same order for fresh and reconstructed optimizers.
@@ -394,12 +369,9 @@ class _FeatureTokenizer(nn.Module):
             )
         
         self.categorical_embeddings = nn.ModuleList(
-            [nn.Embedding(num_embeddings=c, embedding_dim=embedding_dim) for c in cardinalities]
+            [nn.Embedding(num_embeddings=c, embedding_dim=embedding_dim) for c in self.cardinalities]
         )
         
-        if self.nlp_indices:
-            self.nlp_proj = nn.Linear(len(self.nlp_indices), embedding_dim)
-
         self.layer_norm = nn.LayerNorm(embedding_dim)
 
     def set_piecewise_embeddings(self, schema: FeatureSchema, bin_edges: dict[str, list[float]]) -> None:
@@ -436,8 +408,7 @@ class _FeatureTokenizer(nn.Module):
             tokens_list.append(numerical_tokens)
         
         if self.categorical_indices:
-            cardinalities: list[int] = [layer.num_embeddings for layer in self.categorical_embeddings] # type: ignore
-            x_categorical = _categorical_codes(x, self.categorical_indices, cardinalities, getattr(self, "feature_names", ()))
+            x_categorical = _categorical_codes(x, self.categorical_indices, self.cardinalities, self.feature_names)
             categorical_tokens = []
             for i, embed_layer in enumerate(self.categorical_embeddings):
                 token = embed_layer(x_categorical[:, i]).unsqueeze(1)
@@ -446,11 +417,9 @@ class _FeatureTokenizer(nn.Module):
             all_categorical_tokens = torch.cat(categorical_tokens, dim=1)
             tokens_list.append(all_categorical_tokens)
             
-        if self.nlp_indices:
-            x_nlp = x[:, self.nlp_indices].to(self.nlp_proj.weight.dtype)
-            nlp_token = self.nlp_proj(x_nlp).unsqueeze(1)
-            tokens_list.append(nlp_token)
-        
+        if self.embedding_projection.indices:
+            tokens_list.append(self.embedding_projection(x))
+
         all_tokens = torch.cat(tokens_list, dim=1)
         all_tokens = self.layer_norm(all_tokens)
         

@@ -55,14 +55,18 @@ class DragonDatasetSequenceAutoregressive(_BaseSequenceDataset):
                 - sequence-to-sequence predicts a full sequence of outputs.
                 - sequence-to-value predicts each target at the next time step.
             sequence_length (int): The length of the input sequences (window size).
-            feature_scaler (str | DragonScaler): "fit" to fit a new scaler, "none" for no scaling, or an existing DragonScaler instance.
+            feature_scaler (str | DragonScaler): "fit" standardizes continuous columns
+                and generated columns listed in scale_features using training rows
+                before windowing. "none" skips scaling. A fitted DragonScaler must
+                match schema.scalable_indices, including any scaled targets.
             validation_size (float | None): Fraction of data to use for validation.
             test_size (float | None): Fraction of data to use for testing.
             verbose (int): Verbosity level for logging (0: errors only, 1: warnings, 2: info, 3: detailed).
 
         Raises:
             ValueError: If required columns are missing, names are duplicated in the
-                DataFrame, schema or targets, or targets are empty or outside the schema.
+                DataFrame, schema or targets, targets are empty or outside the schema,
+                or the supplied feature scaler is incompatible with the schema.
             TypeError: If a target column is not numeric.
         """
         if prediction_mode not in [MLTaskKeys.AUTOREGRESSIVE_SEQUENCE_SEQUENCE, MLTaskKeys.AUTOREGRESSIVE_SEQUENCE_VALUE]:
@@ -169,14 +173,18 @@ class DragonDatasetSequenceExogenous(_BaseSequenceDataset):
                 - sequence-to-sequence predicts a full sequence of outputs.
                 - sequence-to-value predicts each target at the next time step.
             sequence_length (int): The length of the input sequences (window size).
-            feature_scaler (str | DragonScaler): "fit" to fit a new scaler, "none" for no scaling, or an existing DragonScaler instance.
+            feature_scaler (str | DragonScaler): "fit" standardizes continuous columns
+                and generated columns listed in scale_features using training rows
+                before removing targets from the input windows. "none" skips scaling.
+                A fitted DragonScaler must match the full schema.scalable_indices.
             validation_size (float | None): Fraction of data to use for validation.
             test_size (float | None): Fraction of data to use for testing.
             verbose (int): Verbosity level for logging (0: errors only, 1: warnings, 2: info, 3: detailed).
 
         Raises:
             ValueError: If required columns are missing, names are duplicated in the
-                DataFrame, schema or targets, or targets are empty or outside the schema.
+                DataFrame, schema or targets, targets are empty or outside the schema,
+                or the supplied feature scaler is incompatible with the schema.
             TypeError: If a target column is not numeric.
         """
         if prediction_mode not in [MLTaskKeys.EXOGENOUS_SEQUENCE_VALUE, MLTaskKeys.EXOGENOUS_SEQUENCE_SEQUENCE]:

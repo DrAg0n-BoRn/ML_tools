@@ -52,7 +52,7 @@ class DragonTabNet(_ArchitectureBuilder):
         """
         Args:
             schema (FeatureSchema): 
-                Schema object containing feature names and types.
+                Continuous and categorical features only. Precomputed embeddings raise ValueError.
             out_targets (int): 
                 Number of output targets.
             n_d (int, optional): 
@@ -86,6 +86,7 @@ class DragonTabNet(_ArchitectureBuilder):
                 If True, applies Batch Normalization to continuous features before processing.
         """
         super().__init__()
+        self._reject_embedding_features(schema)
         self.schema = schema
         self.out_targets = out_targets
         
@@ -104,19 +105,10 @@ class DragonTabNet(_ArchitectureBuilder):
         }
         
         # -- 1. Setup Input Features --
-        self.categorical_indices = []
-        self.cardinalities = []
-        if schema.categorical_index_map:
-            self.categorical_indices = list(schema.categorical_index_map.keys())
-            self.cardinalities = list(schema.categorical_index_map.values())
-            
-        self.nlp_indices = []
-        if getattr(schema, 'embedding_feature_names', None):
-            if schema.embedding_feature_names is not None:
-                self.nlp_indices = [schema.feature_names.index(name) for name in schema.embedding_feature_names]
-        
-        all_indices = set(range(len(schema.feature_names)))
-        self.numerical_indices = sorted(list(all_indices - set(self.categorical_indices) - set(self.nlp_indices)))
+        categorical = schema._ordered_categorical_map()
+        self.categorical_indices = list(categorical)
+        self.cardinalities = list(categorical.values())
+        self.numerical_indices = [i for i in range(len(schema.feature_names)) if i not in categorical]
         
         # Standard TabNet Embeddings:
         # simple embedding for each categorical feature and concat with continuous.
@@ -124,13 +116,8 @@ class DragonTabNet(_ArchitectureBuilder):
             nn.Embedding(card, 1) for card in self.cardinalities
         ])
         
-        if self.nlp_indices:
-            self.nlp_proj = nn.Linear(len(self.nlp_indices), n_d)
-        else:
-            self.nlp_proj = None
-        
         self.n_continuous = len(self.numerical_indices)
-        self.input_dim = self.n_continuous + len(self.cardinalities) + (n_d if self.nlp_indices else 0)
+        self.input_dim = self.n_continuous + len(self.cardinalities)
         
         # -- 2. TabNet Backbone Components --
         self.n_d = n_d
@@ -204,11 +191,6 @@ class DragonTabNet(_ArchitectureBuilder):
         for i, embed in enumerate(self.cat_embeddings):
             cat_list.append(embed(x_cat[:, i])) # (B, 1)
         
-        if self.nlp_proj is not None:
-            x_nlp = x[:, self.nlp_indices].float()
-            nlp_mapped = self.nlp_proj(x_nlp)
-            cat_list.append(nlp_mapped)
-        
         if cat_list:
             x_in = torch.cat([x_cont, *cat_list], dim=1)
         else:
@@ -276,9 +258,6 @@ class DragonTabNet(_ArchitectureBuilder):
     def _get_finetune_components(self) -> dict[str, nn.Module]:
         """Maps TabNet layers for the DragonFinetuner."""
         embed_modules = [self.initial_bn, self.cat_embeddings]
-        if self.nlp_proj is not None:
-            embed_modules.append(self.nlp_proj)
-            
         components = {
             "embeddings": nn.ModuleList(embed_modules),
             "initial_splitter": self.initial_splitter,

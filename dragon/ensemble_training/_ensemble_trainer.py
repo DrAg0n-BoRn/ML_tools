@@ -64,7 +64,8 @@ class DragonEnsembleTrainer:
         models (str | Sequence[str]): One backend or a sequence of 'xgboost',
             'lightgbm', and 'catboost'. Defaults to XGBoost and LightGBM.
         schema (FeatureSchema | None): Existing predictor schema. Only its ordered
-            features enter the models. Without a schema, all columns except the named
+            features enter the models. Dense, lexical and statistical columns are
+            numeric predictors. Without a schema, all columns except the named
             target are predictors and category mappings are learned on training rows.
         categorical_features (Sequence[str] | None): Categorical feature names when
             building a schema. By default, string, object, category and boolean

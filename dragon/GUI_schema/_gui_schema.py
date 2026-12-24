@@ -184,7 +184,8 @@ class DragonGUISchema:
         Builds a form in the model's feature order and validates all presentation options.
 
         Args:
-            schema (FeatureSchema): Fitted predictor schema.
+            schema (FeatureSchema): Fitted predictor schema for manual input.
+                Precomputed embedding features are unsupported.
             targets (Sequence[str]): Saved target names, in model output order.
             allow_empty_categories (bool): Fill a categorical feature with no known levels
                 with a missing value if supported by the inference handler.
@@ -240,14 +241,18 @@ class DragonGUISchema:
             targets (Sequence[str]): Output names restored by the inference handler.
 
         Raises:
-            ValueError: If a setting refers to an unknown field or incompatible feature or
-                if two choices of the same control have indistinguishable labels.
+            ValueError: If the schema contains precomputed embeddings, a setting
+                refers to an unknown or incompatible field, or two choices of
+                the same control have indistinguishable labels.
         """
+        if schema.embedding_features is not None:
+            _invalid("Manual tabular and ensemble forms do not support precomputed embedding features. "
+                     "Pass the prepared features directly to the inference handler.")
         self._check_settings()
         names = schema.feature_names
         positions = {name: index for index, name in enumerate(names)}
         categories = set(schema.categorical_feature_names)
-        numeric = set(schema.continuous_feature_names) | set(schema.embedding_feature_names or ())
+        numeric = set(schema.continuous_feature_names)
         _check_names(self.feature_labels, positions, "feature_labels")
         _check_names(self.target_labels, targets, "target_labels")
         _check_names(self.units, numeric, "units")
@@ -269,7 +274,7 @@ class DragonGUISchema:
                     _invalid(f"Category aliases for {name!r} must use codes in the range 0 to {count - 1}.")
                 if any(_ambiguous_code_label(key, label, count) for key, label in aliases.items()):
                     _invalid(f"A display label for {name!r} is also a different valid category code.")
-        indicators = categories | set(schema.continuous_feature_names)
+        indicators = categories | numeric
         for group in self.groups:
             if group.name in positions:
                 _invalid(f"GUI group name {group.name!r} is also a model feature name.")

@@ -24,13 +24,14 @@ class _BaseAutoencoder(_ArchitectureBuilder, ABC):
     """
     def __init__(self, schema: FeatureSchema, embedding_dim: int):
         super().__init__()
+        self._reject_embedding_features(schema)
         self.schema = schema
         self.embedding_dim = embedding_dim
         self.scaler: Optional[DragonScaler] = None
         
         # --- 1. Schema Parsing (Centralized) ---
-        cat_map = schema.categorical_index_map or {}
-        self.categorical_indices = list(cat_map.keys())
+        cat_map = schema._ordered_categorical_map()
+        self.categorical_indices = list(cat_map)
         self.cardinalities = list(cat_map.values())
         
         self.num_features = len(schema.feature_names)

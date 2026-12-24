@@ -41,7 +41,8 @@ class DragonAutoencoderV2(_BaseAutoencoder):
         Initializes the DragonAutoencoderV2.
         
         Args:
-            schema (FeatureSchema): The schema describing the features and types.
+            schema (FeatureSchema): Continuous and categorical features for tabular diffusion.
+                Precomputed embeddings raise ValueError.
             embedding_dim (int): Dimensionality of tokens.
             numerical_embedding_type (Literal['fourier', 'ple']): The type of numerical embedding to use, Fourier or Piecewise Linear Embeddings.
             fourier_sigma (float): Bandwidth for Fourier features.

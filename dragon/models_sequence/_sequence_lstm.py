@@ -8,6 +8,7 @@ from ..models._base_save_load import _ArchitectureBuilder
 from .._core import get_logger
 from .._torch_helpers import _validate_sequence_target_names
 from ..keys._keys import MLTaskKeys, SchemaKeys
+from ._sequence_input import _SequenceInput
 
 
 _LOGGER = get_logger("Sequence LSTM")
@@ -39,8 +40,8 @@ class DragonSequenceLSTM(_ArchitectureBuilder):
                  hidden_size: int = 100,
                  recurrent_layers: int = 2,
                  dropout: float = 0.1,
-                 nlp_project_dim: int = 16,
-                 nlp_dropout: float = 0.0):
+                 embedding_projection_dim: int = 16,
+                 embedding_dropout: float = 0.0):
         """
         Initializes the multi-head LSTM for multivariate sequence prediction.
 
@@ -57,8 +58,10 @@ class DragonSequenceLSTM(_ArchitectureBuilder):
             hidden_size (int): The number of features in the LSTM's hidden state
             recurrent_layers (int): The number of recurrent LSTM layers.
             dropout (float): The dropout probability for all but the last LSTM layer.
-            nlp_project_dim (int): The output dimension of the projection layer for NLP features.
-            nlp_dropout (float): The dropout probability for the NLP projection layer.
+            embedding_projection_dim (int): Width of each dense embedding source's projection per time step.
+                Lexical and statistical features remain scalar inputs. Exogenous
+                inputs exclude target columns before resolving source positions.
+            embedding_dropout (float): Dropout probability applied to the projected dense embeddings.
             
         ### Note:
         The LSTM will be bidirectional for any prediction mode except autoregressive sequence-to-sequence to prevent information leakage (look-ahead). 
@@ -99,46 +102,19 @@ class DragonSequenceLSTM(_ArchitectureBuilder):
             'hidden_size': hidden_size,
             'recurrent_layers': recurrent_layers,
             'dropout': dropout,
-            'nlp_project_dim': nlp_project_dim,
-            'nlp_dropout': nlp_dropout
+            'embedding_projection_dim': embedding_projection_dim,
+            'embedding_dropout': embedding_dropout
         }
 
+        self.schema = schema
         self.prediction_mode = prediction_mode
         self.targets = targets
         self.sequence_length = sequence_length
         
-        # Resolve the actual tensor layout before calculating feature indices.
-        # Exogenous datasets remove targets while preserving schema order.
-        self.input_feature_names = list(schema.feature_names)
-        if prediction_mode in [MLTaskKeys.EXOGENOUS_SEQUENCE_SEQUENCE, MLTaskKeys.EXOGENOUS_SEQUENCE_VALUE]:
-            self.input_feature_names = [name for name in self.input_feature_names if name not in targets]
+        self.sequence_input = _SequenceInput(schema, targets, prediction_mode, embedding_projection_dim, embedding_dropout)
+        self.input_feature_names = self.sequence_input.feature_names
+        self.in_features = self.sequence_input.out_features
 
-        # Preserve the declared embedding order within the projection.
-        self.nlp_indices = [
-            self.input_feature_names.index(name)
-            for name in (schema.embedding_feature_names or ())
-            if name in self.input_feature_names
-        ]
-        self.non_nlp_indices = [
-            i for i in range(len(self.input_feature_names)) if i not in self.nlp_indices
-        ]
-
-        self.nlp_projection = None
-        if self.nlp_indices:
-            self.nlp_projection = nn.Sequential(
-                nn.Linear(len(self.nlp_indices), nlp_project_dim),
-                nn.ReLU(),
-                nn.Dropout(nlp_dropout)
-            )
-        
-        # Count only the features that remain in the model input.
-        base_features = len(self.input_feature_names)
-
-        if self.nlp_indices:
-            self.in_features = (base_features - len(self.nlp_indices)) + nlp_project_dim
-        else:
-            self.in_features = base_features
-            
         self.hidden_size = hidden_size
         self.recurrent_layers = recurrent_layers
         self.dropout = dropout
@@ -219,21 +195,7 @@ class DragonSequenceLSTM(_ArchitectureBuilder):
         Returns:
             dict[str, torch.Tensor]: A dictionary mapping each target name to its prediction tensor.
         """
-        # --- Handle Input Shape ---
-        if x.ndim == 2:
-            x = x.unsqueeze(-1)
-            
-        # --- Handle NLP Features ---
-        if self.nlp_projection is not None:
-            # 1. Isolate non-NLP features
-            x_standard = x[:, :, self.non_nlp_indices]
-            
-            # 2. Project NLP features
-            x_nlp = x[:, :, self.nlp_indices]
-            x_nlp_projected = self.nlp_projection(x_nlp)
-            
-            # 3. Recombine
-            x = torch.cat([x_standard, x_nlp_projected], dim=-1)
+        x = self.sequence_input(x)
 
         # --- Route through unrolled LSTM layers ---
         current_out = x
@@ -278,10 +240,10 @@ class DragonSequenceLSTM(_ArchitectureBuilder):
             f"hidden_size={self.hidden_size}, "
             f"recurrent_layers={self.recurrent_layers}, "
             f"bidirectional={self.bidirectional}, "
-            f"dropout={self.dropout},"
-            f"nlp_project_dim={self.nlp_project_dim},"
-            f"nlp_dropout={self.nlp_dropout},"
-            f"nlp_indices={self.nlp_indices}"
+            f"dropout={self.model_hparams['dropout']}, "
+            f"embedding_projection_dim={self.model_hparams['embedding_projection_dim']}, "
+            f"embedding_dropout={self.model_hparams['embedding_dropout']}, "
+            f"embedding_sources={len(self.sequence_input.projection.indices)}"
         )
 
     def _get_finetune_components(self) -> dict[str, nn.Module]:
@@ -291,6 +253,6 @@ class DragonSequenceLSTM(_ArchitectureBuilder):
             "heads": self.target_heads
         }
         
-        if self.nlp_projection is not None:
-            components["nlp_projection"] = self.nlp_projection
+        if self.sequence_input.projection.indices:
+            components["nlp_projection"] = self.sequence_input
         return components

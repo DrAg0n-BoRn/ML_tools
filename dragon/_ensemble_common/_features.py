@@ -43,10 +43,8 @@ def validate_schema(schema: FeatureSchema) -> None:
     names = schema.feature_names
     if not names or not all(isinstance(name, str) and name for name in names) or len(set(names)) != len(names):
         raise _invalid("The feature schema requires nonempty, unique string feature names.")
+    schema._validate_feature_groups()
     categorical = schema.categorical_feature_names
-    groups = (*categorical, *schema.continuous_feature_names, *(schema.embedding_feature_names or ()))
-    if not all(isinstance(name, str) for name in groups) or len(groups) != len(set(groups)) or set(groups) != set(names):
-        raise _invalid("Every feature must belong to exactly one categorical, continuous, or embedding group.")
 
     mappings = schema.categorical_mappings or {}
     cardinalities = schema.categorical_index_map or {}
@@ -100,7 +98,8 @@ def prepare_features(
     """
     Selects the saved feature order and prepares native categorical columns.
 
-    Raw columns contain category labels. Encoded columns contain integer codes from
+    Generated features are numeric columns in schema order. Raw categorical
+    columns contain labels. Encoded columns contain integer codes from
     the schema, or zero-based codes when only a cardinality is available. Unknown and
     missing categories share a missing value. CatBoost receives a reserved string for it.
     """

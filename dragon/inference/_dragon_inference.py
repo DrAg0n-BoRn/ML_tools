@@ -47,6 +47,11 @@ class DragonInferenceHandler(_CoreInferenceHandler, _ClassificationMixin, _Scale
         """
         Initializes the handler for single-target and multi-target tabular tasks.
 
+        A FinalizedFile supplies the input schema. For standalone weights, the
+        handler uses model.schema when it is a FeatureSchema, including its
+        column order and embedding metadata. Without either source, schema and
+        feature_names remain None and inputs are positional.
+
         Args:
             model (nn.Module): An instantiated PyTorch model architecture.
             state_dict (str | Path): Path to the saved .pth model state_dict file or a FinalizedFile format.
@@ -54,6 +59,10 @@ class DragonInferenceHandler(_CoreInferenceHandler, _ClassificationMixin, _Scale
             device (str): The device to run inference on ('cpu', 'cuda', 'mps').
             scaler (str | Path | None): A path to a saved DragonScaler state.
             distribution_mode (bool | None): If True, interprets regression outputs as mean and variance logits. None restores the finalized setting, or defaults to False for legacy files.
+
+        Raises:
+            ValueError: If the model's schema conflicts with the FinalizedFile,
+                or the task or distribution settings are incompatible.
         """
         # 1. Initialize Universal Core
         _CoreInferenceHandler.__init__(self, model=model, state_dict=state_dict, device=device, task=task)
@@ -65,16 +74,21 @@ class DragonInferenceHandler(_CoreInferenceHandler, _ClassificationMixin, _Scale
         self._load_classification_metadata(self._file_handler.parse_classification_metadata())
         self._load_scalers(scaler, finalized_file=self._file_handler)
         self.schema: Optional[FeatureSchema] = None
-        self.feature_names: Optional[list[str]] = None
         if self._file_handler.is_bundle:
             bundle = self._file_handler.bundle
             self.schema = FeatureSchema.from_dict(bundle[PyTorchCheckpointKeys.SCHEMA])
-            self.feature_names = list(bundle[PyTorchCheckpointKeys.FEATURE_NAMES])
             saved_distribution_mode = bundle[PyTorchCheckpointKeys.DISTRIBUTION_MODE]
             if distribution_mode is not None and distribution_mode != saved_distribution_mode:
                 _LOGGER.error("distribution_mode conflicts with the finalized model's output interpretation.")
                 raise ValueError()
             distribution_mode = saved_distribution_mode
+        else:
+            model_schema = getattr(model, "schema", None)
+            if isinstance(model_schema, FeatureSchema):
+                model_schema._validate_feature_groups()
+                self.schema = model_schema
+
+        self.feature_names = list(self.schema.feature_names) if self.schema is not None else None
         
         # --- Validation of resolved task ---
         if self.task not in self._finalized_tasks:

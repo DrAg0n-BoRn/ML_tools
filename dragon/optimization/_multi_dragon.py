@@ -20,9 +20,9 @@ from ..inference._chain_inference import DragonChainInference
 from ..configuration import DragonParetoConfig
 from ..data_exploration import plot_value_distributions
 from ..optimization_tools import create_optimization_bounds, load_continuous_bounds_template
+from ..optimization_tools._optimization_bounds import _OptimizationFeatures
 from ..utilities import save_dataframe_filename
 from ..IO import save_json
-from ..schema import FeatureSchema
 
 from ..math_utilities import discretize_categorical_values
 from ..path_manager import make_fullpath, sanitize_filename
@@ -30,6 +30,7 @@ from .._core import get_logger
 from ..keys._keys import PyTorchInferenceKeys, MLTaskKeys, ParetoOptimizationKeys
 
 from ._csv_output import _append_results
+from ._inputs import _model_inputs, _require_handler_schema
 
 
 _LOGGER = get_logger("Pareto Optimizer")
@@ -50,25 +51,45 @@ class DragonParetoOptimizer:
     Features:
     - Supports DragonInferenceHandler (Multi-Target Regression) AND DragonChainInference.
     - Supports mixed optimization directions (e.g., Maximize Profit, Minimize Risk).
-    - Handles categorical constraints via feature schema.
+    - Reads the input schema from the inference handler or the first handler in a chain.
     - Automatically generates Pareto plots (2D/3D Scatter and Parallel Coordinates).
     - Uses EvoTorch's GeneticAlgorithm which behaves like NSGA-II for multi-objective problems.
+
+    Example:
+        >>> optimizer = DragonParetoOptimizer(handler, config)
+        >>> solutions = optimizer.run()
     """
 
     def __init__(self,
                  inference_handler: Union[DragonInferenceHandler, DragonChainInference],
-                 schema: FeatureSchema,
                  config: DragonParetoConfig):
         """
         Initialize the Pareto Optimizer.
 
+        Continuous, lexical and statistical columns use numerical bounds.
+        Categories use integer codes. Dense embeddings are excluded from the
+        search and results and set to zero for prediction, which can affect
+        the Pareto front.
+
         Args:
-            inference_handler (DragonInferenceHandler | DragonChainInference): Validated model handler.
-            schema (FeatureSchema): Feature schema for bounds and types.
+            inference_handler (DragonInferenceHandler | DragonChainInference):
+                Multi-target regression handler or inference chain. The first
+                handler in a chain supplies the FeatureSchema for the search.
+                Predictions passed between handlers are computed by the chain.
             config (DragonParetoConfig): Configuration for the Pareto optimizer.
+
+        Raises:
+            ValueError: If the input handler lacks a FeatureSchema, the task
+                or objectives are unsupported, or the bounds do not match the schema.
         """
         self.inference_handler = inference_handler
-        self.schema = schema
+        if isinstance(inference_handler, DragonChainInference):
+            self.is_chain = True
+            input_handler = inference_handler.handlers[0]
+        else:
+            self.is_chain = False
+            input_handler = inference_handler
+        self.schema = _require_handler_schema(input_handler)
         self.config = config
         
         self.target_objectives = config.target_objectives
@@ -78,18 +99,15 @@ class DragonParetoOptimizer:
         self.pareto_front: Optional[pd.DataFrame] = None
         self._metrics_dir: Optional[Path] = None
         
-        # Detect and validate handler
-        self.is_chain = isinstance(self.inference_handler, DragonChainInference)
-        
         # used for debug
         self._debug: bool = False
 
         # --- 1. Validation ---
-        if not self.is_chain:
-            # Standard Handler Validation
-            if self.inference_handler.task != MLTaskKeys.MULTITARGET_REGRESSION: # type: ignore
-                 _LOGGER.error(f"DragonParetoOptimizer with a standard handler requires '{MLTaskKeys.MULTITARGET_REGRESSION}'. Got '{self.inference_handler.task}'.") # type: ignore
-                 raise ValueError()
+        if not self.is_chain and input_handler.task != MLTaskKeys.MULTITARGET_REGRESSION:
+            message = (f"DragonParetoOptimizer with a standard handler requires "
+                       f"'{MLTaskKeys.MULTITARGET_REGRESSION}'. Got '{input_handler.task}'.")
+            _LOGGER.error(message)
+            raise ValueError(message)
 
         if not self.inference_handler.target_ids:
             _LOGGER.error("Inference Handler has no 'target_ids' defined.")
@@ -133,10 +151,11 @@ class DragonParetoOptimizer:
         
         # Uses the external tool which reads the schema to set correct bounds for both continuous and categorical
         bounds = create_optimization_bounds(
-            schema=schema,
+            schema=self.schema,
             continuous_bounds_map=continuous_bounds,
             start_at_zero=self.discretize_start_at_zero
         )
+        self._features = _OptimizationFeatures(self.schema)
         self.lower_bounds = list(bounds[0])
         self.upper_bounds = list(bounds[1])
 
@@ -145,20 +164,18 @@ class DragonParetoOptimizer:
             inference_handler=inference_handler,
             target_indices=self.target_indices, # Used by Standard Handler
             target_names=self.ordered_target_names, # Used by Chain Handler
-            categorical_index_map=schema.categorical_index_map,
+            features=self._features,
             discretize_start_at_zero=self.discretize_start_at_zero,
             is_chain=self.is_chain
         )
 
         # --- 4. EvoTorch Problem & Algorithm ---
-        device = inference_handler.handlers[0].device if self.is_chain else inference_handler.device # type: ignore
-        
         self.problem = Problem(
             objective_sense=self.objective_senses,
             objective_func=self.evaluator,
             solution_length=len(self.lower_bounds),
             bounds=(self.lower_bounds, self.upper_bounds),
-            device=device,
+            device=input_handler.device,
             vectorized=True
         )
 
@@ -182,7 +199,8 @@ class DragonParetoOptimizer:
             plots_and_log (bool): If True, generates plots and logs during optimization. Disable for multi-run scenarios.
 
         Returns:
-            pd.DataFrame: A DataFrame containing the non-dominated solutions (Pareto Front).
+            pd.DataFrame: Non-dominated solutions in schema order without dense
+                embedding coordinates, followed by the requested targets.
         """
         generations = self.config.generations
         save_dir = self.config.save_directory
@@ -278,10 +296,10 @@ class DragonParetoOptimizer:
 
         # --- Post-Process Features (Discretization) ---
         # Ensure categorical columns are perfect integers
-        if self.schema.categorical_index_map:
+        if self._features.categorical_index_map:
             features_final = discretize_categorical_values(
                 features_tensor, 
-                self.schema.categorical_index_map, 
+                self._features.categorical_index_map,
                 self.discretize_start_at_zero
             )
         else:
@@ -290,8 +308,9 @@ class DragonParetoOptimizer:
         # --- Create DataFrame ---
         # 1. Features
         df_dict = {}
-        for i, name in enumerate(self.schema.feature_names):
-            df_dict[name] = features_final[:, i]
+        for i, name in enumerate(self._features.names):
+            values = features_final[:, i]
+            df_dict[name] = values.astype(int) if i in self._features.categorical_index_map else values
         
         # 2. Targets
         for i, name in enumerate(self.ordered_target_names):
@@ -351,7 +370,8 @@ class DragonParetoOptimizer:
         
         # unpack values from config
         filename = self.config.solutions_filename
-        columns_to_round = self.config.columns_to_round
+        columns_to_round = [name for name in (self.config.columns_to_round or [])
+                            if name not in self._features.dense_names]
         float_precision = self.config.float_precision
 
         # Create a copy to avoid modifying the internal state
@@ -365,10 +385,9 @@ class DragonParetoOptimizer:
                 _LOGGER.error(f"Save failed: The following columns to round were not found in the results: {missing_cols}")
                 raise ValueError()
 
-            # columns should be continuous columns only, validate against schema
-            invalid_cols = [c for c in columns_to_round if c not in self.schema.continuous_feature_names]
+            invalid_cols = [c for c in columns_to_round if c not in self._features.numerical_names]
             if invalid_cols:
-                _LOGGER.error(f"Save failed: The following columns to round are not continuous features: {invalid_cols}")
+                _LOGGER.error(f"Save failed: The following columns to round are not numerical features: {invalid_cols}")
                 raise ValueError()
 
             for col in columns_to_round:
@@ -414,14 +433,14 @@ class DragonParetoOptimizer:
             try:
                 # Create a human-readable map of feature_name -> [low, high]
                 bounds_data = {}
-                for i, name in enumerate(self.schema.feature_names):
+                for i, name in enumerate(self._features.names):
                     low = self.lower_bounds[i]
                     high = self.upper_bounds[i]
 
                     # Check if this feature is categorical
                     # Categorical bounds are internally floats like (-0.5, 3.5) for [0, 3] (cardinality 4)
                     # We revert this logic for readability: int(low + 0.5) to int(high - 0.5)
-                    if self.schema.categorical_index_map and i in self.schema.categorical_index_map:
+                    if i in self._features.categorical_index_map:
                         readable_low = int(low + 0.5)
                         readable_high = int(high - 0.5)
                         bounds_data[name] = [readable_low, readable_high]
@@ -821,14 +840,14 @@ class _ParetoFitnessEvaluator:
                  inference_handler: Union[DragonInferenceHandler, DragonChainInference],
                  target_indices: list[int],
                  target_names: list[str],
-                 categorical_index_map: Optional[dict[int, int]] = None,
+                 features: _OptimizationFeatures,
                  discretize_start_at_zero: bool = True,
                  is_chain: bool = False):
         
         self.inference_handler = inference_handler
         self.target_indices = target_indices
         self.target_names = target_names
-        self.categorical_index_map = categorical_index_map
+        self.features = features
         self.discretize_start_at_zero = discretize_start_at_zero
         # Determine device from handler (Chain or Standard)
         if is_chain:
@@ -840,17 +859,8 @@ class _ParetoFitnessEvaluator:
         self.is_chain = is_chain
 
     def __call__(self, solution_tensor: torch.Tensor) -> torch.Tensor:
-        # Clone to allow modification
-        processed_tensor = solution_tensor.clone()
-        
-        # 1. Apply Discretization (Soft rounding for gradient compatibility if needed, 
-        # but NSGA2 is derivative-free, so hard clamping is fine)
-        if self.categorical_index_map:
-            for col_idx, cardinality in self.categorical_index_map.items():
-                rounded = torch.floor(processed_tensor[:, col_idx] + 0.5)
-                min_b = 0 if self.discretize_start_at_zero else 1
-                max_b = cardinality - 1 if self.discretize_start_at_zero else cardinality
-                processed_tensor[:, col_idx] = torch.clamp(rounded, min_b, max_b)
+        processed_tensor = _model_inputs(solution_tensor, self.features, self.features.categorical_index_map,
+                                         self.discretize_start_at_zero)
 
         # 2. Inference & Selection
         if self.is_chain:

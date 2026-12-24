@@ -1,4 +1,4 @@
-from typing import Union, Any, Optional
+from typing import Union, Any
 from pathlib import Path
 from math import isfinite
 from numbers import Real
@@ -22,6 +22,33 @@ __all__ = [
 ]
 
 
+class _OptimizationFeatures:
+    """Map the searchable columns to their positions in the original model input."""
+
+    def __init__(self, schema: FeatureSchema):
+        schema._validate_feature_groups()
+        self.dense_names: set[str] = set()
+        if schema.embedding_features is not None:
+            for source in schema.embedding_features.values():
+                self.dense_names.update(source["embeddings"])
+
+        self.input_width = len(schema.feature_names)
+        self.indices = [i for i, name in enumerate(schema.feature_names) if name not in self.dense_names]
+        self.names = [schema.feature_names[i] for i in self.indices]
+        categories = set(schema.categorical_feature_names)
+        self.numerical_names = [name for name in self.names if name not in categories]
+
+        # Categorical positions refer to the candidate until it is expanded for prediction.
+        cardinalities = schema._ordered_categorical_map()
+        self.categorical_index_map = {j: cardinalities[i] for j, i in enumerate(self.indices) if i in cardinalities}
+
+    def warn_if_embeddings(self) -> None:
+        """Explain the model input assumption once before a search or template export."""
+        if self.dense_names:
+            _LOGGER.warning(f"Excluding {len(self.dense_names)} dense embedding columns from optimization "
+                            "and results. Predictions use zeros for these inputs, which can affect the optimum.")
+
+
 def make_continuous_bounds_template(
     directory: Union[str, Path],
     feature_schema: FeatureSchema,
@@ -30,8 +57,9 @@ def make_continuous_bounds_template(
     """
     Creates a JSON template for manual entry of continuous feature optimization bounds.
 
-    The resulting file maps each continuous feature name to a [min, max] list 
-    populated with `default_bounds`. Edit the values in this file before using.
+    The template includes ordinary continuous features, lexical features and
+    statistics in schema order. Dense embeddings are excluded and categorical
+    bounds are calculated automatically. Edit the default limits before use.
 
     Args:
         directory (str | Path): The directory where the template will be saved.
@@ -41,15 +69,16 @@ def make_continuous_bounds_template(
     # validate directory path
     dir_path = make_fullpath(directory, make=True, enforce="directory")
     
-    # 1. Check if continuous features exist
-    if not feature_schema.continuous_feature_names:
-        _LOGGER.warning("No continuous features found in FeatureSchema. Skipping bounds template generation.")
+    features = _OptimizationFeatures(feature_schema)
+    features.warn_if_embeddings()
+    if not features.numerical_names:
+        _LOGGER.warning("No numerical features require manual bounds. Skipping bounds template generation.")
         return
 
     # 2. Construct the dictionary: {feature_name: [min, max]}
     bounds_map = {
         name: list(default_bounds)
-        for name in feature_schema.continuous_feature_names
+        for name in features.numerical_names
     }
     
     # use a fixed key for the filename
@@ -106,139 +135,68 @@ def create_optimization_bounds(
     start_at_zero: bool = True
 ) -> tuple[list[float], list[float]]:
     """
-    Generates the lower and upper bounds lists for the optimizer from a FeatureSchema.
+    Build lower and upper bounds in schema order, excluding dense coordinates.
 
-    This helper function automates the creation of unbiased bounds for
-    categorical features and combines them with user-defined bounds for
-    continuous features, using the schema as the single source of truth
-    for feature order and type.
+    Dense embeddings never enter the search or its results. The Dragon optimizers
+    restore zeros in those positions for prediction. Lexical and statistical
+    features are numerical variables regardless of their scaling policy.
 
     Args:
-        schema (FeatureSchema):
-            The definitive schema object created by 
-            `data_exploration.finalize_feature_schema()`.
-        continuous_bounds_map (Dict[str, Tuple[float, float]], Dict[str, List[float]]):
-            A dictionary mapping the *name* of each **continuous** feature
-            to its (min_bound, max_bound).
-        start_at_zero (bool):
-            - If True, assumes categorical encoding is [0, 1, ..., k-1].
-              Bounds will be set as [-0.5, k - 0.5].
-            - If False, assumes encoding is [1, 2, ..., k].
-              Bounds will be set as [0.5, k + 0.5].
+        schema (FeatureSchema): Complete input schema used for inference.
+        continuous_bounds_map (dict): Finite (minimum, maximum) bounds for each
+            continuous, lexical and statistical feature. Dense entries are ignored.
+        start_at_zero (bool): Use category codes from 0 through k-1 when True,
+            or 1 through k otherwise. Bounds extend half a unit beyond both ends.
 
     Returns:
-        Tuple[List[float], List[float]]:
-            A tuple containing two lists: (lower_bounds, upper_bounds).
+        tuple[list[float], list[float]]: Lower and upper bounds for the search variables.
 
     Raises:
-        ValueError: If a feature is missing from `continuous_bounds_map`
-                    or if a feature name in the map is not a
-                    continuous feature according to the schema.
+        ValueError: If no variables remain, categorical positions are inconsistent,
+            or the bounds are missing, unexpected, nonnumeric, nonfinite or reversed.
     """
-    # validate length in the continuous_bounds_map values
-    for name, bounds in continuous_bounds_map.items():
-        if not (isinstance(bounds, (list, tuple)) and len(bounds) == 2):
-            _LOGGER.error(f"Bounds for feature '{name}' must be a list or tuple of length 2 (min, max). Found: {bounds}")
-            raise ValueError()
-    
-    # 1. Get feature names and map from schema
-    feature_names = schema.feature_names
-    categorical_index_map = schema.categorical_index_map
-    total_features = len(feature_names)
+    features = _OptimizationFeatures(schema)
+    features.warn_if_embeddings()
+    if not features.names:
+        message = "Optimization requires at least one numerical or categorical feature after excluding dense embeddings."
+        _LOGGER.error(message)
+        raise ValueError(message)
 
-    if total_features <= 0:
-        _LOGGER.error("Schema contains no features.")
-        raise ValueError()
-        
-    _LOGGER.info(f"Generating bounds for {total_features} total features...")
+    missing = set(features.numerical_names).difference(continuous_bounds_map)
+    extra = set(continuous_bounds_map).difference(features.numerical_names, features.dense_names)
+    if missing or extra:
+        message = (f"Invalid continuous_bounds_map. Missing numerical features: {sorted(missing)}. "
+                   f"Unexpected features: {sorted(extra)}.")
+        _LOGGER.error(message)
+        raise ValueError(message)
 
-    # 2. Initialize bound lists
-    lower_bounds: list[Optional[float]] = [None] * total_features
-    upper_bounds: list[Optional[float]] = [None] * total_features
+    lower_bounds: list[float] = []
+    upper_bounds: list[float] = []
+    for index, name in enumerate(features.names):
+        if index in features.categorical_index_map:
+            low = -0.5 if start_at_zero else 0.5
+            high = low + features.categorical_index_map[index]
+        else:
+            bounds = continuous_bounds_map[name]
+            if not isinstance(bounds, (list, tuple)) or len(bounds) != 2:
+                message = f"Bounds for '{name}' must be a list or tuple of length 2 (min, max)."
+                _LOGGER.error(message)
+                raise ValueError(message)
+            if any(isinstance(value, bool) or not isinstance(value, Real) for value in bounds):
+                message = f"Bounds for '{name}' must be numeric."
+                _LOGGER.error(message)
+                raise ValueError(message)
+            low, high = float(bounds[0]), float(bounds[1])
+            if not isfinite(low) or not isfinite(high) or low > high:
+                message = f"Bounds for '{name}' must be finite and ordered. Received: {low}, {high}."
+                _LOGGER.error(message)
+                raise ValueError(message)
+        lower_bounds.append(low)
+        upper_bounds.append(high)
 
-    # 3. Populate categorical bounds (Index-based)
-    if categorical_index_map:
-        for index, cardinality in categorical_index_map.items():
-            if not (0 <= index < total_features):
-                _LOGGER.error(f"Categorical index {index} is out of range for the {total_features} features.")
-                raise ValueError()
-                
-            if start_at_zero:
-                # Rule for [0, k-1]: bounds are [-0.5, k - 0.5]
-                low = -0.5
-                high = float(cardinality) - 0.5
-            else:
-                # Rule for [1, k]: bounds are [0.5, k + 0.5]
-                low = 0.5
-                high = float(cardinality) + 0.5
-                
-            lower_bounds[index] = low
-            upper_bounds[index] = high
-        
-        _LOGGER.info(f"Automatically set bounds for {len(categorical_index_map)} categorical features.")
-    else:
-        _LOGGER.info("No categorical features found in schema.")
-
-    # 4. Populate continuous bounds (Name-based)
-    # Use schema.continuous_feature_names for robust checking
-    continuous_names_set = set(schema.continuous_feature_names)
-    
-    if continuous_names_set != set(continuous_bounds_map.keys()):
-        missing_in_map = continuous_names_set - set(continuous_bounds_map.keys())
-        if missing_in_map:
-            _LOGGER.error(f"The following continuous features are missing from 'continuous_bounds_map': {list(missing_in_map)}")
-        
-        extra_in_map = set(continuous_bounds_map.keys()) - continuous_names_set
-        if extra_in_map:
-            _LOGGER.error(f"The following features in 'continuous_bounds_map' are not defined as continuous in the schema: {list(extra_in_map)}")
-            
-        raise ValueError("Mismatch between 'continuous_bounds_map' and schema's continuous features.")
-
-    count_continuous = 0
-    for name, (low, high) in continuous_bounds_map.items():
-        # Map name to its index in the *feature-only* list
-        # This is guaranteed to be correct by the schema
-        index = feature_names.index(name)
-
-        if lower_bounds[index] is not None:
-            # This should be impossible if schema is correct, but good to check
-            _LOGGER.error(f"Schema conflict: Feature '{name}' (at index {index}) is defined as both continuous and categorical.")
-            raise ValueError()
-
-        if any(isinstance(value, bool) or not isinstance(value, Real) for value in (low, high)):
-            _LOGGER.error(f"Bounds for '{name}' must be numeric.")
-            raise ValueError()
-        low, high = float(low), float(high)
-        if not isfinite(low) or not isfinite(high) or low > high:
-            _LOGGER.error(f"Bounds for '{name}' must be finite and ordered. Received: {low}, {high}.")
-            raise ValueError()
-        lower_bounds[index] = low
-        upper_bounds[index] = high
-        count_continuous += 1
-        
-    _LOGGER.info(f"Manually set bounds for {count_continuous} continuous features.")
-
-    # 5. Populate Embedding bounds (Frozen at 0.0)
-    if schema.embedding_feature_names:
-        for emb_name in schema.embedding_feature_names:
-            index = feature_names.index(emb_name)
-            lower_bounds[index] = 0.0
-            upper_bounds[index] = 0.0
-        
-        _LOGGER.info(f"Automatically frozen bounds at [0.0, 0.0] for {len(schema.embedding_feature_names)} embedding features.")
-
-    # 6. Final Validation (all Nones should be filled)
-    if None in lower_bounds:
-        missing_indices = [i for i, b in enumerate(lower_bounds) if b is None]
-        missing_names = [feature_names[i] for i in missing_indices]
-        _LOGGER.error(f"Failed to create all bounds. This indicates an internal logic error. Missing: {missing_names}")
-        raise RuntimeError()
-    
-    # Cast to float lists, as 'None' sentinels are gone
-    return (
-        [float(b) for b in lower_bounds],  # type: ignore
-        [float(b) for b in upper_bounds] # type: ignore
-    )
+    _LOGGER.info(f"Generated optimization bounds for {len(features.numerical_names)} numerical and "
+                 f"{len(features.categorical_index_map)} categorical features.")
+    return lower_bounds, upper_bounds
 
 
 def parse_lower_upper_bounds(source: dict[str,tuple[Any,Any]]):

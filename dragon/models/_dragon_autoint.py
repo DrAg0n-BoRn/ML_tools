@@ -8,7 +8,7 @@ from .._core import get_logger
 from ..keys._keys import SchemaKeys
 
 from ._base_save_load import _ArchitectureBuilder
-from ._embedding_layers import _categorical_codes, Embedding2dLayer
+from ._embedding_layers import Embedding2dLayer
 
 
 _LOGGER = get_logger("Dragon AutoInt")
@@ -51,7 +51,9 @@ class DragonAutoInt(_ArchitectureBuilder):
         """
         Args:
             schema (FeatureSchema): 
-                Schema object containing feature names and types.
+                Each dense source becomes one token. Lexical and statistical columns
+                use the numerical path. A single token cannot learn cross-feature
+                interactions and triggers a warning.
             out_targets (int): 
                 Number of output targets.
             embedding_dim (int, optional): 
@@ -106,30 +108,16 @@ class DragonAutoInt(_ArchitectureBuilder):
         }
         
         # -- 1. Setup Embeddings --
-        self.categorical_indices = []
-        self.cardinalities = []
-        if schema.categorical_index_map:
-            self.categorical_indices = list(schema.categorical_index_map.keys())
-            self.cardinalities = list(schema.categorical_index_map.values())
-            
-        self.nlp_indices = []
-        if getattr(schema, 'embedding_feature_names', None):
-            if schema.embedding_feature_names is not None:
-                self.nlp_indices = [schema.feature_names.index(name) for name in schema.embedding_feature_names]
-        
-        all_indices = set(range(len(schema.feature_names)))
-        self.numerical_indices = sorted(list(all_indices - set(self.categorical_indices) - set(self.nlp_indices)))
-        n_continuous = len(self.numerical_indices)
-        
         self.embedding_layer = Embedding2dLayer(
-            continuous_dim=n_continuous,
-            categorical_cardinality=self.cardinalities,
+            schema=schema,
             embedding_dim=embedding_dim,
             embedding_dropout=embedding_dropout,
-            batch_norm_continuous_input=batch_norm_continuous,
-            nlp_embedding_dim=len(self.nlp_indices)
+            batch_norm_continuous_input=batch_norm_continuous
         )
-        
+        num_features = self.embedding_layer.num_tokens
+        if num_features == 1:
+            _LOGGER.warning("DragonAutoInt received a single token. Attention cannot learn interactions between features.")
+
         # -- 2. Deep Layers (Optional MLP) --
         curr_units = embedding_dim
         self.deep_layers_mod = None
@@ -171,7 +159,6 @@ class DragonAutoInt(_ArchitectureBuilder):
             res_dim = attn_embed_dim * num_attn_blocks if attention_pooling else attn_embed_dim
             self.V_res_embedding = nn.Linear(curr_units, res_dim)
             
-        num_features = n_continuous + len(self.cardinalities) + (1 if self.nlp_indices else 0)
         
         # Output is flattened: (Num_Features * Attn_Dim)
         final_dim = num_features * attn_embed_dim
@@ -182,12 +169,8 @@ class DragonAutoInt(_ArchitectureBuilder):
         self.head = nn.Linear(final_dim, out_targets)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        x_cont = x[:, self.numerical_indices].float()
-        x_cat = _categorical_codes(x, self.categorical_indices, self.cardinalities, self.schema.feature_names)
-        x_nlp = x[:, self.nlp_indices].float() if self.nlp_indices else None
-        
-        x = self.embedding_layer(x_cont, x_cat, x_nlp)
-        
+        x = self.embedding_layer(x)
+
         # 2. Deep Layers
         if self.deep_layers_mod:
             x = self.deep_layers_mod(x)

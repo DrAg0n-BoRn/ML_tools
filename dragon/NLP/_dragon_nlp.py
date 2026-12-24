@@ -10,6 +10,7 @@ from sklearn.decomposition import TruncatedSVD
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.preprocessing import StandardScaler
 
+from ..schema import DragonEmbedding
 from ..serde import deserialize_object, serialize_object_filename
 
 from .._core import get_logger
@@ -22,7 +23,7 @@ from ._embedding_source import (
     model_origin,
     normalize_embedding_model,
 )
-from ._state_validation import validate_saved_state
+from ._state_validation import _fitted_text_widths, _statistic_names, validate_saved_state
 
 _LOGGER = get_logger("NLP Embedder")
 
@@ -60,13 +61,18 @@ class DragonNLP:
     - A failed refit leaves the previously fitted artifacts intact.
     - The encoder can truncate long text at its token limit (`max_seq_length`).
       Statistics and TF-IDF still use the full text.
+    - get_embedding_metadata() describes the fitted features for FeatureSchema.
+      DragonDataset uses this metadata to skip already standardized columns.
 
     ### Example:
     
     ```python
+    from dragon.schema import finalize_feature_schema
+
     nlp = DragonNLP(text_columns=["review"], embedding_model=Path("models/encoder.zip"))
     nlp.initialize_embedding_model()
     features = nlp.fit_transform(train_df, batch_size=64)
+    schema = finalize_feature_schema(features, None, embedding_features=nlp.get_embedding_metadata())
     nlp.save(directory="results")
 
     # Use a local copy of the same model on another machine.
@@ -102,7 +108,9 @@ class DragonNLP:
                 and the vocabulary size minus one. A one-term vocabulary yields its
                 single TF-IDF column. Empty vocabularies follow empty_vocabulary.
             strategy (str): 'concat' to join all text columns into one before processing, or 'independent' to process each column separately.
-            scale_statistics (bool): Whether to standardize the statistical features.
+            scale_statistics (bool): If True, standardize counts in DragonNLP. If
+                False, return raw counts and mark them for scaling by DragonDataset
+                when feature_scaler="fit".
             random_state (int | None): Random state for reproducible results.
             empty_vocabulary (str): 'skip' to ignore empty vocabulary, 'raise' to raise an error.
             max_features (int | None): Optional positive TF-IDF vocabulary limit.
@@ -139,7 +147,7 @@ class DragonNLP:
         self._statistics_scaler = None
         self._embedding_model = None
         self._initialized_source = None
-        self._embedding_metadata = {}
+        self._encoder_metadata = {}
         self._fitted_state = None
         self._is_fitted = False
     
@@ -163,7 +171,7 @@ class DragonNLP:
         if not isinstance(columns, (list, tuple)):
             _LOGGER.error("text_columns must be a list or tuple of names.")
             raise ValueError()
-        if not columns or any(not isinstance(c, str) or not c for c in columns):
+        if not columns or any(not isinstance(c, str) or not c.strip() for c in columns):
             _LOGGER.error("text_columns must contain at least one nonempty string name.")
             raise ValueError()
         if len(set(columns)) != len(columns):
@@ -262,7 +270,7 @@ class DragonNLP:
         self.embedding_model = source
         self._initialized_source = source
         self._embedding_model = model
-        self._embedding_metadata = {
+        self._encoder_metadata = {
             "embedding_model_fingerprint": fingerprint,
             "embedding_model_repo_id": repo,
             "embedding_model_revision": revision,
@@ -273,7 +281,7 @@ class DragonNLP:
         if self._fitted_state is not None:
             # Only a verified override becomes the default for subsequent saves.
             self._fitted_state["config"]["embedding_model"] = source
-            self._fitted_state["artifacts"].update(self._embedding_metadata)
+            self._fitted_state["artifacts"].update(self._encoder_metadata)
 
     def _require_embedding_model(self):
         if self._embedding_model is None:
@@ -618,7 +626,7 @@ class DragonNLP:
                 "svd_transformers": svds,
                 "lexical_modes": modes,
                 "embedding_dimensions": embedding_dimensions,
-                **self._embedding_metadata,
+                **self._encoder_metadata,
                 "statistics_scaler": statistics_scaler,
             },
             "schema": {
@@ -703,6 +711,85 @@ class DragonNLP:
         """Return a copy of the fitted numerical feature names, in output order as a NumPy array."""
         state = self._require_fitted()
         return np.asarray(state["schema"]["feature_names"], dtype=object).copy()
+
+    def get_embedding_metadata(self, embeddings_only: bool = False) -> DragonEmbedding:
+        """
+        Describe the fitted text features for finalize_feature_schema().
+
+        The "concat" strategy produces one source named "concat_text" containing
+        statistics for all input columns. The "independent" strategy produces
+        one source per input column. Each source carries the fitted encoder's
+        fingerprint. This also works after load() without initializing the encoder.
+
+        Args:
+            embeddings_only (bool): If True, describe only the dense columns for
+                DragonPrototypeClassifier. Select these columns from the feature
+                frame using list(metadata.feature_names). Otherwise, pass the
+                full frame to finalize_feature_schema() to preserve model order.
+
+        Returns:
+            DragonEmbedding: Text sources with dense, lexical and statistical
+                column names. Only lexical features and unscaled statistics
+                request downstream scaling. The metadata marks all generated
+                columns as fixed for optimization.
+
+        Raises:
+            RuntimeError: If the pipeline has not been fitted or loaded.
+            TypeError: If embeddings_only is not a boolean.
+        """
+        state = self._require_fitted()
+        if not isinstance(embeddings_only, bool):
+            message = "embeddings_only must be a boolean."
+            _LOGGER.error(message)
+            raise TypeError(message)
+
+        config = state["config"]
+        names = state["schema"]["feature_names"]
+        statistics = _statistic_names(state["schema"]["text_columns"])
+        offset = len(statistics)
+        sources = {}
+        for name, lexical_width, embedding_width in _fitted_text_widths(state):
+            # Statistics precede all text groups. Each group's lexical columns
+            # immediately precede its dense vector in the fitted frame.
+            start = offset + lexical_width
+            lexical = tuple(names[offset:start]) if not embeddings_only else ()
+            counts = ()
+            if not embeddings_only:
+                counts = statistics if config["strategy"] == "concat" else _statistic_names((name,))
+            offset = start + embedding_width
+            sources[name] = {
+                "source": "text",
+                "embeddings": names[start:offset],
+                "lexical": lexical,
+                "statistics": counts,
+                "scale_features": lexical if config["scale_statistics"] else counts + lexical,
+                "encoder_fingerprint": state["artifacts"]["embedding_model_fingerprint"]
+            }
+        return DragonEmbedding(sources)
+
+    def get_feature_groups(self) -> dict[str, list[str]]:
+        """
+        Group the fitted feature names by role across all text sources.
+
+        Works after fit_transform() or load(), even before the encoder is initialized.
+        Use get_embedding_metadata() to include source and scaling information
+        when building a FeatureSchema.
+
+        Returns:
+            dict[str, list[str]]: Independent lists in fitted order within each group.
+                "embeddings" contains dense encoder features, "lexical" contains SVD
+                or single-term TF-IDF features, and "statistics" contains text counts.
+                The lexical list is empty if all vocabularies were skipped.
+
+        Raises:
+            RuntimeError: If the pipeline has not been fitted or loaded.
+        """
+        groups: dict[str, list[str]] = {"statistics": [], "lexical": [], "embeddings": []}
+        for source in self.get_embedding_metadata().values():
+            groups["statistics"].extend(source["statistics"])
+            groups["lexical"].extend(source["lexical"])
+            groups["embeddings"].extend(source["embeddings"])
+        return groups
 
     def save(self, 
              directory: Union[str, Path], 

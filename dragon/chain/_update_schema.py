@@ -25,7 +25,8 @@ def derive_next_step_schema(
 
     Each `pred_<target_id>` name must be unique and absent from the current
     schema. Classification predictions are categorical and regression
-    predictions are continuous.
+    predictions are continuous. All existing embedding sources, feature
+    roles, processing policies and encoder fingerprints are preserved.
 
     Args:
         current_schema (FeatureSchema): The features and metadata to retain.
@@ -94,11 +95,10 @@ def derive_next_step_schema(
             # Regression / Multitarget Regression
             new_cont_names.append(col_name)
             
-    # extract embeddings
-    new_emb_names = tuple(current_schema.embedding_feature_names) if current_schema.embedding_feature_names else None
-    
     if verbose:
-        _LOGGER.info(f"Derived next step schema with {len(new_feature_names)} features:\n    {len(new_cont_names)} continuous\n    {len(new_cat_names)} categorical")
+        _LOGGER.info(f"Derived next step schema with {len(new_feature_names)} features:\n"
+                     f"    {len(new_cont_names)} continuous\n    {len(new_cat_names)} categorical\n"
+                     f"    {current_schema.number_of_embedding_features} generated")
 
     # 5. Return New Immutable Schema
     return FeatureSchema(
@@ -107,5 +107,5 @@ def derive_next_step_schema(
         categorical_feature_names=tuple(new_cat_names),
         categorical_index_map=new_cat_index_map if new_cat_index_map else None,
         categorical_mappings=new_cat_mappings if new_cat_mappings else None,
-        embedding_feature_names=new_emb_names
+        embedding_features=current_schema.embedding_features
     )

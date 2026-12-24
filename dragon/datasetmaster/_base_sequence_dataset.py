@@ -155,14 +155,17 @@ class _BaseSequenceDataset(_BaseDatasetMaker[_PytorchSequenceDataset, dict[str, 
                 - sequence-to-sequence predicts a full sequence of outputs.
                 - sequence-to-value predicts each target at the next time step.
             sequence_length (int): The length of the input sequences (window size).
-            feature_scaler (str | DragonScaler): "fit" to fit a new scaler, "none" for no scaling, or an existing DragonScaler instance.
+            feature_scaler (str | DragonScaler): "fit" uses the training rows of
+                schema.scalable_feature_names before windowing. "none" skips scaling.
+                A fitted DragonScaler must match the full schema.scalable_indices.
             validation_size (float | None): Fraction of data to use for validation.
             test_size (float | None): Fraction of data to use for testing.
             verbose (int): Verbosity level for logging (0: errors only, 1: warnings, 2: info, 3: detailed).
 
         Raises:
             ValueError: If required columns are missing, names are duplicated in the
-                DataFrame, schema or targets, or targets are empty or outside the schema.
+                DataFrame, schema or targets, targets are empty or outside the schema,
+                or the supplied feature scaler is incompatible with the schema.
             TypeError: If a target column is not numeric.
         """
         
@@ -316,12 +319,9 @@ class _BaseSequenceDataset(_BaseDatasetMaker[_PytorchSequenceDataset, dict[str, 
         X_val = features_df.iloc[start_val : test_split_idx]
         X_test = features_df.iloc[start_test :]
         
-        # Placeholder for the shared signature; feature fitting ignores labels.
-        dummy_y = pandas.Series(dtype=numpy.float32)
-        
         # --- 3. Scale Features and derive a custom Target Scaler ---
-        X_train_np, X_val_np, X_test_np = self._apply_feature_scaling_logic(
-            feature_scaler, X_train, dummy_y, X_val, X_test, torch.float32, schema, verbose
+        X_train_np, X_val_np, X_test_np = self._prepare_feature_scaler(
+            feature_scaler, X_train, X_val, X_test, schema, verbose
         )
         
         # Shared helpers return private float32 tensors. NumPy views keep their
@@ -329,7 +329,7 @@ class _BaseSequenceDataset(_BaseDatasetMaker[_PytorchSequenceDataset, dict[str, 
         X_train_np = X_train_np.numpy()
         X_val_np = X_val_np.numpy()
         X_test_np = X_test_np.numpy()
-        del X_train, X_val, X_test, features_df, dummy_y, pandas_df
+        del X_train, X_val, X_test, features_df, pandas_df
         
         # Extract target scaler
         if self.feature_scaler and self.feature_scaler.mean_ is not None and self.feature_scaler.std_ is not None:
@@ -503,7 +503,9 @@ class _BaseSequenceDataset(_BaseDatasetMaker[_PytorchSequenceDataset, dict[str, 
         subsets. If a directory is provided instead of a file, it will attempt to 
         automatically resolve the `.pth` file using the default naming pattern.
         
-        Restores the class map on each reconstructed subset. 
+        Restores the class map and embedding metadata on each subset. Validates
+        the input column order and checks scaler positions against the full
+        schema, including targets omitted from exogenous input windows.
         
         Args:
             filepath (Union[str, Path]): The direct path to the `.pth` file, or a 
@@ -512,6 +514,10 @@ class _BaseSequenceDataset(_BaseDatasetMaker[_PytorchSequenceDataset, dict[str, 
         
         Returns:
             DragonDatasetSequence: An instance of the class fully populated with the loaded datasets, scalers, and metadata.
+
+        Raises:
+            ValueError: If the saved feature order or feature scaler disagrees
+                with the schema, or the evaluation windows are invalid.
         """
         target_filepath = make_fullpath(filepath, make=False)
         
@@ -550,10 +556,7 @@ class _BaseSequenceDataset(_BaseDatasetMaker[_PytorchSequenceDataset, dict[str, 
         instance.sequence_length = bundle.get(DatasetKeys.SEQUENCE_LENGTH)
         instance.validation_split = bundle.get(DatasetKeys.VALIDATION_SPLIT, 0.0)
         instance.test_split = bundle.get(DatasetKeys.TEST_SPLIT, 0.0)
-        schema_data = bundle.get(SchemaKeys.SCHEMA_DICT)
-        instance.schema = FeatureSchema.from_dict(schema_data) if schema_data is not None else None
-        instance._feature_names = list(instance.schema.feature_names) if instance.schema is not None else bundle.get(DatasetKeys.FEATURE_NAMES, [])
-        instance._target_names = bundle.get(DatasetKeys.TARGET_NAMES, [])
+        instance._restore_schema_and_scalers(bundle)
         instance._id = bundle.get(DatasetKeys.ID, "")
         instance.class_map = bundle.get(DatasetKeys.CLASS_MAP, {})
         instance.classes = list() # not used in sequence datasets
@@ -567,20 +570,6 @@ class _BaseSequenceDataset(_BaseDatasetMaker[_PytorchSequenceDataset, dict[str, 
             _LOGGER.error(f"Unsupported evaluation history length in dataset bundle: {saved_history_rows}.")
             raise ValueError()
         windows_to_skip = saved_history_rows - expected_history_rows
-
-        # scalers
-        f_scaler_state = bundle.get(ScalerKeys.FEATURE_SCALER)
-        t_scaler_state = bundle.get(ScalerKeys.TARGET_SCALER)
-
-        if f_scaler_state:
-            instance.feature_scaler = DragonScaler.load(f_scaler_state, verbose=False)
-        else:
-            instance.feature_scaler = None
-
-        if t_scaler_state:
-            instance.target_scaler = DragonScaler.load(t_scaler_state, verbose=False)
-        else:
-            instance.target_scaler = None
 
         # Reconstruct datasets
         def _build_ds(split_key: str):

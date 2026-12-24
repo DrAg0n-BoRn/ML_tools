@@ -4,7 +4,7 @@ import matplotlib.pyplot as plt
 from typing import Optional, Union
 from pathlib import Path
 
-from ..schema import FeatureSchema
+from ..schema import DragonEmbedding, FeatureSchema
 from ..schema._schema_validation import _resolve_schema_columns
 
 from ..utilities import load_dataframe
@@ -25,10 +25,9 @@ class DragonVIF:
     A modern utility class for computing Variance Inflation Factors (VIF) and 
     Generalized Variance Inflation Factors (GVIF) for mixed-type datasets.
 
-    Leverages a `FeatureSchema` to intelligently route continuous features through 
-    standard VIF calculations and categorical features (dummy-encoded) through 
-    group-level Adjusted GVIF calculations. This prevents false multicollinearity 
-    alarms that commonly occur when evaluating individual dummy variables.
+    Uses standard VIF for continuous, lexical and statistical features, and
+    group-level Adjusted GVIF for dummy-encoded categorical features. Dense
+    embedding vectors are kept intact.
     """
     def __init__(
         self, 
@@ -64,14 +63,15 @@ class DragonVIF:
     def compute_vif(
         self, 
         use_columns: Optional[list[str]] = None, 
-        ignore_columns: Optional[list[str]] = None,
-        include_embeddings: bool = False
+        ignore_columns: Optional[list[str]] = None
     ) -> pd.DataFrame:
         """
         Computes standard VIF for continuous features and squared Adjusted GVIF for 
         categorical features using the inverse correlation matrix.
 
-        Only schema features selected by the filters below must be present.
+        Lexical and statistical columns are scored as continuous features.
+        Dense embedding coordinates are always excluded, even if listed in
+        use_columns. Only selected features must be present.
         Selected columns are processed in schema order. Other columns are ignored.
         Each dummy column is grouped by its source feature, even when another
         feature has the same name as a generated dummy column.
@@ -81,11 +81,10 @@ class DragonVIF:
             use_columns (Optional[list[str]]): A nonempty list restricts the calculation
                 to the listed schema features.
             ignore_columns (Optional[list[str]]): Excludes features even if listed in use_columns.
-            include_embeddings (bool): Embedding features are excluded unless True.
 
         Returns:
             pd.DataFrame: A DataFrame containing 'feature', 'VIF' (numeric score), and 'type' 
-                ('Continuous', 'Embedding' or 'Categorical'), sorted by descending VIF values.
+                ('Continuous' or 'Categorical'), sorted by descending VIF values.
                 If the filters exclude every feature, the result has these columns and no rows.
 
         Raises:
@@ -93,8 +92,9 @@ class DragonVIF:
                 or column names are duplicated in the DataFrame or schema.
         """
         selected = set(self.schema.feature_names)
-        if not include_embeddings and self.schema.embedding_feature_names:
-            selected.difference_update(self.schema.embedding_feature_names)
+        if self.schema.embedding_features is not None:
+            for source in self.schema.embedding_features.values():
+                selected.difference_update(source["embeddings"])
         if use_columns:
             selected.intersection_update(use_columns)
         if ignore_columns:
@@ -128,10 +128,7 @@ class DragonVIF:
             return self.vif_results
 
         X = self.df[available_cols].copy()
-        embeddings = set(self.schema.embedding_feature_names or ())
-        
-        cat_cols = [c for c in self.schema.categorical_feature_names if c in available_cols]
-        cont_cols = [c for c in self.schema.continuous_feature_names if c in available_cols]
+        cat_cols = [c for c in self.schema.categorical_feature_names if c in selected]
         
         # Track the source of each column independently of its generated label.
         sources = [name for name in available_cols if name not in cat_cols]
@@ -178,16 +175,15 @@ class DragonVIF:
         
         for feature in available_cols:
             idx_list = positions[feature]
-            if feature in cont_cols or feature in embeddings:
-                feature_type = "Embedding" if feature in embeddings else "Continuous"
+            if feature not in cat_cols:
                 vif = np.inf
                 if idx_list:
                     idx = idx_list[0]
                     if idx not in dependent:
                         vif = max(1.0, C[idx, idx])
-                results.append({"feature": feature, "VIF": vif, "type": feature_type})
+                results.append({"feature": feature, "VIF": vif, "type": "Continuous"})
 
-            elif feature in cat_cols:
+            else:
                 if not idx_list:
                     results.append({"feature": feature, "VIF": 1.0, "type": "Categorical"})
                     continue
@@ -307,8 +303,11 @@ class DragonVIF:
         Drops features exceeding the specified VIF threshold and yields a mutually updated 
         DataFrame and FeatureSchema.
 
-        Safely removes the entire feature (including all associated categorical mappings 
-        in the schema) without mutating the original input data. Must be called after `compute_vif()`.
+        Removes the affected categorical mappings and updates column positions.
+        Dropped lexical and statistical features are also removed from their
+        source's scaling and optimization policies. Dense coordinates and encoder
+        fingerprints are preserved. The input frame and schema remain unchanged.
+        Call after `compute_vif()`.
 
         Args:
             threshold (float): The VIF value above which a feature is considered highly collinear 
@@ -337,41 +336,37 @@ class DragonVIF:
             # return early with the original dataframe and schema
             return self.df.copy(), self.schema
             
-        result_df = self.df.drop(columns=to_drop, errors='ignore')
-        
-        if result_df.empty:
-            _LOGGER.warning("All columns were dropped. Returning original dataframe and schema.")
-            # return early with the original dataframe and schema
+        removed = set(to_drop)
+        new_feature_names = tuple(f for f in self.schema.feature_names if f not in removed)
+        if not new_feature_names:
+            _LOGGER.warning("All schema features were selected for removal. Returning original dataframe and schema.")
             return self.df.copy(), self.schema
-        
-        new_feature_names = tuple(f for f in self.schema.feature_names if f not in to_drop)
-        new_cont_names = tuple(f for f in self.schema.continuous_feature_names if f not in to_drop)
-        new_cat_names = tuple(f for f in self.schema.categorical_feature_names if f not in to_drop)
-        
-        # Handle embeddings
-        new_emb_names = None
-        if self.schema.embedding_feature_names:
-            new_emb_names = tuple(f for f in self.schema.embedding_feature_names if f not in to_drop)
-        
-        new_mappings = None
-        if self.schema.categorical_mappings:
-            new_mappings = {k: v for k, v in self.schema.categorical_mappings.items() if k not in to_drop}
-            
-        new_index_map = None
-        if self.schema.categorical_index_map is not None and new_mappings is not None:
-            new_index_map = {}
-            for i, feat in enumerate(new_feature_names):
-                if feat in new_cat_names:
-                    new_index_map[i] = len(new_mappings[feat])
-        
-        # make new FeatureSchema instance with updated attributes
+
+        result_df = self.df.drop(columns=to_drop, errors='ignore')
+        metadata = self.schema.embedding_features
+        if metadata is not None and removed.intersection(metadata.feature_names):
+            sources = metadata.to_dict()
+            for source in sources.values():
+                for key in ("lexical", "statistics", "scale_features", "optimizable_features"):
+                    source[key] = tuple(name for name in source[key] if name not in removed)
+            metadata = DragonEmbedding(sources)
+
+        # Cardinalities can be supplied independently of category labels.
+        positions = {name: i for i, name in enumerate(new_feature_names)}
+        new_index_map = {
+            positions[self.schema.feature_names[i]]: count
+            for i, count in (self.schema.categorical_index_map or {}).items()
+            if self.schema.feature_names[i] in positions
+        }
+        new_mappings = {name: mapping for name, mapping in (self.schema.categorical_mappings or {}).items()
+                        if name in positions}
         new_schema = FeatureSchema(
             feature_names=new_feature_names,
-            continuous_feature_names=new_cont_names,
-            categorical_feature_names=new_cat_names,
-            categorical_index_map=new_index_map,
-            categorical_mappings=new_mappings,
-            embedding_feature_names=new_emb_names
+            continuous_feature_names=tuple(f for f in self.schema.continuous_feature_names if f not in removed),
+            categorical_feature_names=tuple(f for f in self.schema.categorical_feature_names if f not in removed),
+            categorical_index_map=new_index_map or None,
+            categorical_mappings=new_mappings or None,
+            embedding_features=metadata
         )
-        
+        new_schema._validate_feature_groups()
         return result_df, new_schema

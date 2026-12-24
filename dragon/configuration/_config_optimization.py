@@ -41,8 +41,11 @@ class DragonParetoConfig(_BaseModelParams):
             save_directory (str | Path): Directory to save artifacts.
             target_objectives (Dict[str, "min"|"max"]): Dictionary mapping target names to optimization direction.
                 Example: {"price": "max", "error": "min"}
-            continuous_bounds_map (Dict): Bounds for continuous features {name: (min, max)}. Or a path/str to a directory containing the "optimization_bounds.json" file.
-            columns_to_round (List[str] | None): List of continuous column names that should be rounded to the nearest integer.
+            continuous_bounds_map (dict | str | Path): Bounds for each continuous,
+                lexical and statistical feature, or the directory containing
+                optimization_bounds.json. Dense embedding coordinates are ignored.
+            columns_to_round (list[str] | None): Numerical columns to round to
+                the nearest integer when saving, including counts or lexical features.
             population_size (int): Size of the genetic population.
             generations (int): Number of generations to run.
             solutions_filename (str): Filename for saving Pareto solutions.
@@ -107,7 +110,9 @@ class DragonOptimizerConfig(_BaseModelParams):
         Args:
             target_name (str): The name of the target variable to optimize.
             task (str): The optimization goal, either "min" or "max".
-            continuous_bounds_map (Dict | str | Path): Dictionary {feature_name: (min, max)} or path to "optimization_bounds.json".
+            continuous_bounds_map (dict | str | Path): Bounds for each continuous,
+                lexical and statistical feature, or the directory containing
+                optimization_bounds.json. Dense embedding coordinates are ignored.
             save_directory (str | Path): Directory to save results.
             save_format (str): Save each result to the target CSV ('csv'), the target
                 table in Optimization.db ('sqlite') or both ('both'). Evolution logs

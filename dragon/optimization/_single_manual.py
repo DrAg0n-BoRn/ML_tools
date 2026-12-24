@@ -16,6 +16,8 @@ from ..SQL import DragonSQL
 from ..configuration._config_optimization import _validate_optimization_run
 from ..utilities import save_dataframe_filename
 from ..inference import DragonInferenceHandler
+from ..optimization_tools._optimization_bounds import _OptimizationFeatures
+from ..schema import FeatureSchema
 
 from ..math_utilities import discretize_categorical_values
 from ..path_manager import make_fullpath, sanitize_filename
@@ -23,6 +25,7 @@ from .._core import get_logger
 from ..keys._keys import PyTorchInferenceKeys
 
 from ._csv_output import _append_results
+from ._inputs import _model_inputs
 
 
 _LOGGER = get_logger("Optimization")
@@ -38,6 +41,18 @@ __all__ = [
 ]
 
 
+def _resolve_schema(schema: Optional[FeatureSchema], inference_handler: Optional[DragonInferenceHandler],
+                    manual_columns: bool) -> Optional[FeatureSchema]:
+    """Keep explicit manual columns unless a saved schema requires dense input positions."""
+    if schema is not None:
+        return schema
+
+    saved = getattr(inference_handler, "schema", None)
+    if isinstance(saved, FeatureSchema) and (saved.embedding_features is not None or not manual_columns):
+        return saved
+    return None
+
+
 class FitnessEvaluator:
     """
     A callable class that wraps the PyTorch model inference handler and performs
@@ -50,7 +65,8 @@ class FitnessEvaluator:
                  inference_handler: DragonInferenceHandler,
                  categorical_index_map: Optional[dict[int, int]] = None,
                  target_index: Optional[int] = None,
-                 discretize_start_at_zero: bool = True):
+                 discretize_start_at_zero: bool = True,
+                 schema: Optional[FeatureSchema] = None):
         """
         Initializes the fitness evaluator.
 
@@ -58,15 +74,21 @@ class FitnessEvaluator:
             inference_handler (DragonInferenceHandler): 
                 An initialized inference handler containing the model.
             categorical_index_map (Dict[int, int] | None): 
-                Maps {column_index: cardinality} for discretization.
+                Maps search column indices to category counts. A supplied
+                schema or a saved schema with embeddings determines these positions.
             discretize_start_at_zero (bool): 
                 True if discrete encoding starts at 0.
             target_index (int | None):
                 If provided, the fitness will be the value at this index of the model output (multi-target).
                 If None, the output is flattened (single target).
+            schema (FeatureSchema | None): The complete model input schema. Defaults
+                to the handler's saved schema. Dense coordinates are excluded from
+                candidates and restored as zeros before prediction.
         """
         self.inference_handler = inference_handler
-        self.categorical_index_map = categorical_index_map
+        schema = _resolve_schema(schema, inference_handler, categorical_index_map is not None)
+        self._features = _OptimizationFeatures(schema) if schema is not None else None
+        self.categorical_index_map = self._features.categorical_index_map if self._features else categorical_index_map
         self.discretize_start_at_zero = discretize_start_at_zero
         self.target_index = target_index
         
@@ -80,20 +102,8 @@ class FitnessEvaluator:
         It receives a batch of continuous solutions, discretizes the
         categorical ones, and returns the model's predictions.
         """
-        # Clone to avoid modifying the optimizer's internal state (SNES, CEM, GA)
-        processed_tensor = solution_tensor.clone()
-        
-        if self.categorical_index_map:
-            for col_idx, cardinality in self.categorical_index_map.items():
-                # 1. Round (using torch.floor(x + 0.5) for "round half up" behavior)
-                rounded_col = torch.floor(processed_tensor[:, col_idx] + 0.5)
-                
-                # 2. Determine clamping bounds
-                min_bound = 0 if self.discretize_start_at_zero else 1
-                max_bound = cardinality - 1 if self.discretize_start_at_zero else cardinality
-                
-                # 3. Clamp the values and update the processed tensor
-                processed_tensor[:, col_idx] = torch.clamp(rounded_col, min_bound, max_bound)
+        processed_tensor = _model_inputs(solution_tensor, self._features, self.categorical_index_map,
+                                         self.discretize_start_at_zero)
 
         # Use the processed_tensor for prediction
         predictions = self.inference_handler.predict_batch(processed_tensor)[PyTorchInferenceKeys.PREDICTIONS]
@@ -210,14 +220,15 @@ def run_optimization(
     target_name: str,
     save_dir: Union[str, Path],
     save_format: Literal['csv', 'sqlite', 'both'],
-    feature_names: Optional[list[str]],
+    feature_names: Optional[list[str]] = None,
     repetitions: int = 1,
     verbose: bool = True,
     categorical_map: Optional[dict[int, int]] = None,
     categorical_mappings: Optional[dict[str, dict[str, int]]] = None,
     discretize_start_at_zero: bool = True,
     all_target_names: Optional[list[str]] = None,
-    inference_handler: Optional[DragonInferenceHandler] = None
+    inference_handler: Optional[DragonInferenceHandler] = None,
+    schema: Optional[FeatureSchema] = None
 ) -> tuple[Optional[dict], Optional[pd.DataFrame], Path]:
     """
     Run independent searches and save each best solution in the requested format.
@@ -229,6 +240,13 @@ def run_optimization(
 
     When verbose=True, the first repetition's evolution log is also saved as
     a separate CSV under EvolutionLogs, regardless of the result format.
+
+    Pass the full schema used by FitnessEvaluator, or supply an inference
+    handler with its saved schema. An explicit schema or a saved schema with
+    embeddings determines search feature names and categorical positions.
+    Otherwise, explicit manual names and mappings take precedence. Dense
+    coordinates are omitted from results and filled with zeros for the final
+    prediction of all targets.
 
     Returns:
         tuple: The best solution dictionary for one repetition or None for multiple
@@ -250,8 +268,20 @@ def run_optimization(
     db_path = save_path / "Optimization.db"
     result_path = db_path if save_format == "sqlite" else csv_path
 
+    manual_columns = feature_names is not None or categorical_map is not None or categorical_mappings is not None
+    schema = _resolve_schema(schema, inference_handler, manual_columns)
+    features = None
+    if schema is not None:
+        features = _OptimizationFeatures(schema)
+        feature_names = features.names
+        categorical_map = features.categorical_index_map
+        categorical_mappings = schema.categorical_mappings
     if feature_names is None:
         feature_names = [f"feature_{i}" for i in range(problem.solution_length)] # type: ignore
+    if len(feature_names) != problem.solution_length:
+        message = "Feature names must match the number of optimization variables. Supply the full schema to omit dense embeddings."
+        _LOGGER.error(message)
+        raise ValueError(message)
     if all_target_names is None:
         all_target_names = [target_name]
 
@@ -261,9 +291,12 @@ def run_optimization(
     with db_context as db_manager:
         if db_manager is not None:
             categorical_cols = categorical_mappings or {}
-            schema = {name: "TEXT" if name in categorical_cols else "REAL" for name in feature_names}
-            schema.update({name: "REAL" for name in all_target_names})
-            db_manager.create_table(target_name, schema)
+            table_schema = {
+                name: "TEXT" if name in categorical_cols else "INTEGER" if i in (categorical_map or {}) else "REAL"
+                for i, name in enumerate(feature_names)
+            }
+            table_schema.update({name: "REAL" for name in all_target_names})
+            db_manager.create_table(target_name, table_schema)
 
         if repetitions == 1:
             _LOGGER.info(f"🤖 Starting optimization for {num_generations} generations...")
@@ -282,7 +315,8 @@ def run_optimization(
                 discretize_start_at_zero=discretize_start_at_zero,
                 attach_logger=verbose and i == 0,
                 all_target_names=all_target_names,
-                inference_handler=inference_handler
+                inference_handler=inference_handler,
+                features=features
             )
             if i == 0:
                 first_run_logger = pandas_logger
@@ -324,7 +358,8 @@ def _run_single_optimization_rep(
     discretize_start_at_zero: bool,
     attach_logger: bool,
     all_target_names: list[str],
-    inference_handler: Optional[DragonInferenceHandler]
+    inference_handler: Optional[DragonInferenceHandler],
+    features: Optional[_OptimizationFeatures] = None
 ) -> tuple[dict, Optional[PandasLogger]]:
     """
     Internal helper to run one full optimization repetition.
@@ -358,15 +393,19 @@ def _run_single_optimization_rep(
     
     # Format features, casting types appropriately
     result_dict = {}
-    for name, value in zip(feature_names, best_solution_thresholded):
-        if isinstance(value, (int, numpy.integer)):
+    for i, (name, value) in enumerate(zip(feature_names, best_solution_thresholded)):
+        if categorical_map and i in categorical_map:
             result_dict[name] = int(value)
         else:
             result_dict[name] = float(value)
 
     # Run a final prediction to get values for ALL targets
     if inference_handler:
-        final_preds_dict = inference_handler.predict_numpy(best_solution_thresholded)
+        prediction_input = best_solution_thresholded
+        if features is not None and features.dense_names:
+            prediction_input = _model_inputs(best_solution_tensor, features, categorical_map,
+                                             discretize_start_at_zero).cpu().numpy()
+        final_preds_dict = inference_handler.predict_numpy(prediction_input)
         
         # For Multi-target Regression, 'PREDICTIONS' is an array [val1, val2, val3] or a scalar
         raw_preds = final_preds_dict.get(PyTorchInferenceKeys.PREDICTIONS)

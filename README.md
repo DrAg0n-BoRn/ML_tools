@@ -166,6 +166,7 @@ pip install "dragon-ml-toolbox[NLP]"
 ```Bash
 IO
 NLP
+models_nlp
 path_manager
 serde
 translation

@@ -6,6 +6,7 @@ from typing import Union, Optional, Any, Self
 from abc import ABC, abstractmethod
 
 from ..ML_finalize_handler._ML_finalize_handler import FinalizedFileHandler, ClassificationMetadata
+from ..ML_finalize_handler._finalized_bundle import _validate_model_schema
 from ..scaler import DragonScaler
 
 from .._core import get_logger
@@ -133,8 +134,8 @@ class _CoreInferenceHandler(ABC):
     """
     Universal abstract base class for PyTorch inference handlers.
     
-    Handles strictly domain-agnostic setup: hardware validation, loading model weights,
-    resolving the task, and configuring the evaluation state.
+    Checks the task and any model schema against the FinalizedFile before
+    loading weights, then configures the device and evaluation state.
     """
     def __init__(self,
                  model: nn.Module,
@@ -165,6 +166,10 @@ class _CoreInferenceHandler(ABC):
                 _LOGGER.warning(f"Provided task '{task}' differs from file metadata task '{file_task}'. Using provided task '{task}'.")
             self.task = task
 
+        # Both constructor paths must validate the model before changing its weights.
+        if self._file_handler.is_bundle:
+            _validate_model_schema(model, self._file_handler.bundle)
+
         # --- 3. Load Model Weights ---
         try:
             self.model.load_state_dict(self._file_handler.model_state_dict)
@@ -191,6 +196,8 @@ class _CoreInferenceHandler(ABC):
                 whose name starts with "DragonFinalizedFile".
             device (str): Device used for inference ('cpu', 'cuda', or 'mps').
             model (nn.Module | None): Optional custom architecture when automatic reconstruction is unavailable.
+                Its FeatureSchema, if present, must match the saved column order,
+                categorical layout and embedding metadata.
 
         Returns:
             Self: An initialized handler with its weights, preprocessing and task metadata restored.
@@ -199,7 +206,7 @@ class _CoreInferenceHandler(ABC):
         if file_handler.task not in cls._finalized_tasks:
             _LOGGER.error(f"Task '{file_handler.task}' cannot be loaded by '{cls.__name__}'.")
             raise ValueError()
-        resolved_model = file_handler.build_model(model)
+        resolved_model = file_handler.build_model() if model is None else model
         return cls(model=resolved_model, state_dict=file_handler, device=device,
                    **cls._finalized_kwargs(file_handler))
 

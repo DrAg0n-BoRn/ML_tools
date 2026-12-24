@@ -34,7 +34,9 @@ class _BaseSequenceInferenceHandler(_CoreInferenceHandler, _ScalerMixin, ABC):
     
     Handles loading the model state, schema validation, automatic scaling, 
     and standard prediction methods. Subclasses must implement the specific 
-    forecasting logic (e.g., autoregressive vs. exogenous).
+    forecasting logic (e.g., autoregressive vs. exogenous). When saved scaling
+    flags are absent, schema.scalable_feature_names determines which input
+    features and targets require scalers.
     """
     def __init__(self,
                  model: nn.Module,
@@ -108,14 +110,14 @@ class _BaseSequenceInferenceHandler(_CoreInferenceHandler, _ScalerMixin, ABC):
         self.target_indices = [self.schema.feature_names.index(t) for t in self.target_names]
         
         ### Validate scalers against the training metadata
-        # Older files have no scaling flags, so preserve their schema-based requirements.
-        _true_features = {f for f in self.schema.feature_names if f not in self.target_names}
-        _has_continuous_features = any(f in self.schema.continuous_feature_names for f in _true_features)
-        _has_continuous_targets = any(t in self.schema.continuous_feature_names for t in self.target_names)
+        # Saved flags take precedence over the schema fallback for older files.
+        scalable = set(self.schema.scalable_feature_names)
+        feature_required = bool(scalable.difference(self.target_names))
+        target_required = bool(scalable.intersection(self.target_names))
 
         for name, enabled, loaded_scaler, legacy_required in [
-            ("feature", seq_meta.feature_scaling_enabled, self.feature_scaler, _has_continuous_features),
-            ("target", seq_meta.target_scaling_enabled, self.target_scaler, _has_continuous_targets)
+            ("feature", seq_meta.feature_scaling_enabled, self.feature_scaler, feature_required),
+            ("target", seq_meta.target_scaling_enabled, self.target_scaler, target_required)
         ]:
             if enabled is False:
                 if loaded_scaler is not None:
@@ -123,10 +125,12 @@ class _BaseSequenceInferenceHandler(_CoreInferenceHandler, _ScalerMixin, ABC):
                     raise ValueError()
             elif loaded_scaler is None and (enabled is True or legacy_required):
                 if enabled is True:
-                    _LOGGER.error(f"The finalized model was trained with {name} scaling enabled, but no {name} scaler was provided or loaded.")
+                    message = f"The finalized model was trained with {name} scaling enabled, but no {name} scaler was provided or loaded."
                 else:
-                    _LOGGER.error(f"A {name} scaler is required for continuous data because this model has no explicit scaling metadata. Re-finalize an intentionally unscaled model using its original training dataset.")
-                raise ValueError()
+                    message = (f"A {name} scaler is required by the schema because this model has no explicit "
+                               "scaling metadata. Re-finalize an intentionally unscaled model using its original training dataset.")
+                _LOGGER.error(message)
+                raise ValueError(message)
 
         ### Precompute exogenous features for efficiency
         self._num_features = self.schema.number_of_features

@@ -64,10 +64,10 @@ class DragonDataset(_BaseTabularDataset):
             class_map (dict[str,int] | None): Optional class map for the target classes in classification tasks. Can be set later using `.set_class_map()`.
             random_state (int): 
                 The seed for the random number of generator for reproducibility.
-            feature_scaler: Strategy for feature scaling ("fit", "none", or DragonScaler).
-                - "fit": Fit a new DragonScaler on continuous features.
-                - "none": Do not scale data (e.g., for TabularTransformer).
-                - DragonScaler instance: Use a pre-fitted scaler to transform data.
+            feature_scaler (str | DragonScaler): "fit" standardizes ordinary continuous
+                features and generated columns listed in scale_features using only
+                training rows. "none" skips scaling. A fitted DragonScaler must
+                match schema.scalable_indices in order.
             target_scaler: Strategy for target scaling. ONLY applies for "regression" tasks.
             verbose (int): Verbosity level for logging.
                 - 0: Errors only
@@ -84,7 +84,8 @@ class DragonDataset(_BaseTabularDataset):
         Raises:
             ValueError: If features are missing, names are duplicated, or a task
                 other than autoencoder has zero or multiple target columns. Also
-                raised if a stratified split cannot include every observed class.
+                raised if a stratified split cannot include every observed class
+                or the supplied feature scaler is incompatible with the schema.
         """
         super().__init__()
         
@@ -168,8 +169,8 @@ class DragonDataset(_BaseTabularDataset):
         self.kind = kind
 
         # --- 4. Scale Features ---
-        X_train_final, X_val_final, X_test_final = self._apply_feature_scaling_logic(
-            feature_scaler, X_train, y_train, X_val, X_test, label_dtype, schema, verbose
+        X_train_final, X_val_final, X_test_final = self._prepare_feature_scaler(
+            feature_scaler, X_train, X_val, X_test, schema, verbose
         )
         del X_train, X_val, X_test
 
@@ -313,10 +314,10 @@ class DragonDatasetMulti(_BaseTabularDataset):
                 The proportion of the dataset to allocate to the test split.
             random_state (int): 
                 The seed for the random number generator for reproducibility.
-            feature_scaler: Strategy for feature scaling.
-                - "fit": Fit a new DragonScaler on continuous features.
-                - "none": Do not scale data (e.g., for TabularTransformer).
-                - DragonScaler instance: Use a pre-fitted scaler to transform data.
+            feature_scaler (str | DragonScaler): "fit" standardizes ordinary continuous
+                features and generated columns listed in scale_features using only
+                training rows. "none" skips scaling. A fitted DragonScaler must
+                match schema.scalable_indices in order.
             target_scaler: Strategy for target scaling (Regression only).
             verbose (int): Verbosity level for logging.
                 - 0: Errors only
@@ -326,7 +327,8 @@ class DragonDatasetMulti(_BaseTabularDataset):
 
         Raises:
             ValueError: If target_columns is empty, a required column is missing,
-                names are invalid or duplicated, or a target overlaps with a feature.
+                names are invalid or duplicated, a target overlaps with a feature,
+                or the supplied feature scaler is incompatible with the schema.
         """
         super().__init__()
         
@@ -401,8 +403,8 @@ class DragonDatasetMulti(_BaseTabularDataset):
         label_dtype = torch.float32 
 
         # --- 4. Scale Features ---
-        X_train_final, X_val_final, X_test_final = self._apply_feature_scaling_logic(
-            feature_scaler, X_train, y_train, X_val, X_test, label_dtype, schema, verbose
+        X_train_final, X_val_final, X_test_final = self._prepare_feature_scaler(
+            feature_scaler, X_train, X_val, X_test, schema, verbose
         )
         del X_train, X_val, X_test
 

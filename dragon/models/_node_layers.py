@@ -157,21 +157,21 @@ class DenseODSTBlock(nn.Sequential):
         self.max_features, self.flatten_output = max_features, flatten_output
         self.input_dropout = input_dropout
 
+    def _layer_input(self, x: torch.Tensor, initial_features: int) -> torch.Tensor:
+        """Keep the original features and as many recent tree outputs as fit."""
+        if self.max_features is None or x.shape[-1] <= self.max_features:
+            return x
+        original = x[..., :initial_features]
+        remaining = self.max_features - initial_features
+        if remaining == 0:
+            return original
+        return torch.cat([original, x[..., -remaining:]], dim=-1)
+
     def forward(self, input: torch.Tensor) -> torch.Tensor:
         x = input
         initial_features = x.shape[-1]
         for layer in self:
-            layer_inp = x
-            if self.max_features is not None:
-                tail_features = min(self.max_features, layer_inp.shape[-1]) - initial_features
-                if tail_features != 0:
-                    layer_inp = torch.cat(
-                        [
-                            layer_inp[..., :initial_features],
-                            layer_inp[..., -tail_features:],
-                        ],
-                        dim=-1,
-                    )
+            layer_inp = self._layer_input(x, initial_features)
             if self.training and self.input_dropout:
                 layer_inp = F.dropout(layer_inp, self.input_dropout)
             h = layer(layer_inp)
@@ -188,18 +188,7 @@ class DenseODSTBlock(nn.Sequential):
         """
         initial_features = x.shape[-1]
         for layer in self:
-            layer_inp = x
-            # Replicate the feature slicing logic from forward()
-            if self.max_features is not None:
-                tail_features = min(self.max_features, layer_inp.shape[-1]) - initial_features
-                if tail_features != 0:
-                    layer_inp = torch.cat(
-                        [
-                            layer_inp[..., :initial_features],
-                            layer_inp[..., -tail_features:],
-                        ],
-                        dim=-1,
-                    )
+            layer_inp = self._layer_input(x, initial_features)
 
             # Initialize the specific ODST layer
             if hasattr(layer, 'initialize'):

@@ -1,6 +1,7 @@
 """Validation for the fitted DragonNLP state stored in joblib files."""
 
 import re
+from collections.abc import Generator
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -17,6 +18,29 @@ if TYPE_CHECKING:
 
 
 _LOGGER = get_logger("NLP Embedder")
+
+
+def _statistic_names(columns) -> tuple[str, ...]:
+    return tuple(
+        f"{column}_{suffix}"
+        for column in columns
+        for suffix in ("char_count", "word_count", "punct_count")
+    )
+
+
+def _fitted_text_widths(state: dict) -> Generator[tuple[str, int, int], None, None]:
+    """Yield each fitted group and its lexical and embedding widths in output order."""
+    artifacts = state["artifacts"]
+    groups = ("concat_text",) if state["config"]["strategy"] == "concat" else state["schema"]["text_columns"]
+    for name in groups:
+        mode = artifacts["lexical_modes"][name]
+        if mode == "svd":
+            lexical_width = artifacts["svd_transformers"][name].components_.shape[0]
+        elif mode == "tfidf":
+            lexical_width = len(artifacts["tf_idf_vectorizers"][name].vocabulary_)
+        else:
+            lexical_width = 0
+        yield name, lexical_width, int(artifacts["embedding_dimensions"][name])
 
 
 def validate_saved_state(cls: type["DragonNLP"], state: object) -> None:
@@ -89,11 +113,7 @@ def validate_saved_state(cls: type["DragonNLP"], state: object) -> None:
         pl.DataFrame(schema=schema["dtypes"])
 
         # Validate scaler artifacts
-        statistic_names = tuple(
-            f"{column}_{suffix}"
-            for column in schema["text_columns"]
-            for suffix in ("char_count", "word_count", "punct_count")
-        )
+        statistic_names = _statistic_names(schema["text_columns"])
         statistic_width = len(statistic_names)
 
         if (
@@ -216,11 +236,6 @@ def validate_saved_state(cls: type["DragonNLP"], state: object) -> None:
                     raise ValueError()
 
         # Reconstruct the schema in the same order as fit_transform().
-        ordered_groups = (
-            ("concat_text",)
-            if config["strategy"] == "concat"
-            else tuple(schema["text_columns"])
-        )
         expected_raw_names = list(statistic_names)
         expected_dtypes: list[Any] = [pl.Float32] * statistic_width
         float_dtypes = {
@@ -228,15 +243,8 @@ def validate_saved_state(cls: type["DragonNLP"], state: object) -> None:
             np.dtype("float64"): pl.Float64,
         }
 
-        for name in ordered_groups:
+        for name, lexical_width, embedding_width in _fitted_text_widths(state):
             mode = modes[name]
-            embedding_width = int(dimensions[name])
-            if mode == "svd":
-                lexical_width = svds[name].components_.shape[0]
-            elif mode == "tfidf":
-                lexical_width = len(vectorizers[name].vocabulary_)
-            else:
-                lexical_width = 0
 
             # Reject oversized dimensions before allocating feature names.
             if len(expected_raw_names) + lexical_width + embedding_width > len(names):

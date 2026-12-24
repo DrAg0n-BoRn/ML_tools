@@ -33,7 +33,8 @@ class DragonAutoencoder(_BaseAutoencoder):
         Initializes the DragonAutoencoder for tabular data.
         
         Args:
-            schema (FeatureSchema): The schema describing the features and their types.
+            schema (FeatureSchema): Continuous and categorical features for tabular diffusion.
+                Precomputed embeddings raise ValueError.
             embedding_dim (int): The dimensionality of the token embeddings.
                 - Recommended to be a multiple of 4 for better performance with Fourier features, but not strictly required.
                 - Common choices for less than 100 features: 32, 64, 128. For larger feature sets, consider 256 or 512.

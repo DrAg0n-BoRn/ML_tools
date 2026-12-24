@@ -1,3 +1,5 @@
+from ._dragon_embedding import DragonEmbedding
+
 from ._feature_schema import (
     FeatureSchema
 )
@@ -21,6 +23,7 @@ from .._core import _imprimir_disponibles
 
 
 __all__ = [
+    "DragonEmbedding",
     "FeatureSchema",
     # Schema Ops
     "finalize_feature_schema",

@@ -151,6 +151,14 @@ class _ArchitectureBuilder(_ArchitectureHandlerMixin, ABC):
         # Placeholder for hyperparameters, to be populated by child classes
         self.model_hparams: dict[str, Any] = {}
 
+    def _reject_embedding_features(self, schema: FeatureSchema) -> None:
+        """Restrict a model to ordinary numerical and categorical features."""
+        if schema.embedding_features is not None:
+            message = (f"{type(self).__name__} does not support precomputed embedding features. "
+                       "Use a schema with only continuous and categorical features, or use a different model.")
+            _LOGGER.error(message)
+            raise ValueError(message)
+
     @classmethod
     def _prepare_config_for_load(cls, config: dict[str, Any]) -> dict[str, Any]:
         """

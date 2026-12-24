@@ -70,7 +70,7 @@ class DragonNodeModel(_ArchitectureBuilder):
         """
         Args:
             schema (FeatureSchema): 
-                Schema object containing feature names and types.
+                Continuous and categorical features only. Precomputed embeddings raise ValueError.
             out_targets (int): 
                 Number of output targets.
             embedding_dim (int, optional): 
@@ -93,8 +93,10 @@ class DragonNodeModel(_ArchitectureBuilder):
                 in deeper layers but discarded for the final prediction.
                 Suggested: 1 to 5.
             max_features (int, optional): 
-                Max features to keep in the dense connection to prevent explosion in 
-                feature dimension for deeper layers. If None, keeps all.
+                Maximum width of each tree layer input, including all continuous
+                features and categorical embeddings. Must be at least this initial
+                width. Any remaining capacity keeps the most recent tree outputs.
+                If None, keeps all features.
             input_dropout (float, optional): 
                 Dropout applied to the input of the Dense Block.
                 Suggested: 0.0 to 0.2.
@@ -118,6 +120,7 @@ class DragonNodeModel(_ArchitectureBuilder):
         Loading initialized weights also supplies the tree thresholds.
         """
         super().__init__()
+        self._reject_embedding_features(schema)
         self.schema = schema
         self.out_targets = out_targets
         
@@ -137,19 +140,10 @@ class DragonNodeModel(_ArchitectureBuilder):
         }
 
         # -- 1. Setup Embeddings --
-        self.categorical_indices = []
-        self.cardinalities = []
-        if schema.categorical_index_map:
-            self.categorical_indices = list(schema.categorical_index_map.keys())
-            self.cardinalities = list(schema.categorical_index_map.values())
-            
-        self.nlp_indices = []
-        if getattr(schema, 'embedding_feature_names', None):
-            if schema.embedding_feature_names is not None:
-                self.nlp_indices = [schema.feature_names.index(name) for name in schema.embedding_feature_names]
-        
-        all_indices = set(range(len(schema.feature_names)))
-        self.numerical_indices = sorted(list(all_indices - set(self.categorical_indices) - set(self.nlp_indices)))
+        categorical = schema._ordered_categorical_map()
+        self.categorical_indices = list(categorical)
+        self.cardinalities = list(categorical.values())
+        self.numerical_indices = [i for i in range(len(schema.feature_names)) if i not in categorical]
         
         embedding_dims = [(c, embedding_dim) for c in self.cardinalities]
         n_continuous = len(self.numerical_indices)
@@ -159,11 +153,19 @@ class DragonNodeModel(_ArchitectureBuilder):
             categorical_embedding_dims=embedding_dims,
             embedding_dropout=embedding_dropout,
             batch_norm_continuous_input=batch_norm_continuous,
-            nlp_embedding_dim=len(self.nlp_indices),
-            nlp_proj_dim=embedding_dim
         )
         
-        total_embedded_dim = n_continuous + sum([d for _, d in embedding_dims]) + (embedding_dim if self.nlp_indices else 0)
+        total_embedded_dim = n_continuous + sum(d for _, d in embedding_dims)
+        if max_features is not None:
+            if isinstance(max_features, bool) or not isinstance(max_features, int):
+                message = "max_features must be an integer or None."
+                _LOGGER.error(message)
+                raise TypeError(message)
+            if max_features < total_embedded_dim:
+                message = (f"max_features must be at least {total_embedded_dim} to retain the "
+                           "continuous features and categorical embeddings.")
+                _LOGGER.error(message)
+                raise ValueError(message)
         
         # -- 2. Backbone (Dense ODST) --
         # The tree output dim includes the target dim + auxiliary dims for deep learning
@@ -205,9 +207,8 @@ class DragonNodeModel(_ArchitectureBuilder):
         # Split inputs
         x_cont = x[:, self.numerical_indices].float()
         x_cat = _categorical_codes(x, self.categorical_indices, self.cardinalities, self.schema.feature_names)
-        x_nlp = x[:, self.nlp_indices].float() if self.nlp_indices else None
         
-        x = self.embedding_layer(x_cont, x_cat, x_nlp)
+        x = self.embedding_layer(x_cont, x_cat)
         x = self.backbone(x)
         
         return x[..., :self.out_targets].mean(dim=-2)
@@ -257,10 +258,9 @@ class DragonNodeModel(_ArchitectureBuilder):
         # 3. Process features (Split -> Embed)
         x_cont = x_input[:, self.numerical_indices].float()
         x_cat = _categorical_codes(x_input, self.categorical_indices, self.cardinalities, self.schema.feature_names)
-        x_nlp = x_input[:, self.nlp_indices].float() if self.nlp_indices else None
         
         with torch.no_grad():
-            x_embedded = self.embedding_layer(x_cont, x_cat, x_nlp)
+            x_embedded = self.embedding_layer(x_cont, x_cat)
             
             # 4. Initialize Backbone
             if hasattr(self.backbone, 'initialize'):

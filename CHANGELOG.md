@@ -4,6 +4,73 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
+## [30.0.0] 2026-12-24
+
+### Changed
+
+- schema
+    - `FeatureSchema` and `finalize_feature_schema()` replace `embedding_feature_names` with `embedding_features: Optional[DragonEmbedding]`. Each source records dense, lexical and statistical columns, scaling and optimization choices, and an optional encoder fingerprint.
+    - `FeatureSchema.scalable_feature_names` and `scalable_indices` identify ordinary continuous columns and generated columns listed in each source's `scale_features`, in schema order.
+    - `finalize_feature_schema()` accepts pandas and Polars feature frames and the NumPy names returned by `DragonNLP.get_feature_names()`. Passing `DragonEmbedding` as `categorical_mappings` now raises a `TypeError`.
+    - Schema dictionaries and JSON preserve the metadata. Feature extraction and text exports include all generated columns in schema order.
+    - Categorical indices must match the positions of the declared categorical features. Loading rejects conflicting cardinalities and repeated indices, including integer and string keys that resolve to the same position. Complete label mappings can supply cardinalities when the index map is absent.
+
+- datasetmaster
+    - `DragonDataset`, `DragonDatasetMulti` and both sequence datasets fit the feature scaler on training rows using the schema's selected columns. Generated features pass through unchanged unless their source requests scaling. Setting `feature_scaler="none"` still disables feature scaling.
+    - Supplied and restored feature scalers must match the full schema's ordered scaling indices, including scaled sequence targets. Loading a dataset bundle also checks the saved input column order.
+
+- ML_finalize_handler
+    - FinalizedFile v2 preserves `DragonEmbedding` sources, column roles, processing policies and encoder fingerprints. Saving and loading validate the feature groups through `FeatureSchema`.
+    - Enabled feature scalers must match `schema.scalable_indices` in order. An explicitly supplied model with a `FeatureSchema` must match the saved schema, including its embedding metadata.
+
+- models
+    - Tabular models and both autoencoders build categorical layers in numeric feature order. Sorting JSON keys such as `"10"` and `"2"` no longer changes predictions or autoencoder fingerprints. Check older weights trained with manually ordered categorical layers before reuse.
+    - **Breaking change**. `DragonNodeModel`, `DragonGateModel` and `DragonTabNet` reject schemas with precomputed embeddings. Their learned categorical embeddings remain supported.
+    - `DragonAutoInt` and `DragonTabularTransformer` project each dense source into one token. Lexical features and statistics use the numerical path. `DragonAutoInt` warns when only one token is available for attention.
+    - `DragonNodeModel` validates `max_features` against the input width after categorical embedding. Setting it equal to that width now works for multiple layers during initialization and prediction.
+
+- models_diffusion
+    - **Breaking change**. `DragonAutoencoder` and `DragonAutoencoderV2` reject schemas with precomputed embeddings. The tabular DiT pipeline continues to use latent tokens from these autoencoders.
+
+- models_sequence
+    - **Breaking change**. In `DragonSequenceLSTM` and `DragonSequenceTransformer`, rename `nlp_project_dim` to `embedding_projection_dim` and `nlp_dropout` to `embedding_dropout` in keyword arguments and saved architecture configurations. The defaults remain 16 and 0.0.
+    - Both sequence models project each dense embedding source at every time step and apply dropout to the projections. Lexical features and statistics remain scalar inputs. Exogenous models resolve column positions after removing targets.
+
+- ensemble_training and ensemble_inference
+    - XGBoost, LightGBM and CatBoost accept `DragonEmbedding` metadata. Training and inference use the generated columns as numeric predictors in schema order.
+
+- chain and inference
+    - Direct inference constructors and `from_finalizedfile()` validate the model's `FeatureSchema` against the saved schema before loading weights.
+    - When loading standalone weights, `DragonInferenceHandler` uses `model.schema` for feature names and embedding metadata when available. This enables column alignment and embedding checks in chains. Models without a schema retain positional input.
+    - `derive_next_step_schema()` preserves all embedding metadata when appending predictions. `DragonChainInference` accepts reordered inputs and subsets, and checks shared columns for matching sources, roles, encoder fingerprints and processing policies before prediction. Chains with precomputed embeddings require named inputs.
+
+- VIF
+    - **Breaking change**. Removed `include_embeddings` from `DragonVIF.compute_vif()`. Dense coordinates are always excluded. Lexical features and statistics are scored as continuous features and can be filtered with `use_columns` and `ignore_columns`.
+    - `drop_vif_based()` removes dropped columns from source metadata and processing policies, preserves dense vectors and fingerprints, and updates categorical indices even when only cardinalities are available.
+
+- GUI_schema
+    - Manual tabular and ensemble forms reject schemas with precomputed embeddings. Pass prepared features directly to the inference handler.
+
+- inference_sequence
+    - When a checkpoint omits scaling flags, sequence handlers use `schema.scalable_feature_names` to determine which feature and target scalers are required. Explicit scaling flags retain precedence.
+
+- optimization and optimization_tools
+    - **Breaking change**. Removed the `schema` argument from both high-level optimizers. Use `DragonOptimizer(inference_handler, config)` or `DragonParetoOptimizer(inference_handler, config)`. The inference handler supplies the `FeatureSchema`. For a chain, Pareto uses the first handler's schema. A missing schema raises `ValueError` before the search starts.
+    - `DragonOptimizer` and `DragonParetoOptimizer` exclude dense embedding coordinates from the search, returned solutions, CSV and SQLite exports. They warn that predictions use zeros in those input positions, which can affect the optimum.
+    - Bounds templates and searches include continuous, lexical and statistical features in schema order. Supply bounds for each of these numerical columns. Categories retain their integer codes during evaluation. The built-in optimizers select variables by role regardless of `optimizable_features`.
+    - `FitnessEvaluator` and `run_optimization()` accept the full `schema` for manual searches. They can also read the schema from a finalized inference handler.
+
+### Added
+
+- models_nlp
+    - `DragonPrototypeClassifier` learns multiple prototypes per class from dense text embeddings. `embedding_projection_dim` sets the width of the projected embeddings and prototypes and defaults to 128. Use `DragonNLP.get_embedding_metadata(embeddings_only=True)` to select its inputs. Binary classification uses a single logit computed from the two class scores.
+    - `DragonFusionClassifier` reads feature roles directly from the schema. It combines text sources by role, skips empty groups and gives ordinary continuous features their own branch. Removed the separate `feature_groups` argument.
+    - Both models accept text sources and reject categorical features. `DragonInferenceHandler.from_finalizedfile()` reconstructs either classifier and its feature groups from the saved architecture. Precomputed features require only the `[ML]` extra.
+
+- NLP
+    - `DragonNLP.get_embedding_metadata()` builds `DragonEmbedding` from the fitted state, including the encoder fingerprint and one source per independent text column or one combined source for `"concat"`. Lexical features and raw statistics request dataset scaling. Dense embeddings and previously scaled statistics pass through unchanged.
+    - `DragonNLP.get_feature_groups()` returns the fitted column names grouped by `embeddings`, `lexical` and `statistics`. It also works after loading a saved pipeline without initializing the encoder.
+
 ## [29.4.2] 2026-12-23
 
 ### Changed

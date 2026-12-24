@@ -207,50 +207,78 @@ class _BaseDatasetMaker[DatasetType: Dataset, ClassValue](ABC):
             chunk.copy_(scaler.transform(chunk))
         return data
 
-    def _prepare_feature_scaler(self, 
-                        X_train: pandas.DataFrame, 
-                        y_train: Union[pandas.Series, pandas.DataFrame], 
-                        X_val: pandas.DataFrame,
-                        X_test: pandas.DataFrame, 
-                        label_dtype: torch.dtype, 
-                        schema: FeatureSchema,
-                        verbose:int = 3) -> tuple[torch.Tensor, ...]:
-        """Internal helper to fit and apply a DragonScaler for FEATURES using a FeatureSchema."""
-        continuous_feature_indices: Optional[list[int]] = None
+    @staticmethod
+    def _validate_feature_scaler(scaler: DragonScaler, schema: FeatureSchema) -> None:
+        """Check a supplied or restored scaler against the full schema before using it."""
+        indices = scaler.continuous_feature_indices
+        expected = list(schema.scalable_indices)
+        if not expected:
+            message = "The schema has no scalable columns. Omit the feature scaler or use 'none'."
+            _LOGGER.error(message)
+            raise ValueError(message)
+        if not isinstance(indices, list) or any(type(i) is not int for i in indices) or indices != expected:
+            message = f"Feature scaler indices must match the schema in order. Expected {expected}, received {indices}."
+            _LOGGER.error(message)
+            raise ValueError(message)
 
-        # Get continuous feature indices *from the schema*
-        if schema.continuous_feature_names:
-            if verbose >= 3:
-                _LOGGER.info("Getting continuous feature indices from schema.")
-            try:
-                # Convert columns to a standard list for .index()
-                train_cols_list = X_train.columns.to_list()
-                # Map names from schema to column indices in the training DataFrame
-                continuous_feature_indices = [train_cols_list.index(name) for name in schema.continuous_feature_names]
-            except ValueError as e: 
-                _LOGGER.error(f"Feature name from schema not found in training data columns:\n{e}")
-                raise ValueError()
-        else:
-            if verbose >= 2:
-                _LOGGER.info("No continuous features listed in schema. Feature scaler will not be fitted.")
+        for label, values in (("mean", scaler.mean_), ("standard deviation", scaler.std_)):
+            if (not isinstance(values, torch.Tensor) or values.shape != (len(expected),)
+                    or not torch.isfinite(values).all()):
+                message = f"The feature scaler must contain one finite {label} per scalable column."
+                _LOGGER.error(message)
+                raise ValueError(message)
+        if scaler.std_ is not None and (scaler.std_ < 0).any():
+            message = "Feature scaler standard deviations cannot be negative."
+            _LOGGER.error(message)
+            raise ValueError(message)
 
-        # continuous_feature_indices is derived
-        if self.feature_scaler is None and continuous_feature_indices:
-            if verbose >= 3:
-                _LOGGER.info("Fitting a new DragonScaler on training features.")
-            temp_train_ds = _FeatureFrameDataset(X_train)
-            self.feature_scaler = DragonScaler.fit(temp_train_ds, continuous_feature_indices, verbose=verbose)
-            del temp_train_ds
+    def _prepare_feature_scaler(self,
+                                feature_scaler: Union[str, DragonScaler],
+                                X_train: pandas.DataFrame,
+                                X_val: pandas.DataFrame,
+                                X_test: pandas.DataFrame,
+                                schema: FeatureSchema,
+                                verbose: int) -> tuple[torch.Tensor, ...]:
+        """Fit on training rows or reuse a fitted scaler, then transform the three ordered splits."""
+        schema._validate_feature_groups()
+        self.schema = schema
+        self.feature_scaler = None
+        if isinstance(feature_scaler, DragonScaler):
+            self._validate_feature_scaler(feature_scaler, schema)
+            self.feature_scaler = feature_scaler
+        elif feature_scaler == "fit":
+            indices = list(schema.scalable_indices)
+            if indices:
+                self.feature_scaler = DragonScaler.fit(_FeatureFrameDataset(X_train), indices, verbose=verbose)
+            elif verbose >= 2:
+                _LOGGER.info("The schema has no columns to standardize. Skipping feature scaling.")
+        elif feature_scaler != "none":
+            message = "feature_scaler must be 'fit', 'none' or a fitted DragonScaler."
+            _LOGGER.error(message)
+            raise ValueError(message)
 
-        if self.feature_scaler and self.feature_scaler.mean_ is not None:
-            if verbose >= 3:
-                _LOGGER.info("Applying scaler transformation to train, validation, and test feature sets.")
-            return tuple(self._owned_tensor(frame, scaler=self.feature_scaler) for frame in (X_train, X_val, X_test))
-        
-        if verbose >= 2:
-            _LOGGER.info("Feature scaling transformation complete.")
+        return tuple(self._owned_tensor(frame, scaler=self.feature_scaler) for frame in (X_train, X_val, X_test))
 
-        return tuple(self._owned_tensor(frame) for frame in (X_train, X_val, X_test))
+    def _restore_schema_and_scalers(self, bundle: dict) -> None:
+        """Restore the full schema and verify the saved input order and feature scaler."""
+        schema_data = bundle.get(SchemaKeys.SCHEMA_DICT)
+        self.schema = FeatureSchema.from_dict(schema_data) if schema_data is not None else None
+        self._target_names = bundle.get(DatasetKeys.TARGET_NAMES, [])
+        saved_names = bundle.get(DatasetKeys.FEATURE_NAMES, [])
+        self._feature_names = list(self.schema.feature_names) if self.schema is not None else saved_names
+
+        # Exogenous windows omit the targets, but the scaler uses the full schema.
+        if self.schema is not None and self.feature_names != saved_names:
+            message = "The saved dataset feature order does not match its schema."
+            _LOGGER.error(message)
+            raise ValueError(message)
+
+        feature_state = bundle.get(ScalerKeys.FEATURE_SCALER)
+        target_state = bundle.get(ScalerKeys.TARGET_SCALER)
+        self.feature_scaler = DragonScaler.load(feature_state, verbose=False) if feature_state is not None else None
+        self.target_scaler = DragonScaler.load(target_state, verbose=False) if target_state is not None else None
+        if self.feature_scaler is not None and self.schema is not None:
+            self._validate_feature_scaler(self.feature_scaler, self.schema)
     
     def _prepare_target_scaler(self,
                                y_train: Union[pandas.Series, pandas.DataFrame],
@@ -323,35 +351,6 @@ class _BaseDatasetMaker[DatasetType: Dataset, ClassValue](ABC):
         self._y_train_shape, self._y_val_shape, self._y_test_shape = y_train.shape, y_val.shape, y_test.shape
         
         return X_train, X_val, X_test, y_train, y_val, y_test
-
-    def _apply_feature_scaling_logic(self, feature_scaler_arg: Union[str, DragonScaler],
-                                     X_train: pandas.DataFrame, 
-                                     y_train: Union[pandas.Series, pandas.DataFrame],
-                                     X_val: pandas.DataFrame, 
-                                     X_test: pandas.DataFrame,
-                                     label_dtype: torch.dtype, 
-                                     schema: FeatureSchema, 
-                                     verbose: int) -> tuple:
-        self.schema = schema
-        if feature_scaler_arg == "fit":
-            self.feature_scaler = None
-            _apply_scaling = True
-        elif feature_scaler_arg == "none":
-            self.feature_scaler = None
-            _apply_scaling = False
-        elif isinstance(feature_scaler_arg, DragonScaler):
-            self.feature_scaler = feature_scaler_arg
-            _apply_scaling = True
-        else:
-            _LOGGER.error("Invalid feature_scaler argument.")
-            raise ValueError()
-
-        if _apply_scaling:
-            return self._prepare_feature_scaler(X_train, y_train, X_val, X_test, label_dtype, schema, verbose)
-        else:
-            if verbose >= 2:
-                _LOGGER.info("Features have not been scaled as specified.")
-            return tuple(self._owned_tensor(frame) for frame in (X_train, X_val, X_test))
 
     def _apply_target_scaling_logic(self, target_scaler_arg: Union[str, DragonScaler],
                                     y_train: Union[pandas.Series, pandas.DataFrame],
@@ -583,10 +582,8 @@ class _BaseTabularDataset(_BaseDatasetMaker[_PytorchDataset, int]):
         Saves the train, validation, and test sets along with all metadata 
         to a single .pth file using dictionary serialization.
         
-        Aggregates the underlying tensor data, dataset splits, metadata 
-        (feature/target names, classes, class maps, dataset ID), and the state 
-        dictionaries of any fitted scalers into a single consolidated dictionary, 
-        saving it to disk.
+        Includes the split tensors, feature and target names, class mappings,
+        dataset ID, fitted scaler states and the schema's embedding metadata.
 
         Args:
             directory (Union[str, Path]): The directory where the bundle will be saved. 
@@ -683,6 +680,8 @@ class _BaseTabularDataset(_BaseDatasetMaker[_PytorchDataset, int]):
         rebuilding the Custom Dataset instances for the train, validation, and test 
         subsets. If a directory is provided instead of a file, it will attempt to 
         automatically resolve the `.pth` file using the default naming pattern.
+        Restores the embedding metadata and checks the saved feature order and
+        scaler positions against the schema without scaling the tensors again.
 
         Args:
             filepath (Union[str, Path]): The direct path to the `.pth` file, or a 
@@ -692,6 +691,10 @@ class _BaseTabularDataset(_BaseDatasetMaker[_PytorchDataset, int]):
         Returns:
             DragonDataset: An instance of the class fully populated with the loaded 
                 datasets, scalers, and metadata.
+
+        Raises:
+            ValueError: If the saved feature order or feature scaler disagrees
+                with the schema.
         """
         target_filepath = make_fullpath(filepath, make=False)
         
@@ -722,8 +725,6 @@ class _BaseTabularDataset(_BaseDatasetMaker[_PytorchDataset, int]):
         instance._train_ds = None
         instance._val_ds = None
         instance._test_ds = None
-        instance.feature_scaler = None
-        instance.target_scaler = None
         instance._X_train_shape = (0,0)
         instance._X_val_shape = (0,0)
         instance._X_test_shape = (0,0)
@@ -732,10 +733,7 @@ class _BaseTabularDataset(_BaseDatasetMaker[_PytorchDataset, int]):
         instance._y_test_shape = (0,)
         
         # 2. Extract Metadata
-        schema_data = bundle.get(SchemaKeys.SCHEMA_DICT)
-        instance.schema = FeatureSchema.from_dict(schema_data) if schema_data is not None else None
-        instance._feature_names = bundle.get(DatasetKeys.FEATURE_NAMES, [])
-        instance._target_names = bundle.get(DatasetKeys.TARGET_NAMES, [])
+        instance._restore_schema_and_scalers(bundle)
         instance.class_map = bundle.get(DatasetKeys.CLASS_MAP, {})
         instance.classes = bundle.get(DatasetKeys.CLASSES, [])
         instance._id = bundle.get(DatasetKeys.ID, "")
@@ -743,17 +741,7 @@ class _BaseTabularDataset(_BaseDatasetMaker[_PytorchDataset, int]):
         instance.validation_split = bundle.get(DatasetKeys.VALIDATION_SPLIT, 0.0)
         instance.test_split = bundle.get(DatasetKeys.TEST_SPLIT, 0.0)
         
-        # 3. Reconstruct Scalers
-        f_scaler_state = bundle.get(ScalerKeys.FEATURE_SCALER, None)
-        t_scaler_state = bundle.get(ScalerKeys.TARGET_SCALER, None)
-        
-        if f_scaler_state:
-            instance.feature_scaler = DragonScaler.load(f_scaler_state, verbose=False)
-            
-        if t_scaler_state:
-            instance.target_scaler = DragonScaler.load(t_scaler_state, verbose=False)
-            
-        # 4. Reconstruct Datasets
+        # 3. Reconstruct Datasets
         def _build_ds(split_key: str):
             split_data = bundle.get(split_key)
             if split_data and split_data.get("features") is not None and split_data.get("labels") is not None:
