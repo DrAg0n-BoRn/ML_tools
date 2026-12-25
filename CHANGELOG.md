@@ -4,6 +4,13 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
+## [30.0.1] 2026-12-25
+
+### Fixed
+
+- evaluation
+    - `shap_summary_plot()` and `DragonTrainer.explain_shap()` now export one mean absolute SHAP value per feature for multiclass classification with both list and array outputs. The dot plot averages absolute contributions across classes for each sample, and the bar plot shows each class separately.
+
 ## [30.0.0] 2026-12-24
 
 ### Changed

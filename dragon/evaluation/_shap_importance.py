@@ -38,6 +38,11 @@ def shap_summary_plot(model,
     """
     Calculates SHAP values and saves summary plots and data.
 
+    The CSV contains one mean absolute SHAP value per feature. For multiclass
+    classification, the bar plot separates classes and the dot plot shows each
+    sample's mean absolute contribution across classes. The CSV averages those
+    contributions over all explained samples.
+
     Args:
         model (nn.Module): The trained PyTorch model.
         background_data (torch.Tensor): A sample of data for the explainer background.
@@ -135,9 +140,22 @@ def shap_summary_plot(model,
         _LOGGER.error(f"Invalid explainer_type: '{explainer_type}'. Must be 'deep' or 'kernel'.")
         raise ValueError()
     
-    if not isinstance(shap_values, list) and shap_values.ndim == 3 and shap_values.shape[2] == 1: # type: ignore
-        # _LOGGER.info("Squeezing SHAP values from (N, F, 1) to (N, F) for regression plot.")
-        shap_values = shap_values.squeeze(-1) # type: ignore
+    # SHAP returns either a list of class matrices or an array with outputs last.
+    shap_values = np.stack(shap_values, axis=-1) if isinstance(shap_values, list) else np.asarray(shap_values)
+    if shap_values.ndim == 3 and shap_values.shape[2] == 1:
+        shap_values = shap_values.squeeze(-1)
+
+    # A 3D array would be interpreted as interaction values by the dot plot.
+    if shap_values.ndim == 3:
+        bar_values = [shap_values[:, :, i] for i in range(shap_values.shape[2])]
+        dot_values = np.abs(shap_values).mean(axis=2)
+        dot_label = "Mean absolute SHAP value across classes"
+        mean_abs_shap = dot_values.mean(axis=0)
+    else:
+        bar_values = shap_values
+        dot_values = shap_values
+        dot_label = "SHAP Value Impact"
+        mean_abs_shap = np.abs(shap_values).mean(axis=0)
 
     # --- 3. Plotting and Saving ---
     save_dir_path = make_fullpath(save_dir, make=True, enforce="directory")
@@ -155,7 +173,7 @@ def shap_summary_plot(model,
     
     # Save Bar Plot
     bar_path = save_dir_path / "shap_bar_plot.svg"
-    shap.summary_plot(shap_values, instances_df, plot_type="bar", show=False, max_display=max_display)
+    shap.summary_plot(bar_values, instances_df, plot_type="bar", show=False, max_display=max_display)
     ax = plt.gca()
     ax.set_xlabel("SHAP Value Impact", labelpad=10)
     plt.title("SHAP Feature Importance")
@@ -166,9 +184,9 @@ def shap_summary_plot(model,
 
     # Save Dot Plot
     dot_path = save_dir_path / "shap_dot_plot.svg"
-    shap.summary_plot(shap_values, instances_df, plot_type="dot", show=False, max_display=max_display)
+    shap.summary_plot(dot_values, instances_df, plot_type="dot", show=False, max_display=max_display)
     ax = plt.gca()
-    ax.set_xlabel("SHAP Value Impact", labelpad=10)
+    ax.set_xlabel(dot_label, labelpad=10)
     if plt.gcf().axes and len(plt.gcf().axes) > 1:
         cb = plt.gcf().axes[-1]
         cb.set_ylabel("", size=1)
@@ -182,14 +200,6 @@ def shap_summary_plot(model,
     shap_summary_filename = SHAPKeys.SAVENAME + ".csv"
     summary_path = save_dir_path / shap_summary_filename
     
-    # Handle multi-class (list of arrays) vs. regression (single array)
-    if isinstance(shap_values, list):
-        mean_abs_shap = np.abs(np.stack(shap_values)).mean(axis=0).mean(axis=0)
-    else:
-        mean_abs_shap = np.abs(shap_values).mean(axis=0)
-
-    mean_abs_shap = mean_abs_shap.flatten()
-        
     summary_df = pd.DataFrame({
         SHAPKeys.FEATURE_COLUMN: feature_names,
         SHAPKeys.SHAP_VALUE_COLUMN: mean_abs_shap

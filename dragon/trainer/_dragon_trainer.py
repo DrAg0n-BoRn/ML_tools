@@ -544,10 +544,12 @@ class DragonTrainer(_BaseDragonTrainer):
         """
         Explains model predictions using SHAP and saves all artifacts.
         
-        NOTE: SHAP support is limited to single-target tasks (Regression, Binary Classification, and Multiclass Classification).
+        Supports single-target regression, binary classification and multiclass classification.
+        For multiclass tasks, the CSV reports one mean absolute SHAP value per feature
+        across samples and classes. Use explain_captum() for multi-target regression
+        and multilabel binary classification.
 
         The background data is automatically sampled from the trainer's training dataset.
-        Support is generally limited to single-target regression and standard classification tasks.
 
         Args:
             explain_dataset (Optional[Dataset]): A specific dataset to explain. Defaults to the internal validation set if None.
